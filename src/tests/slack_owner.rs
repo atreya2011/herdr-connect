@@ -668,9 +668,9 @@ impl Driver {
                 if !self.archived_by_owner { handle_live_event(&self.connection, &terminal, &mut self.state).await; }
             }
             Some(frame) = self.activity.recv() => {
-                let turn_end = frame.turn_end && frame.pane_id == self.pane;
-                let tool_call = !frame.turn_end && frame.pane_id == self.pane && !self.archived_by_owner;
-                if frame.pane_id == self.pane && !self.archived_by_owner { handle_activity_event(&self.connection, frame, &mut self.state).await; }
+                let turn_end = frame.turn_end && frame.terminal_id.as_str() == self.pane;
+                let tool_call = !frame.turn_end && frame.terminal_id.as_str() == self.pane && !self.archived_by_owner;
+                if frame.terminal_id.as_str() == self.pane && !self.archived_by_owner { handle_activity_event(&self.connection, frame, &mut self.state).await; }
                 if let Some(activity) = self.state.activity_messages.get(&self.pane)
                     && self.activity_posted.last() != Some(&activity.message)
                 {

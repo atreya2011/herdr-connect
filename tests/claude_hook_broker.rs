@@ -7,7 +7,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use herdr_connect_rs::{
-    ClaudePermissionToolInput, Interaction, PermissionVendor, request_decision,
+    BrokerRequest, ClaudePermissionToolInput, Interaction, PermissionVendor, TerminalId,
+    request_decision,
 };
 
 fn socket_path(label: &str) -> PathBuf {
@@ -21,16 +22,19 @@ fn socket_path(label: &str) -> PathBuf {
     ))
 }
 
-fn interaction(session_id: &str, prompt_id: &str) -> Interaction {
-    Interaction {
-        session_id: session_id.to_owned(),
-        prompt_id: prompt_id.to_owned(),
-        tool_name: "Bash".to_owned(),
-        tool_input: ClaudePermissionToolInput {
-            command: format!("touch {prompt_id}"),
-            description: format!("Create {prompt_id}"),
+fn request(terminal_id: &str, prompt_id: &str, tool_name: &str) -> BrokerRequest {
+    BrokerRequest {
+        terminal_id: TerminalId::from(terminal_id),
+        interaction: Interaction {
+            session_id: "failure-session".to_owned(),
+            prompt_id: prompt_id.to_owned(),
+            tool_name: tool_name.to_owned(),
+            tool_input: ClaudePermissionToolInput {
+                command: format!("touch {prompt_id}"),
+                description: format!("Create {prompt_id}"),
+            },
+            vendor: PermissionVendor::Claude,
         },
-        vendor: PermissionVendor::Claude,
     }
 }
 
@@ -136,7 +140,7 @@ async fn real_broker_failure_cases_fall_through() {
     broker.wait_until_ready().await;
     broker.signal("STOP");
     let decision = request_decision(
-        &interaction("failure-session", "timeout"),
+        &request("t1", "timeout", "Bash"),
         std::slice::from_ref(&broker.path),
         Duration::from_millis(20),
     )
@@ -144,25 +148,34 @@ async fn real_broker_failure_cases_fall_through() {
     assert_eq!(decision, None, "a stopped real broker must time out");
     broker.terminate();
 
-    let broker = BrokerProcess::start("malformed-request");
-    broker.wait_until_ready().await;
-    let decision = request_decision(
-        &Interaction {
-            session_id: "failure-session".to_owned(),
-            prompt_id: "malformed".to_owned(),
-            tool_name: String::new(),
-            tool_input: ClaudePermissionToolInput {
-                command: "command".to_owned(),
-                description: "description".to_owned(),
-            },
-            vendor: PermissionVendor::Claude,
-        },
-        std::slice::from_ref(&broker.path),
-        Duration::from_millis(20),
-    )
-    .await;
-    assert_eq!(decision, None, "a malformed request must fall through");
-    broker.terminate();
+    let cases = [
+        ("empty tool name", request("t1", "malformed", ""), None),
+        ("empty terminal id", request("", "malformed", "Bash"), None),
+        (
+            "terminal with no hc agent",
+            request("t999999", "unknown-terminal", "Bash"),
+            Some("permission request terminal t999999 has no agent in hc"),
+        ),
+    ];
+    for (name, request, logged) in cases {
+        let broker = BrokerProcess::start("malformed-request");
+        broker.wait_until_ready().await;
+        let decision = request_decision(
+            &request,
+            std::slice::from_ref(&broker.path),
+            Duration::from_secs(5),
+        )
+        .await;
+        let (status, stderr) = broker.terminate_with_stderr();
+        assert_eq!(decision, None, "{name}: the request must fall through");
+        assert!(status.success(), "{name}: broker did not stop cleanly");
+        if let Some(logged) = logged {
+            assert!(
+                stderr.contains(logged),
+                "{name}: broker stderr was {stderr}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

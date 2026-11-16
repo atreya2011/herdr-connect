@@ -252,7 +252,7 @@ async fn exercise_owner_prompts(
     assert!(
         frames
             .iter()
-            .any(|frame| frame.prompt && frame.pane_id == fixture.terminal),
+            .any(|frame| frame.prompt && frame.terminal_id.as_str() == fixture.terminal),
         "the Slack owner prompt sent a prompt activity frame: {frames:?}"
     );
     assert!(

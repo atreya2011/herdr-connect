@@ -97,9 +97,7 @@ pub async fn handle_owner_message<C: Chat>(
                 .send(ActivityFrame {
                     kind: ACTIVITY_KIND.to_owned(),
                     vendor: agent.agent.clone().unwrap_or_default(),
-                    space_id: agent.space_id.to_string(),
-                    tab_id: agent.tab_id.to_string(),
-                    pane_id,
+                    terminal_id: agent.terminal_id.clone(),
                     session_id: agent
                         .session
                         .as_ref()

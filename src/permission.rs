@@ -1,17 +1,18 @@
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 
+use crate::herdr::TerminalId;
+
 const PERMISSION_REQUEST_EVENT: &str = "PermissionRequest";
 
 pub const VENDOR_CLAUDE: &str = "claude";
 pub const VENDOR_CODEX: &str = "codex";
 pub const VENDOR_CURSOR: &str = "cursor";
-pub const ENV_HERDR_PANE_ID: &str = "HERDR_PANE_ID";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HookSession {
-    OutsidePane,
-    InsidePane,
+    OutsideTerminal,
+    InsideTerminal(TerminalId),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -122,6 +123,13 @@ pub struct Interaction {
     pub tool_name: String,
     pub tool_input: ClaudePermissionToolInput,
     pub vendor: PermissionVendor,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BrokerRequest {
+    pub terminal_id: TerminalId,
+    #[serde(flatten)]
+    pub interaction: Interaction,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

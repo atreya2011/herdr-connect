@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use herdr_connect_rs::{
-    Decision, ENV_HERDR_PANE_ID, HookSession, cursor_argv_forces_allow, encode_cursor_decision,
-    is_cursor_agent_argv,
+    Decision, ENV_HC_TERMINAL_ID, HookSession, TerminalId, cursor_argv_forces_allow,
+    encode_cursor_decision, is_cursor_agent_argv,
 };
 
 #[test]
@@ -123,14 +123,14 @@ fn invoke_cursor_hook(payload: &str, socket: &Path, session: HookSession) -> std
         .args(["hook", "--vendor", "cursor", "--socket"])
         .arg(socket)
         .env_remove("HERDR_CLAUDE_BROKER_SOCKET")
-        .env_remove(ENV_HERDR_PANE_ID)
+        .env_remove(ENV_HC_TERMINAL_ID)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     match session {
-        HookSession::OutsidePane => {}
-        HookSession::InsidePane => {
-            command.env(ENV_HERDR_PANE_ID, "w1:p1");
+        HookSession::OutsideTerminal => {}
+        HookSession::InsideTerminal(terminal) => {
+            command.env(ENV_HC_TERMINAL_ID, terminal.as_str());
         }
     }
     let mut child = command.spawn().expect("spawn hook subcommand");
@@ -143,28 +143,32 @@ fn invoke_cursor_hook(payload: &str, socket: &Path, session: HookSession) -> std
     child.wait_with_output().expect("wait for hook subcommand")
 }
 
+fn inside_terminal() -> HookSession {
+    HookSession::InsideTerminal(TerminalId::from("t1"))
+}
+
 fn cursor_permission(output: &std::process::Output) -> Value {
     assert!(output.status.success(), "hook failed: {output:?}");
     serde_json::from_slice(&output.stdout).expect("hook stdout is JSON")
 }
 
 #[test]
-fn hook_outside_a_herdr_pane_allows() {
+fn hook_outside_an_hc_terminal_allows() {
     let output = invoke_cursor_hook(
         CURSOR_SHELL_HOOK,
-        &socket_path("outside-pane"),
-        HookSession::OutsidePane,
+        &socket_path("outside-terminal"),
+        HookSession::OutsideTerminal,
     );
     let value = cursor_permission(&output);
     assert_eq!(value["permission"], "allow");
 }
 
 #[test]
-fn hook_inside_a_herdr_pane_fails_closed_when_the_broker_errors() {
+fn hook_inside_an_hc_terminal_fails_closed_when_the_broker_errors() {
     let output = invoke_cursor_hook(
         CURSOR_SHELL_HOOK,
-        &socket_path("inside-pane-error"),
-        HookSession::InsidePane,
+        &socket_path("inside-terminal-error"),
+        inside_terminal(),
     );
     let value = cursor_permission(&output);
     assert_eq!(value["permission"], "deny");
@@ -175,12 +179,12 @@ fn hook_inside_a_herdr_pane_fails_closed_when_the_broker_errors() {
 }
 
 #[test]
-fn hook_inside_a_herdr_pane_returns_the_broker_decision() {
-    let path = socket_path("inside-pane-decision");
+fn hook_inside_an_hc_terminal_sends_its_terminal_id_and_returns_the_broker_decision() {
+    let path = socket_path("inside-terminal-decision");
     let listener = UnixListener::bind(&path).expect("bind broker listener");
     let hook = thread::spawn({
         let path = path.clone();
-        move || invoke_cursor_hook(CURSOR_SHELL_HOOK, &path, HookSession::InsidePane)
+        move || invoke_cursor_hook(CURSOR_SHELL_HOOK, &path, inside_terminal())
     });
     let (mut stream, _) = listener.accept().expect("accept broker connection");
     let mut request = Vec::new();
@@ -205,9 +209,10 @@ fn hook_inside_a_herdr_pane_returns_the_broker_decision() {
         .write_all(format!("{response}\n").as_bytes())
         .expect("write broker decision");
     drop(stream);
-    let output = hook.join().expect("inside-pane hook thread completes");
+    let output = hook.join().expect("inside-terminal hook thread completes");
     let _ = std::fs::remove_file(&path);
 
+    assert_eq!(request["terminal_id"], "t1");
     let value = cursor_permission(&output);
     assert_eq!(value["permission"], "deny");
     assert_eq!(value["agent_message"], "broker decided deny");

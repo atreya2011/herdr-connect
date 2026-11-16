@@ -14,9 +14,9 @@ use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use crate::activity::{ACTIVITY_KIND, ActivityFrame};
 use crate::chat::{Ack, Chat, Component};
 use crate::herdr::{
-    STATUS_BLOCKED, agent_read_detection, stop_agent, terminal_keys, terminal_send,
+    STATUS_BLOCKED, TerminalId, agent_read_detection, stop_agent, terminal_keys, terminal_send,
 };
-use crate::permission::{Decision, DecisionBehavior, Interaction};
+use crate::permission::{BrokerRequest, Decision, DecisionBehavior, Interaction};
 use crate::question::{Answer, AnswerStep, Question, answer_steps, dialog_shows_question};
 use crate::registry::{
     ApprovalRequest, InteractionRegistry, PendingQuestion, QuestionRegistry, ResolveError,
@@ -273,8 +273,9 @@ impl<C: Chat> PermissionResponder<C> {
         }
     }
 
-    async fn request(&self, interaction: &Interaction, liveness: HookLiveness) -> Option<Decision> {
-        let route = self.route(&interaction.session_id, &liveness).await?;
+    async fn request(&self, request: &BrokerRequest, liveness: HookLiveness) -> Option<Decision> {
+        let interaction = &request.interaction;
+        let route = self.route(&request.terminal_id, &liveness).await?;
         let channel = self.sync_channel(&route, &liveness).await?;
         let created_at = std::time::Instant::now();
         let issued = self
@@ -332,30 +333,20 @@ impl<C: Chat> PermissionResponder<C> {
 
     async fn route(
         &self,
-        session_id: &str,
+        terminal_id: &TerminalId,
         liveness: &HookLiveness,
     ) -> Option<crate::TopologyRoute> {
-        let session_id = session_id.to_owned();
+        let terminal_id = terminal_id.clone();
         let ignore_test_runs = self.ignore_test_runs;
         let route_task = tokio::task::spawn_blocking(move || {
             let agents = list_agents()?;
             let tabs = tab_list_result()?;
-            let matches: Vec<_> = agents
+            let agent = agents
                 .iter()
-                .filter(|agent| {
-                    agent
-                        .session
-                        .as_ref()
-                        .is_some_and(|session| session.value == session_id)
-                })
-                .collect();
-            let agent = match matches.as_slice() {
-                [agent] => *agent,
-                [] => return Err("permission request has no mapped pane".to_owned()),
-                [_first, _second, ..] => {
-                    return Err("permission request has ambiguous pane mapping".to_owned());
-                }
-            };
+                .find(|agent| agent.terminal_id == terminal_id)
+                .ok_or_else(|| {
+                    format!("permission request terminal {terminal_id} has no agent in hc")
+                })?;
             if ignore_test_runs && route_is_test_run(&agent.space_id, &agent.tab_id)? {
                 return Ok(None);
             }
@@ -675,15 +666,15 @@ fn correlate_decision(
 }
 
 pub async fn request_decision(
-    interaction: &Interaction,
+    request: &BrokerRequest,
     socket_paths: &[PathBuf],
     timeout_duration: Duration,
 ) -> Option<Decision> {
     let mut requests = tokio::task::JoinSet::new();
     for socket_path in socket_paths {
-        let interaction = interaction.clone();
+        let request = request.clone();
         let socket_path = socket_path.clone();
-        requests.spawn(async move { request_broker_decision(&interaction, &socket_path).await });
+        requests.spawn(async move { request_broker_decision(&request, &socket_path).await });
     }
     tokio::time::timeout(timeout_duration, async {
         while let Some(result) = requests.join_next().await {
@@ -698,10 +689,7 @@ pub async fn request_decision(
     .flatten()
 }
 
-async fn request_broker_decision(
-    interaction: &Interaction,
-    socket_path: &Path,
-) -> Option<Decision> {
+async fn request_broker_decision(request: &BrokerRequest, socket_path: &Path) -> Option<Decision> {
     let mut stream = match UnixStream::connect(socket_path).await {
         Ok(stream) => stream,
         Err(error) => {
@@ -712,9 +700,9 @@ async fn request_broker_decision(
             return None;
         }
     };
-    write_json_line(&mut stream, interaction).await.ok()?;
+    write_json_line(&mut stream, request).await.ok()?;
     let response: BrokerResponse = read_json_line(&mut stream).await.ok()?;
-    correlate_decision(interaction, response).ok()
+    correlate_decision(&request.interaction, response).ok()
 }
 
 pub async fn send_activity_frame(
@@ -865,8 +853,8 @@ async fn handle_connection<C: Chat>(
         }
         return;
     }
-    let interaction = match serde_json::from_slice::<Interaction>(&bytes) {
-        Ok(interaction) if is_valid_interaction(&interaction) => interaction,
+    let request = match serde_json::from_slice::<BrokerRequest>(&bytes) {
+        Ok(request) if is_valid_request(&request) => request,
         Ok(_) => return,
         Err(error) => {
             bridge_eprintln!("broker rejected initial frame: malformed broker frame: {error}");
@@ -876,17 +864,17 @@ async fn handle_connection<C: Chat>(
     let (read_half, mut write_half) = stream.into_split();
     let liveness = HookLiveness::new();
     let monitor = spawn_hook_monitor(read_half, liveness.clone());
-    let fingerprint = RequestFingerprint::from(&interaction);
+    let fingerprint = RequestFingerprint::from(&request.interaction);
     if !pending.register(fingerprint.clone()).await {
         monitor.abort();
         return;
     }
 
-    let decision = responder.request(&interaction, liveness).await;
+    let decision = responder.request(&request, liveness).await;
     if let Some(decision) = decision {
         let response = BrokerResponse {
-            session_id: interaction.session_id.clone(),
-            prompt_id: interaction.prompt_id.clone(),
+            session_id: request.interaction.session_id.clone(),
+            prompt_id: request.interaction.prompt_id.clone(),
             decision,
         };
         let _ = write_json_line(&mut write_half, &response).await;
@@ -895,8 +883,10 @@ async fn handle_connection<C: Chat>(
     pending.remove(&fingerprint).await;
 }
 
-const fn is_valid_interaction(interaction: &Interaction) -> bool {
-    !interaction.session_id.is_empty()
+fn is_valid_request(request: &BrokerRequest) -> bool {
+    let interaction = &request.interaction;
+    !request.terminal_id.is_empty()
+        && !interaction.session_id.is_empty()
         && !interaction.prompt_id.is_empty()
         && !interaction.tool_name.is_empty()
         && !interaction.tool_input.command.is_empty()

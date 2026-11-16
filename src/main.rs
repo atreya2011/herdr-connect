@@ -32,7 +32,7 @@ use herdr_connect_rs::{
     transition_card_nonce,
 };
 use herdr_connect_rs::{
-    Decision, ENV_HERDR_PANE_ID, HookSession, Interaction, PermissionResponder, PermissionVendor,
+    BrokerRequest, Decision, HookSession, Interaction, PermissionResponder, PermissionVendor,
     VENDOR_CLAUDE, VENDOR_CODEX, VENDOR_CURSOR, cursor_argv_forces_allow,
     decode_claude_permission_request, decode_codex_permission_request,
     decode_cursor_permission_request, encode_claude_decision, encode_codex_decision,
@@ -75,6 +75,7 @@ struct BridgeState<C: Chat> {
     rename_errors_reported: HashSet<String>,
     activity_messages: HashMap<String, ActivityMessage<C>>,
     activity_eligible_panes: HashSet<String>,
+    terminal_tabs: HashMap<String, (SpaceId, TabId)>,
     terminal_prompt_positions: HashMap<String, (PathBuf, Follower, Follower)>,
     awaiting_first_log: HashMap<String, String>,
     seen_without_session: HashMap<String, SystemTime>,
@@ -95,6 +96,7 @@ impl<C: Chat> Default for BridgeState<C> {
             rename_errors_reported: HashSet::new(),
             activity_messages: HashMap::new(),
             activity_eligible_panes: HashSet::new(),
+            terminal_tabs: HashMap::new(),
             terminal_prompt_positions: HashMap::new(),
             awaiting_first_log: HashMap::new(),
             seen_without_session: HashMap::new(),
@@ -457,6 +459,10 @@ async fn process_scoped_snapshot<C: Chat>(
         snapshot.agent_status.clone(),
     );
     update_activity_eligibility(state, snapshot, &status);
+    state.terminal_tabs.insert(
+        terminal.clone(),
+        (snapshot.space_id.clone(), snapshot.tab_id.clone()),
+    );
     maybe_establish_terminal_prompt_baseline(snapshot, state);
     ensure_live_watch_started(discord, snapshot, agents, tabs, state).await;
     maybe_sync_fresh_session_topology(snapshot, agents, tabs, discord, state).await;
@@ -1265,27 +1271,27 @@ async fn handle_activity_event<C: Chat>(
     frame: ActivityFrame,
     state: &mut BridgeState<C>,
 ) {
+    let terminal = frame.terminal_id.to_string();
     if frame.turn_end {
         if C::DELETES_ACTIVITY {
-            delete_activity_message(discord, state, &frame.pane_id).await;
+            delete_activity_message(discord, state, &terminal).await;
         }
         return;
     }
-    if !frame.prompt && !state.activity_eligible_panes.contains(&frame.pane_id) {
+    if !frame.prompt && !state.activity_eligible_panes.contains(&terminal) {
         return;
     }
-    if state.ignore_test_runs
-        && !state
-            .mirrored_topology
-            .contains(&frame.space_id, &frame.tab_id)
-    {
+    let Some((space_id, tab_id)) = state.terminal_tabs.get(&terminal).cloned() else {
+        return;
+    };
+    if state.ignore_test_runs && !state.mirrored_topology.contains(&space_id, &tab_id) {
         return;
     }
     let (_, responder, _) = discord;
     let route = TopologyRoute {
-        space_id: frame.space_id,
-        tab_id: frame.tab_id,
-        pane_id: frame.pane_id.clone(),
+        space_id: space_id.to_string(),
+        tab_id: tab_id.to_string(),
+        pane_id: terminal.clone(),
         channel_name: String::new(),
         thread_name: String::new(),
     };
@@ -1293,11 +1299,11 @@ async fn handle_activity_event<C: Chat>(
         Ok(Some(channel)) => channel,
         Ok(None) => return,
         Err(error) => {
-            bridge_eprintln!("activity route error for pane {}: {error}", frame.pane_id);
+            bridge_eprintln!("activity route error for terminal {terminal}: {error}");
             return;
         }
     };
-    let existing = state.activity_messages.get_mut(&frame.pane_id);
+    let existing = state.activity_messages.get_mut(&terminal);
     let previous = existing
         .as_ref()
         .map_or_else(ActivityPlan::default, |existing| existing.plan.clone());
@@ -1316,7 +1322,7 @@ async fn handle_activity_event<C: Chat>(
     if let Some(existing) = existing {
         match responder
             .chat()
-            .edit_activity(&channel, &existing.message, &frame.pane_id, &text, &plan)
+            .edit_activity(&channel, &existing.message, &terminal, &text, &plan)
             .await
         {
             Ok(()) => {
@@ -1324,22 +1330,19 @@ async fn handle_activity_event<C: Chat>(
                 existing.text = text;
             }
             Err(error) => {
-                bridge_eprintln!(
-                    "activity edit delivery error for pane {}: {error}",
-                    frame.pane_id
-                );
+                bridge_eprintln!("activity edit delivery error for terminal {terminal}: {error}");
             }
         }
         return;
     }
     match responder
         .chat()
-        .post_activity(&channel, &frame.pane_id, &text, &plan)
+        .post_activity(&channel, &terminal, &text, &plan)
         .await
     {
         Ok(message) => {
             state.activity_messages.insert(
-                frame.pane_id,
+                terminal,
                 ActivityMessage {
                     channel,
                     message,
@@ -1349,10 +1352,7 @@ async fn handle_activity_event<C: Chat>(
             );
         }
         Err(error) => {
-            bridge_eprintln!(
-                "activity create delivery error for pane {}: {error}",
-                frame.pane_id
-            );
+            bridge_eprintln!("activity create delivery error for terminal {terminal}: {error}");
         }
     }
 }
@@ -1454,6 +1454,9 @@ fn prune_departed_state<C: Chat>(
     state
         .activity_eligible_panes
         .retain(|pane_id| current_terminals.contains(pane_id));
+    state
+        .terminal_tabs
+        .retain(|terminal, _| current_terminals.contains(terminal));
     forget_departed_owner_prompt_suppressions(current_terminals);
     let departed_cards = state
         .informational_cards
@@ -1560,20 +1563,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     run_bridge().await
 }
 
+fn hc_terminal_id() -> Result<Option<TerminalId>, String> {
+    std::env::var_os(ENV_HC_TERMINAL_ID)
+        .map(|terminal| {
+            terminal
+                .into_string()
+                .map(TerminalId::from)
+                .map_err(|_| format!("{ENV_HC_TERMINAL_ID} is not valid UTF-8"))
+        })
+        .transpose()
+}
+
 async fn run_session(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args != ["--vendor", "claude"] {
         return Err("session takes --vendor claude".into());
     }
     let mut input = Vec::new();
     tokio::io::stdin().read_to_end(&mut input).await?;
-    let Some(terminal) = std::env::var_os(ENV_HC_TERMINAL_ID) else {
+    let Some(terminal) = hc_terminal_id()? else {
         return Ok(());
     };
-    let terminal = TerminalId::from(
-        terminal
-            .into_string()
-            .map_err(|_| format!("{ENV_HC_TERMINAL_ID} is not valid UTF-8"))?,
-    );
     let hook: serde_json::Value = serde_json::from_slice(&input)?;
     let session = hook
         .get("session_id")
@@ -1589,10 +1598,8 @@ async fn run_session(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
 async fn run_hook(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let (explicit_vendor, requested_sockets) = parse_hook_args(args)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    let session = match std::env::var_os(ENV_HERDR_PANE_ID) {
-        None => HookSession::OutsidePane,
-        Some(_) => HookSession::InsidePane,
-    };
+    let session =
+        hc_terminal_id()?.map_or(HookSession::OutsideTerminal, HookSession::InsideTerminal);
     let mut input = Vec::new();
     tokio::io::stdin().read_to_end(&mut input).await?;
     let Ok(interaction) = decode_hook_request(&input, explicit_vendor) else {
@@ -1602,10 +1609,10 @@ async fn run_hook(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
     match session {
-        HookSession::OutsidePane => {
+        HookSession::OutsideTerminal => {
             write_hook_decision(interaction.vendor, Some(&Decision::allow())).await
         }
-        HookSession::InsidePane => {
+        HookSession::InsideTerminal(terminal_id) => {
             if matches!(interaction.vendor, PermissionVendor::Cursor)
                 && cursor_agent_ancestor_argv().is_some_and(|argv| cursor_argv_forces_allow(&argv))
             {
@@ -1627,8 +1634,13 @@ async fn run_hook(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
-            let decision = request_decision(&interaction, &socket_paths, hook_timeout()).await;
-            write_hook_decision(interaction.vendor, decision.as_ref()).await
+            let vendor = interaction.vendor;
+            let request = BrokerRequest {
+                terminal_id,
+                interaction,
+            };
+            let decision = request_decision(&request, &socket_paths, hook_timeout()).await;
+            write_hook_decision(vendor, decision.as_ref()).await
         }
     }
 }
@@ -1767,21 +1779,13 @@ async fn run_activity(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     else {
         return Ok(());
     };
-    if ["HERDR_WORKSPACE_ID", "HERDR_TAB_ID", "HERDR_PANE_ID"]
-        .iter()
-        .all(|name| std::env::var_os(name).is_none())
-    {
+    let Some(terminal_id) = hc_terminal_id()? else {
         return Ok(());
-    }
-    let space_id = std::env::var("HERDR_WORKSPACE_ID")?;
-    let tab_id = std::env::var("HERDR_TAB_ID")?;
-    let pane_id = std::env::var("HERDR_PANE_ID")?;
+    };
     let frame = ActivityFrame {
         kind: ACTIVITY_KIND.to_owned(),
         vendor: vendor.to_owned(),
-        space_id,
-        tab_id,
-        pane_id,
+        terminal_id,
         session_id: request.session_id,
         tool: request.tool,
         summary: request.summary,
@@ -2320,7 +2324,7 @@ mod tests {
         terminal_prompt_baseline_is_current, unique_existing_path,
     };
     use herdr_connect_rs::{
-        AgentSession, AgentSnapshot, Chat, ENV_HERDR_PANE_ID, STATUS_DONE, STATUS_IDLE,
+        AgentSession, AgentSnapshot, Chat, ENV_HC_TERMINAL_ID, STATUS_DONE, STATUS_IDLE,
         STATUS_WORKING, VENDOR_CLAUDE, VENDOR_CODEX, VENDOR_CURSOR, fetch_topology_lists,
         list_agents, read_claude_incremental, read_codex_incremental, read_cursor_incremental,
         space_list_result, submit_owner_prompt, subscribe_herdr_events, sync_route,
@@ -4818,9 +4822,7 @@ mod tests {
         herdr_connect_rs::ActivityFrame {
             kind: herdr_connect_rs::ACTIVITY_KIND.to_owned(),
             vendor: vendor.to_owned(),
-            space_id: route.space_id.clone(),
-            tab_id: route.tab_id.clone(),
-            pane_id: route.pane_id.clone(),
+            terminal_id: route.pane_id.as_str().into(),
             session_id: "late-frame-synthetic".to_owned(),
             tool: "LateGhost".to_owned(),
             summary: "late-frame-should-be-dropped".to_owned(),
@@ -4836,13 +4838,15 @@ mod tests {
         state: &BridgeState<Discord>,
     ) -> String {
         format!(
-            "+{}ms pane={} tool={} summary={:?} session={:?} eligible={}",
+            "+{}ms terminal={} tool={} summary={:?} session={:?} eligible={}",
             started.elapsed().as_millis(),
-            frame.pane_id,
+            frame.terminal_id,
             frame.tool,
             frame.summary.chars().take(40).collect::<String>(),
             frame.session_id.chars().take(16).collect::<String>(),
-            state.activity_eligible_panes.contains(&frame.pane_id),
+            state
+                .activity_eligible_panes
+                .contains(frame.terminal_id.as_str()),
         )
     }
 
@@ -5583,6 +5587,7 @@ mod tests {
     #[cfg(unix)]
     struct FirstDecisionRoutes {
         session_id: String,
+        terminal_id: herdr_connect_rs::TerminalId,
         thread: Id<ChannelMarker>,
         slack_channel: slack_morphism::prelude::SlackChannelId,
     }
@@ -5602,6 +5607,7 @@ mod tests {
         let slack_channel = slack.sync_route_fresh(&route).await?.channel;
         Ok(FirstDecisionRoutes {
             session_id,
+            terminal_id,
             thread,
             slack_channel,
         })
@@ -5632,6 +5638,7 @@ mod tests {
     #[cfg(unix)]
     fn spawn_permission_hook(
         session_id: &str,
+        terminal_id: &str,
         sockets: &[PathBuf],
     ) -> Result<std::process::Child, String> {
         let mut command = Command::new(activity_binary_path()?);
@@ -5641,7 +5648,7 @@ mod tests {
         }
         let mut child = command
             .env_remove("HERDR_CLAUDE_BROKER_SOCKET")
-            .env(ENV_HERDR_PANE_ID, "testrun-pane")
+            .env(ENV_HC_TERMINAL_ID, terminal_id)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -5736,7 +5743,7 @@ mod tests {
             )
             .await?,
         };
-        let hook = spawn_permission_hook(&routes.session_id, sockets)?;
+        let hook = spawn_permission_hook(&routes.session_id, &routes.terminal_id, sockets)?;
         let hook_output = tokio::task::spawn_blocking(move || hook.wait_with_output());
         let token = wait_for_discord_allow_token(guild, routes.thread).await?;
         let (slack_card, _) = wait_for_slack_message(

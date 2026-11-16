@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use herdr_connect_rs::ENV_HC_TERMINAL_ID;
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::net::UnixListener;
@@ -19,16 +20,24 @@ fn socket_path(label: &str) -> PathBuf {
 }
 
 fn invoke_activity(payload: &str, socket: &Path) -> std::process::Output {
-    invoke_activity_for_vendor(payload, "claude", socket)
+    invoke_activity_for_vendor(payload, "claude", socket, Some("t1"))
 }
 
-fn invoke_activity_for_vendor(payload: &str, vendor: &str, socket: &Path) -> std::process::Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_herdr-connect-rs"))
+fn invoke_activity_for_vendor(
+    payload: &str,
+    vendor: &str,
+    socket: &Path,
+    terminal: Option<&str>,
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_herdr-connect-rs"));
+    command
         .args(["activity", "--vendor", vendor, "--socket"])
         .arg(socket)
-        .env("HERDR_WORKSPACE_ID", "w1")
-        .env("HERDR_TAB_ID", "w1:t1")
-        .env("HERDR_PANE_ID", "w1:p1")
+        .env_remove(ENV_HC_TERMINAL_ID);
+    if let Some(terminal) = terminal {
+        command.env(ENV_HC_TERMINAL_ID, terminal);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -58,32 +67,30 @@ async fn recv_frame(listener: &UnixListener) -> Option<Value> {
     serde_json::from_slice(&buffer).ok()
 }
 
+const CURSOR_PRE_TOOL_USE: &str = r#"{
+    "conversation_id": "cursor-conversation",
+    "generation_id": "cursor-generation",
+    "hook_event_name": "preToolUse",
+    "workspace_roots": ["/tmp/cursor-workspace"],
+    "tool_name": "Shell",
+    "tool_input": {"command": "git status --short"},
+    "tool_use_id": "cursor-tool-use",
+    "cwd": "/tmp/cursor-workspace",
+    "agent_message": "Inspect the repository state"
+}"#;
+
 #[tokio::test]
-async fn cursor_activity_subcommand_writes_the_documented_frame() {
-    let cases = [(
-        "documented Cursor preToolUse event",
-        r#"{
-            "conversation_id": "cursor-conversation",
-            "generation_id": "cursor-generation",
-            "hook_event_name": "preToolUse",
-            "workspace_roots": ["/tmp/cursor-workspace"],
-            "tool_name": "Shell",
-            "tool_input": {"command": "git status --short"},
-            "tool_use_id": "cursor-tool-use",
-            "cwd": "/tmp/cursor-workspace",
-            "agent_message": "Inspect the repository state"
-        }"#,
-        "cursor-conversation",
-        "Shell",
-        "Inspect the repository state",
-    )];
-    for (name, payload, expected_session, expected_tool, expected_summary) in cases {
+async fn cursor_activity_subcommand_writes_the_documented_frame_only_inside_an_hc_terminal() {
+    let cases = [
+        ("inside an hc terminal", Some("t1"), true),
+        ("outside an hc terminal", None, false),
+    ];
+    for (name, terminal, framed) in cases {
         let path = socket_path("cursor");
         let listener = UnixListener::bind(&path).expect("bind test listener");
         let output = tokio::task::spawn_blocking({
             let path = path.clone();
-            let payload = payload.to_owned();
-            move || invoke_activity_for_vendor(&payload, "cursor", &path)
+            move || invoke_activity_for_vendor(CURSOR_PRE_TOOL_USE, "cursor", &path, terminal)
         })
         .await
         .expect("activity process task completes");
@@ -92,12 +99,17 @@ async fn cursor_activity_subcommand_writes_the_documented_frame() {
 
         assert!(output.status.success(), "{name}: {output:?}");
         assert!(output.stdout.is_empty(), "{name}: unexpected stdout");
+        if !framed {
+            assert_eq!(frame, None, "{name}: unexpected frame");
+            continue;
+        }
         let frame = frame.unwrap_or_else(|| panic!("{name}: no frame received"));
         assert_eq!(frame["kind"], "activity", "{name}");
         assert_eq!(frame["vendor"], "cursor", "{name}");
-        assert_eq!(frame["session_id"], expected_session, "{name}");
-        assert_eq!(frame["tool"], expected_tool, "{name}");
-        assert_eq!(frame["summary"], expected_summary, "{name}");
+        assert_eq!(frame["terminal_id"], "t1", "{name}");
+        assert_eq!(frame["session_id"], "cursor-conversation", "{name}");
+        assert_eq!(frame["tool"], "Shell", "{name}");
+        assert_eq!(frame["summary"], "Inspect the repository state", "{name}");
     }
 }
 
