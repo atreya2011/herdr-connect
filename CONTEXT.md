@@ -34,6 +34,10 @@ _Avoid_: Pane thread, agent thread
 The public Slack channel representing one mirrored tab and its agent conversation. Its topic stores the space and tab IDs, and its name combines their labels and ID prefixes. Messages and cards go directly in this channel; no bot thread-parent message is created. Discord uses a tab thread instead.
 _Avoid_: Workspace channel, tab thread
 
+**Carry-over**:
+Rewriting the old Herdr ids in a Discord workspace channel topic, Discord tab thread name, or Slack tab channel topic to the hc ids of exactly one space or tab with the same name, so the bridge keeps that item instead of creating a new one. Unmatched or ambiguous old items stay untouched.
+_Avoid_: Migration, legacy cleanup
+
 **Generated tab name**:
 The readable `word-word-word` label the bridge gives an unnamed tab, still labeled with its position number, once an agent in it reports a session. It is derived from the tab ID, so the same tab always gets the same name, and owner-given labels are never replaced.
 _Avoid_: Random name, default name
