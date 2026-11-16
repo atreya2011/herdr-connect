@@ -7,10 +7,10 @@ How to change this crate. Architecture is in [README.md](README.md). Terms are i
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-set -a; . ./.env >/dev/null 2>&1; set +a; cargo test -- --test-threads=1
+set -a; . ./.env >/dev/null 2>&1; set +a; HERDR_APP_HOME=/tmp/herdr-app-test cargo test -- --test-threads=1
 ```
 
-Never print or commit `.env`. Real-guild tests create only `testrun-` channels, clean up on every path, and end with a named zero-leftover check.
+The test run needs the hc server and a herdr-app window at `HERDR_APP_HOME`; [README.md](README.md#tests) shows how to run a hidden one with `xvfb-run`. Never print or commit `.env`. Live tests create only `testrun-` spaces and chat channels, clean up on every path, and end with a named zero-leftover check.
 
 ## Laws
 
@@ -30,6 +30,6 @@ Never print or commit `.env`. Real-guild tests create only `testrun-` channels, 
 
 - Commits go to `main` in small atomic chunks.
 - Source is modules under `src/` with crate-root re-exports.
-- Prompts may stall at the terminal level for any vendor. The bridge acknowledges submission with state unconfirmed and, when hc `terminal.send` reports that the prompt did not start a turn, recovers with a two-rung ladder: Enter first; only if the pane is still not working, Ctrl+U then one fresh resubmission. The ladder never runs for a pane that was `working` at submission: the agent queues that prompt.
+- Prompts may stall at the terminal level for any vendor. The bridge acknowledges submission with state unconfirmed and, when hc `terminal.send` reports that the prompt did not start a turn, recovers with a two-rung ladder: Enter first; only if the terminal is still neither `working` nor on a later turn after five seconds, Ctrl+U then one fresh resubmission. The ladder never runs for an agent that was `working` at submission: the agent queues that prompt.
 - Refusal replies exist only inside mapped Discord tab threads or Slack tab channels.
 - Use the terms in `CONTEXT.md`. Read `ROADMAP.md` before selecting new implementation work.
