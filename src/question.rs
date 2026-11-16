@@ -72,15 +72,14 @@ pub fn answer_steps(
             Err("free text is not supported for a multiSelect question".to_owned())
         }
         Answer::Text(text) => {
-            let mut confirm = vec!["enter".to_owned()];
-            if review_follows {
-                confirm.push("enter".to_owned());
-            }
-            Ok(vec![
+            let mut steps = vec![
                 AnswerStep::Keys(vec![number(question.options.len())]),
                 AnswerStep::Text(text.clone()),
-                AnswerStep::Keys(confirm),
-            ])
+            ];
+            if review_follows {
+                steps.push(AnswerStep::Keys(vec!["enter".to_owned()]));
+            }
+            Ok(steps)
         }
     }
 }
@@ -158,23 +157,18 @@ mod tests {
     }
 
     #[test]
-    fn free_text_focuses_the_entry_after_the_options_types_and_confirms() {
-        assert_eq!(
-            answer_steps(&question(false), 0, 1, &Answer::Text("purple".to_owned())),
-            Ok(vec![
-                keys(&["4"]),
-                AnswerStep::Text("purple".to_owned()),
-                keys(&["enter"])
-            ])
-        );
-        assert_eq!(
-            answer_steps(&question(false), 0, 2, &Answer::Text("purple".to_owned())),
-            Ok(vec![
-                keys(&["4"]),
-                AnswerStep::Text("purple".to_owned()),
-                keys(&["enter"])
-            ])
-        );
+    fn free_text_focuses_the_entry_after_the_options_and_submits_the_text() {
+        for total in [1, 2] {
+            assert_eq!(
+                answer_steps(
+                    &question(false),
+                    0,
+                    total,
+                    &Answer::Text("purple".to_owned())
+                ),
+                Ok(vec![keys(&["4"]), AnswerStep::Text("purple".to_owned())])
+            );
+        }
     }
 
     #[test]
@@ -184,7 +178,7 @@ mod tests {
             Ok(vec![
                 keys(&["4"]),
                 AnswerStep::Text("purple".to_owned()),
-                keys(&["enter", "enter"])
+                keys(&["enter"])
             ])
         );
     }

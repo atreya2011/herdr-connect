@@ -9,8 +9,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::activity::{ACTIVITY_KIND, ActivityFrame};
 use crate::broker::{PermissionResponder, QuestionOutcome};
 use crate::herdr::{
-    PROMPT_ACKNOWLEDGED_UNCONFIRMED, STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING,
-    agent_prompt, agent_send_keys,
+    STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Sent, terminal_keys, terminal_send,
+    terminal_turn,
 };
 use crate::question::Answer;
 use crate::{AgentSnapshot, Chat, OwnerMessage, list_agents};
@@ -89,9 +89,9 @@ pub async fn handle_owner_message<C: Chat>(
     let prompt_pane = pane_id.clone();
     let result = tokio::task::spawn_blocking(move || submit_owner_prompt(&prompt_pane, &content))
         .await
-        .map_err(|error| format!("agent.prompt task failed: {error}"))?;
+        .map_err(|error| format!("terminal.send task failed: {error}"))?;
     match result {
-        Ok(_) if C::PROMPT_ACTIVITY => {
+        Ok(()) if C::PROMPT_ACTIVITY => {
             accepted_status(chat.as_ref(), &route, &message).await;
             activity
                 .send(ActivityFrame {
@@ -112,14 +112,14 @@ pub async fn handle_owner_message<C: Chat>(
                 })
                 .map_err(|_| "prompt activity queue closed".to_owned())
         }
-        Ok(_) => {
+        Ok(()) => {
             accepted_status(chat.as_ref(), &route, &message).await;
             Ok(chat.reply(&route, &message, PROMPT_ACCEPTED_REPLY).await?)
         }
         Err(error) => {
             let response = format!("refused: prompt submission failed: {error}");
             chat.reply(&route, &message, &response).await?;
-            Err(format!("agent.prompt failed: {error}"))
+            Err(format!("terminal.send failed: {error}"))
         }
     }
 }
@@ -187,32 +187,23 @@ fn resolve_prompt_pane(agent: &AgentSnapshot) -> Result<String, String> {
     }
 }
 
-pub fn submit_owner_prompt(target: &str, text: &str) -> Result<String, String> {
-    let status_at_submission = list_agents()?
-        .iter()
-        .find(|agent| agent.terminal_id == target)
-        .map(|agent| agent.agent_status.trim().to_owned())
-        .unwrap_or_default();
+pub fn submit_owner_prompt(target: &str, text: &str) -> Result<(), String> {
     record_owner_prompt_submission(target, text);
-    let result = agent_prompt(target, text);
-    if result.is_err() {
-        forget_owner_prompt_submission(target, text);
-        return result;
+    let sent = terminal_send(target, text, false)
+        .inspect_err(|_| forget_owner_prompt_submission(target, text))?;
+    if !stall_recovery_applies(&sent) {
+        return Ok(());
     }
-    if !stall_recovery_applies(&status_at_submission, &result) {
-        return result;
+    terminal_keys(target, &["enter"])?;
+    if terminal_started(target, sent.turn, STALL_RECOVERY_POLL_BOUND)? {
+        return Ok(());
     }
-    agent_send_keys(target, &["enter"])?;
-    if pane_left_idle(target, STALL_RECOVERY_POLL_BOUND)? {
-        return result;
-    }
-    agent_send_keys(target, &["ctrl+u"])?;
-    agent_prompt(target, text)
+    terminal_keys(target, &["ctrl+u"])?;
+    terminal_send(target, text, false).map(drop)
 }
 
-fn stall_recovery_applies(status_at_submission: &str, result: &Result<String, String>) -> bool {
-    matches!(status_at_submission, STATUS_IDLE | STATUS_DONE)
-        && result.as_deref() == Ok(PROMPT_ACKNOWLEDGED_UNCONFIRMED)
+fn stall_recovery_applies(sent: &Sent) -> bool {
+    sent.started != Some(true) && matches!(sent.status.as_deref(), Some(STATUS_IDLE | STATUS_DONE))
 }
 
 fn record_owner_prompt_submission(pane_id: &str, text: &str) {
@@ -265,13 +256,11 @@ pub fn take_owner_prompt_suppression(pane_id: &str, text: &str) -> bool {
     true
 }
 
-fn pane_left_idle(target: &str, bound: Duration) -> Result<bool, String> {
+fn terminal_started(target: &str, turn: u64, bound: Duration) -> Result<bool, String> {
     let start = Instant::now();
     loop {
-        let left_idle = list_agents()?
-            .iter()
-            .any(|agent| agent.terminal_id == target && agent.agent_status.trim() != STATUS_IDLE);
-        if left_idle {
+        let (status, now) = terminal_turn(target)?;
+        if status.as_deref() == Some(STATUS_WORKING) || now > turn {
             return Ok(true);
         }
         if start.elapsed() >= bound {
@@ -339,9 +328,8 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        OWNER_PROMPT_SUPPRESSIONS, PROMPT_ACKNOWLEDGED_UNCONFIRMED, agent_list_failure_reply,
-        has_prompt_content, retain_present_panes, stall_recovery_applies,
-        take_owner_prompt_suppression,
+        OWNER_PROMPT_SUPPRESSIONS, Sent, agent_list_failure_reply, has_prompt_content,
+        retain_present_panes, stall_recovery_applies, take_owner_prompt_suppression,
     };
 
     #[test]
@@ -364,26 +352,22 @@ mod tests {
     }
 
     #[test]
-    fn stall_recovery_runs_only_for_an_unconfirmed_prompt_to_an_idle_or_done_pane() {
-        let unconfirmed = Ok(PROMPT_ACKNOWLEDGED_UNCONFIRMED.to_owned());
-        let confirmed = Ok("acknowledged".to_owned());
-        let failed = Err("agent.prompt failed".to_owned());
+    fn stall_recovery_runs_only_for_an_unstarted_prompt_to_an_idle_or_done_terminal() {
         let cases = [
-            ("idle", &unconfirmed, true),
-            ("done", &unconfirmed, true),
-            ("working", &unconfirmed, false),
-            ("blocked", &unconfirmed, false),
-            ("unknown", &unconfirmed, false),
-            ("", &unconfirmed, false),
-            ("idle", &confirmed, false),
-            ("done", &failed, false),
+            (Some(false), Some("idle"), true),
+            (Some(false), Some("done"), true),
+            (Some(false), Some("working"), false),
+            (Some(false), Some("blocked"), false),
+            (Some(true), Some("idle"), false),
+            (Some(true), Some("working"), false),
         ];
-        for (status, result, expected) in cases {
-            assert_eq!(
-                stall_recovery_applies(status, result),
-                expected,
-                "{status:?} {result:?}"
-            );
+        for (started, status, expected) in cases {
+            let sent = Sent {
+                started,
+                status: status.map(str::to_owned),
+                turn: 0,
+            };
+            assert_eq!(stall_recovery_applies(&sent), expected, "{sent:?}");
         }
     }
 

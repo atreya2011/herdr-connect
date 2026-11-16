@@ -14,7 +14,7 @@ use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use crate::activity::{ACTIVITY_KIND, ActivityFrame};
 use crate::chat::{Ack, Chat, Component};
 use crate::herdr::{
-    STATUS_BLOCKED, agent_read_detection, agent_send_keys, pane_send_text, stop_agent,
+    STATUS_BLOCKED, agent_read_detection, stop_agent, terminal_keys, terminal_send,
 };
 use crate::permission::{Decision, DecisionBehavior, Interaction};
 use crate::question::{Answer, AnswerStep, Question, answer_steps, dialog_shows_question};
@@ -509,9 +509,9 @@ fn type_steps(pane_id: &str, steps: &[AnswerStep]) -> Result<(), String> {
             }
             first = false;
             if is_key {
-                agent_send_keys(pane_id, &[input])?;
+                terminal_keys(pane_id, &[input])?;
             } else {
-                pane_send_text(pane_id, input)?;
+                terminal_send(pane_id, input, true)?;
             }
         }
     }

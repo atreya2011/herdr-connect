@@ -36,7 +36,9 @@ const RPC_ID_KEY: &str = "id";
 const ERROR_CODE_KEY: &str = "code";
 const ERROR_KEY: &str = "error";
 const ERROR_MESSAGE_KEY: &str = "message";
-const TARGET_KEY: &str = "target";
+const RPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const SEND_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const INTERRUPT_STILL_WORKING: &str = "still_working";
 
 static RPC_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -189,6 +191,10 @@ fn read_response(method: &str, id: &str, stream: impl std::io::Read) -> Result<V
 }
 
 pub fn hc_call(method: &str, params: &Value) -> Result<Value, String> {
+    hc_call_within(method, params, RPC_READ_TIMEOUT)
+}
+
+fn hc_call_within(method: &str, params: &Value, read_timeout: Duration) -> Result<Value, String> {
     let path = hc_socket_path()?;
     let id = next_rpc_id();
     let request = json!({"jsonrpc": "2.0", RPC_ID_KEY: id, "method": method, "params": params});
@@ -198,7 +204,7 @@ pub fn hc_call(method: &str, params: &Value) -> Result<Value, String> {
         .set_write_timeout(Some(Duration::from_secs(4)))
         .map_err(|e| e.to_string())?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(read_timeout))
         .map_err(|e| e.to_string())?;
     writeln!(stream, "{request}").map_err(|e| e.to_string())?;
     read_response(method, &id, stream).map_err(|error| {
@@ -689,59 +695,58 @@ fn request_rpc_result_with_params_and_timeout(
         .ok_or_else(|| format!("herdr {method} response has neither result nor error"))
 }
 
-pub const PROMPT_ACKNOWLEDGED_UNCONFIRMED: &str = "prompt submitted; Herdr state unconfirmed";
-
-fn acknowledge_prompt_result(result: Result<String, String>) -> Result<String, String> {
-    match result {
-        Err(error) if is_agent_prompt_stalled(&error) => {
-            Ok(PROMPT_ACKNOWLEDGED_UNCONFIRMED.to_owned())
-        }
-        result => result,
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Sent {
+    pub started: Option<bool>,
+    pub status: Option<String>,
+    pub turn: u64,
 }
 
-fn is_agent_prompt_stalled(error: &str) -> bool {
-    error
-        .strip_prefix("herdr agent.prompt failed: ")
-        .and_then(|error| error.split_whitespace().next())
-        .is_some_and(|code| code.trim_matches('"') == "agent_prompt_stalled")
+pub fn terminal_send(terminal: &str, text: &str, force: bool) -> Result<Sent, String> {
+    let sent = hc_call_within(
+        "terminal.send",
+        &json!({"terminal": terminal, "text": text, "force": force}),
+        SEND_READ_TIMEOUT,
+    )?;
+    serde_json::from_value(sent).map_err(|error| format!("hc terminal.send result: {error}"))
 }
 
-pub fn agent_prompt(target: &str, text: &str) -> Result<String, String> {
-    let params = json!({
-        TARGET_KEY: target,
-        "text": text,
-        "wait": {
-            "until": [STATUS_IDLE, STATUS_DONE, STATUS_BLOCKED, STATUS_WORKING],
-            "timeout_ms": 6000,
-        },
-    });
-    acknowledge_prompt_result(request_rpc_result_with_params_and_timeout(
-        "agent.prompt",
-        &params,
-        Duration::from_secs(10),
+pub fn terminal_keys(terminal: &str, keys: &[&str]) -> Result<(), String> {
+    hc_call(
+        "terminal.keys",
+        &json!({"terminal": terminal, "keys": keys}),
+    )
+    .map(|_| ())
+}
+
+pub fn terminal_turn(terminal: &str) -> Result<(Option<String>, u64), String> {
+    let terminal = hc_call("terminal.get", &json!({"terminal": terminal}))?;
+    Ok((
+        terminal
+            .pointer("/status/state")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        terminal
+            .get("turn")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
     ))
 }
 
-pub fn agent_send_keys(target: &str, keys: &[&str]) -> Result<String, String> {
-    request_rpc_result_with_params(
-        "agent.send_keys",
-        &json!({TARGET_KEY: target, "keys": keys}),
-    )
-}
-
 pub fn stop_agent(terminal_id: &str) -> Result<(), String> {
-    if list_agents()?.iter().any(|agent| {
+    if !list_agents()?.iter().any(|agent| {
         agent.terminal_id == terminal_id
             && matches!(agent.agent_status.as_str(), STATUS_WORKING | STATUS_BLOCKED)
     }) {
-        agent_send_keys(terminal_id, &["esc"])?;
+        return Ok(());
     }
-    Ok(())
-}
-
-pub fn pane_send_text(pane_id: &str, text: &str) -> Result<String, String> {
-    request_rpc_result_with_params("pane.send_text", &json!({"pane_id": pane_id, "text": text}))
+    let outcome = hc_call("terminal.interrupt", &json!({"terminal": terminal_id}))?;
+    match outcome.get("outcome").and_then(Value::as_str) {
+        Some(INTERRUPT_STILL_WORKING) => {
+            Err(format!("{terminal_id} is still working after the stop key"))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn tab_close(tab_id: &str) -> Result<String, String> {
@@ -852,8 +857,8 @@ mod tests {
 
     use super::{
         AgentSession, AgentSnapshot, HerdrSpace, HerdrSubscription, HerdrTab, Layout, NAME_WORDS,
-        acknowledge_prompt_result, agents_in, codex_session_in, generated_tab_name, parse_layout,
-        rename_failure_to_report, rings_doorbell, tabs_needing_names,
+        agents_in, codex_session_in, generated_tab_name, parse_layout, rename_failure_to_report,
+        rings_doorbell, tabs_needing_names,
     };
 
     fn frame(kind: &str) -> Value {
@@ -1085,31 +1090,6 @@ mod tests {
             ))
         );
         assert_eq!(gone, Ok(None));
-    }
-
-    #[test]
-    fn prompt_stalls_are_acknowledged_but_real_errors_are_preserved() {
-        let cases = [
-            (
-                Err("herdr agent.prompt failed: agent_prompt_stalled state was not observed"),
-                Ok("prompt submitted; Herdr state unconfirmed"),
-            ),
-            (
-                Err("herdr RPC connect failed: no socket"),
-                Err("herdr RPC connect failed: no socket"),
-            ),
-            (
-                Err("herdr agent.prompt failed: agent_not_found agent_prompt_stalled"),
-                Err("herdr agent.prompt failed: agent_not_found agent_prompt_stalled"),
-            ),
-            (Ok("{\"state\":\"working\"}"), Ok("{\"state\":\"working\"}")),
-        ];
-        for (result, expected) in cases {
-            assert_eq!(
-                acknowledge_prompt_result(result.map(str::to_owned).map_err(str::to_owned)),
-                expected.map(str::to_owned).map_err(str::to_owned)
-            );
-        }
     }
 
     #[test]
