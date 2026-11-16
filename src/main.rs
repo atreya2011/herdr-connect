@@ -2294,6 +2294,8 @@ async fn run_connected_bridge<C: Chat>(
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
+    mod hc_activity;
+    #[cfg(unix)]
     mod hc_bridge;
     #[cfg(unix)]
     mod hc_input;

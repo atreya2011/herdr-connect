@@ -34,13 +34,15 @@ const CODEX_TAB: &str = "testrun-hc-codex";
 pub(super) const INPUT_SPACE: &str = "testrun-hc-input";
 const UNNAMED_SPACE: &str = "testrun-hc-unnamed";
 pub(super) const PERMISSION_SPACE: &str = "testrun-hc-permission";
-const SPACES: [&str; 6] = [
+pub(super) const ACTIVITY_SPACE: &str = "testrun-hc-activity";
+const SPACES: [&str; 7] = [
     SPACE,
     RENAMED_SPACE,
     CODEX_SPACE,
     INPUT_SPACE,
     UNNAMED_SPACE,
     PERMISSION_SPACE,
+    ACTIVITY_SPACE,
 ];
 const PROMPT: &str = "Reply with exactly the single word alpha and nothing else.";
 const STEP: Duration = Duration::from_secs(180);
