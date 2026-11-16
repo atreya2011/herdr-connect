@@ -65,20 +65,7 @@ fn herdr_app(command: &str, params: &Value) -> Result<Value, String> {
             "HERDR_APP_HOME is unset: point it at the home of a running herdr-app window".into(),
         );
     }
-    let output = Command::new("herdr-app")
-        .args(["do", command, &params.to_string()])
-        .output()
-        .map_err(|error| format!("herdr-app do {command}: {error}"))?;
-    let value: Value = serde_json::from_slice(&output.stdout).map_err(|error| {
-        format!(
-            "herdr-app do {command} printed no JSON ({error}): {}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-    })?;
-    if !output.status.success() || value.get("error").is_some() {
-        return Err(format!("herdr-app do {command} failed: {value}"));
-    }
-    Ok(value)
+    herdr_connect_rs::herdr_app(command, params)
 }
 
 fn hc(args: &[&str]) -> Result<Value, String> {

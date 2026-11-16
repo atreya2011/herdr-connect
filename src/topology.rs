@@ -484,6 +484,11 @@ fn thread_tab_suffix(name: &str) -> Option<&str> {
     trimmed.rfind(" [").map(|start| &trimmed[start + 2..])
 }
 
+fn is_tab_id(text: &str) -> bool {
+    text.strip_prefix("tb")
+        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 #[derive(Default)]
 struct OwnedTopology {
     production: bool,
@@ -560,16 +565,16 @@ pub fn remember_tab_threads(threads: &[Channel]) {
         let Some(parent) = thread.parent_id else {
             continue;
         };
-        let Some(space_id) = owned.workspaces.get(&parent) else {
+        if !owned.workspaces.contains_key(&parent) {
             continue;
-        };
+        }
         let Some(name) = thread.name.as_ref() else {
             continue;
         };
         let Some(tab_id) = thread_tab_suffix(name) else {
             continue;
         };
-        if tab_id.starts_with(&format!("{space_id}:t")) {
+        if is_tab_id(tab_id) {
             let tab_id = tab_id.to_owned();
             let name = name.clone();
             owned.threads.insert(
@@ -741,16 +746,13 @@ pub async fn topology_absent_from_herdr<S: std::hash::BuildHasher + Sync>(
             .cloned()
             .collect();
         threads.extend(archived_threads(client, channel.id).await?);
-        let tab_id_prefix = format!("{space_id}:t");
         absent.extend(threads.into_iter().filter(|thread| {
             workspace_absent
                 || thread
                     .name
                     .as_deref()
                     .and_then(thread_tab_suffix)
-                    .is_some_and(|tab_id| {
-                        tab_id.starts_with(&tab_id_prefix) && !live_tab_ids.contains(tab_id)
-                    })
+                    .is_some_and(|tab_id| is_tab_id(tab_id) && !live_tab_ids.contains(tab_id))
         }));
     }
     Ok(absent)

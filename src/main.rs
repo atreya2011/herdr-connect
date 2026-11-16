@@ -6314,14 +6314,18 @@ mod tests {
     #[test]
     fn rename_errors_are_pruned_with_their_closed_tab() {
         let mut state = BridgeState::<Discord>::default();
-        state.rename_errors_reported.insert("w-1:3".to_owned());
-        state.rename_errors_reported.insert("w-1:4".to_owned());
-        let current_tabs = HashSet::from(["w-1:4".to_owned()]);
+        state
+            .rename_errors_reported
+            .insert("tb9a2e7c51f03d4b88a1e6c4f7d2b09e15".to_owned());
+        state
+            .rename_errors_reported
+            .insert("tbd47b0e3a91c64f25e8b3a7c0f19d6e42".to_owned());
+        let current_tabs = HashSet::from(["tbd47b0e3a91c64f25e8b3a7c0f19d6e42".to_owned()]);
         let none = HashSet::new();
         super::prune_departed_state(&mut state, &none, &current_tabs);
         assert_eq!(
             state.rename_errors_reported,
-            HashSet::from(["w-1:4".to_owned()])
+            HashSet::from(["tbd47b0e3a91c64f25e8b3a7c0f19d6e42".to_owned()])
         );
     }
 
@@ -7769,7 +7773,7 @@ mod tests {
         let live_orphan_thread = create_guild_thread(
             guild,
             live_channel.id,
-            &format!("testrun-orphan [{}:t9Z]", route.space_id),
+            "testrun-orphan [tb00000000000000000000000000000000]",
         )
         .await?;
         let bystander_thread =

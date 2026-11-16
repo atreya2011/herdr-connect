@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::ops::Deref;
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -13,8 +14,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-
-use crate::config::ENV_HOME;
 
 pub const STATUS_IDLE: &str = "idle";
 pub const STATUS_WORKING: &str = "working";
@@ -632,69 +631,6 @@ impl HerdrSubscription {
     }
 }
 
-fn legacy_socket_path() -> Result<PathBuf, String> {
-    std::env::var_os("HERDR_SOCKET_PATH").map_or_else(
-        || {
-            std::env::var_os(ENV_HOME)
-                .filter(|home| !home.is_empty())
-                .map(|home| Path::new(&home).join(".config/herdr/herdr.sock"))
-                .ok_or_else(|| "HOME is not configured and HERDR_SOCKET_PATH is unset".to_owned())
-        },
-        |path| Ok(PathBuf::from(path)),
-    )
-}
-
-fn request_rpc_result_with_params(method: &str, params: &Value) -> Result<String, String> {
-    request_rpc_result_with_params_and_timeout(method, params, Duration::from_secs(4))
-}
-
-fn request_rpc_result_with_params_and_timeout(
-    method: &str,
-    params: &Value,
-    read_timeout: Duration,
-) -> Result<String, String> {
-    let path = legacy_socket_path()?;
-    let id = next_rpc_id();
-    let request = json!({RPC_ID_KEY: id, "method": method, "params": params});
-    let mut stream = connect_blocking(&path, Duration::from_secs(4))
-        .map_err(|error| format!("herdr RPC {error}"))?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(4)))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_read_timeout(Some(read_timeout))
-        .map_err(|e| e.to_string())?;
-    writeln!(stream, "{request}").map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    BufReader::new(stream)
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    let response: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-    if let Some(error) = response.get(ERROR_KEY) {
-        return Err(format!(
-            "herdr {method} failed: {} {}",
-            error.get(ERROR_CODE_KEY).unwrap_or(&Value::Null),
-            error
-                .get(ERROR_MESSAGE_KEY)
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error")
-        ));
-    }
-    let returned_id = response
-        .get(RPC_ID_KEY)
-        .and_then(Value::as_str)
-        .unwrap_or("<missing>");
-    if returned_id != id {
-        return Err(format!(
-            "herdr returned response id {returned_id} for request {id}"
-        ));
-    }
-    response
-        .get("result")
-        .map(Value::to_string)
-        .ok_or_else(|| format!("herdr {method} response has neither result nor error"))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Sent {
     pub started: Option<bool>,
@@ -749,25 +685,45 @@ pub fn stop_agent(terminal_id: &str) -> Result<(), String> {
     }
 }
 
-pub fn tab_close(tab_id: &str) -> Result<String, String> {
-    request_rpc_result_with_params("tab.close", &json!({"tab_id": tab_id}))
+pub fn herdr_app(command: &str, params: &Value) -> Result<Value, String> {
+    let output = Command::new("herdr-app")
+        .args(["do", command, &params.to_string()])
+        .output()
+        .map_err(|error| format!("herdr-app do {command}: {error}"))?;
+    let printed = serde_json::from_slice::<Value>(&output.stdout).ok();
+    let error = printed
+        .as_ref()
+        .and_then(|value| value.get(ERROR_KEY))
+        .map(|error| {
+            error
+                .as_str()
+                .map_or_else(|| error.to_string(), str::to_owned)
+        });
+    match (output.status.success(), printed, error) {
+        (true, Some(value), None) => Ok(value),
+        (_, _, Some(error)) => Err(format!("herdr-app do {command} failed: {error}")),
+        _ => Err(format!(
+            "herdr-app do {command} failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
 }
 
-pub fn workspace_close(workspace_id: &str) -> Result<String, String> {
-    request_rpc_result_with_params("workspace.close", &json!({"workspace_id": workspace_id}))
+pub fn tab_close(tab_id: &str) -> Result<(), String> {
+    herdr_app("tab.close", &json!({"id": tab_id, "confirmed": true})).map(drop)
 }
 
-pub fn tab_rename(tab_id: &str, label: &str) -> Result<(), String> {
-    request_rpc_result_with_params("tab.rename", &json!({"tab_id": tab_id, "label": label}))
-        .map(|_| ())
+pub fn space_close(space_id: &str) -> Result<(), String> {
+    herdr_app("space.close", &json!({"id": space_id, "confirmed": true})).map(drop)
 }
 
-pub fn workspace_rename(workspace_id: &str, label: &str) -> Result<(), String> {
-    request_rpc_result_with_params(
-        "workspace.rename",
-        &json!({"workspace_id": workspace_id, "label": label}),
-    )
-    .map(|_| ())
+pub fn tab_rename(tab_id: &str, name: &str) -> Result<(), String> {
+    herdr_app("tab.rename", &json!({"id": tab_id, "name": name})).map(drop)
+}
+
+pub fn space_rename(space_id: &str, name: &str) -> Result<(), String> {
+    herdr_app("space.rename", &json!({"id": space_id, "name": name})).map(drop)
 }
 
 const NAME_WORDS: [&str; 64] = [
@@ -844,7 +800,7 @@ fn rename_failure_to_report(
         }
         Err(error) => reported
             .insert(tab_id.to_owned())
-            .then(|| format!("herdr tab.rename {tab_id} failed: {error}")),
+            .then(|| format!("naming tab {tab_id}: {error}")),
     }
 }
 
@@ -1094,7 +1050,12 @@ mod tests {
 
     #[test]
     fn generated_tab_names_are_deterministic_three_word_names_from_the_word_list() {
-        for tab_id in ["w-1:1", "w-1:2", "w-9:14", "testrun-tab"] {
+        for tab_id in [
+            "tb0c3f9a7e21d84b6f95a0e1c7d3b28f4a",
+            "tb5e81d2c49a0f4e37b6c8d1a2f9e05b73",
+            "tbe8c5b13f6a7d4029b7f2c6e0a48d1b3c",
+            "testrun-tab",
+        ] {
             let name = generated_tab_name(tab_id);
             assert_eq!(
                 name,
@@ -1107,21 +1068,20 @@ mod tests {
                 assert!(NAME_WORDS.contains(&word), "{word} is in the word list");
             }
         }
-        for siblings in [
-            ["w-1:1", "w-1:2", "w-1:3"],
-            ["w25:t35", "w25:t36", "w25:t37"],
-            ["w1W:t1", "w1W:t2", "w1W:t4"],
-        ] {
-            let first_words: std::collections::HashSet<String> = siblings
-                .iter()
-                .map(|id| generated_tab_name(id).split('-').next().unwrap().to_owned())
-                .collect();
-            assert_eq!(
-                first_words.len(),
-                siblings.len(),
-                "sibling ids {siblings:?} differ in their first word"
-            );
-        }
+        let siblings = [
+            "tb0c3f9a7e21d84b6f95a0e1c7d3b28f4a",
+            "tb5e81d2c49a0f4e37b6c8d1a2f9e05b73",
+            "tb9a2e7c51f03d4b88a1e6c4f7d2b09e15",
+        ];
+        let first_words: std::collections::HashSet<String> = siblings
+            .iter()
+            .map(|id| generated_tab_name(id).split('-').next().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            first_words.len(),
+            siblings.len(),
+            "sibling ids {siblings:?} differ in their first word"
+        );
         let mut sorted = NAME_WORDS.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -1163,23 +1123,23 @@ mod tests {
 
     #[test]
     fn only_numeric_labelled_tabs_with_a_reported_session_are_named() {
-        let generated = generated_tab_name("w-1:5");
+        let generated = generated_tab_name("tb31f6a8d07e2c4b59d0a4e8b1c73f5a96");
         let agents = [
-            agent_in_tab("w-1:1", true),
-            agent_in_tab("w-1:2", true),
-            agent_in_tab("w-1:3", false),
-            agent_in_tab("w-1:5", true),
+            agent_in_tab("tb0c3f9a7e21d84b6f95a0e1c7d3b28f4a", true),
+            agent_in_tab("tb5e81d2c49a0f4e37b6c8d1a2f9e05b73", true),
+            agent_in_tab("tb9a2e7c51f03d4b88a1e6c4f7d2b09e15", false),
+            agent_in_tab("tb31f6a8d07e2c4b59d0a4e8b1c73f5a96", true),
         ];
         let tabs = [
-            tab("w-1:1", "3"),
-            tab("w-1:2", "build"),
-            tab("w-1:3", "4"),
-            tab("w-1:4", "5"),
-            tab("w-1:5", &generated),
+            tab("tb0c3f9a7e21d84b6f95a0e1c7d3b28f4a", "3"),
+            tab("tb5e81d2c49a0f4e37b6c8d1a2f9e05b73", "build"),
+            tab("tb9a2e7c51f03d4b88a1e6c4f7d2b09e15", "4"),
+            tab("tbd47b0e3a91c64f25e8b3a7c0f19d6e42", "5"),
+            tab("tb31f6a8d07e2c4b59d0a4e8b1c73f5a96", &generated),
         ];
         assert_eq!(
             tabs_needing_names(&agents, &tabs),
-            [(0, generated_tab_name("w-1:1"))],
+            [(0, generated_tab_name("tb0c3f9a7e21d84b6f95a0e1c7d3b28f4a"))],
             "owner labels, session-less tabs, agentless tabs, and generated names are left alone"
         );
     }
@@ -1189,18 +1149,30 @@ mod tests {
         let mut reported = std::collections::HashSet::new();
         let failure = || Err("socket gone".to_owned());
         let steps: [(&str, Result<(), String>, Option<&str>); 6] = [
-            ("w-1:1", failure(), Some("socket gone")),
-            ("w-1:1", failure(), None),
-            ("w-1:2", failure(), Some("socket gone")),
-            ("w-1:1", Ok(()), None),
-            ("w-1:1", failure(), Some("socket gone")),
-            ("w-1:2", failure(), None),
+            (
+                "tb0c3f9a7e21d84b6f95a0e1c7d3b28f4a",
+                failure(),
+                Some("socket gone"),
+            ),
+            ("tb0c3f9a7e21d84b6f95a0e1c7d3b28f4a", failure(), None),
+            (
+                "tb5e81d2c49a0f4e37b6c8d1a2f9e05b73",
+                failure(),
+                Some("socket gone"),
+            ),
+            ("tb0c3f9a7e21d84b6f95a0e1c7d3b28f4a", Ok(()), None),
+            (
+                "tb0c3f9a7e21d84b6f95a0e1c7d3b28f4a",
+                failure(),
+                Some("socket gone"),
+            ),
+            ("tb5e81d2c49a0f4e37b6c8d1a2f9e05b73", failure(), None),
         ];
         for (tab_id, outcome, expected) in steps {
             assert_eq!(
                 rename_failure_to_report(tab_id, outcome, &mut reported).as_deref(),
                 expected
-                    .map(|text| format!("herdr tab.rename {tab_id} failed: {text}"))
+                    .map(|text| format!("naming tab {tab_id}: {text}"))
                     .as_deref(),
                 "{tab_id}"
             );

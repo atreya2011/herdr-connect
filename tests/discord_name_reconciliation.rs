@@ -18,8 +18,8 @@ mod real_guild {
     use super::support::{Guild, channel, cleanup, guild};
     use herdr_connect_rs::{
         Chat, ChatScope, Discord, GuildRename, Inbound, Renamed, TopologyCache, TopologyRoute,
-        format_thread_name, space_list_result, tab_list_result, tab_rename, workspace_channel_name,
-        workspace_rename,
+        format_thread_name, space_list_result, space_rename, tab_list_result, tab_rename,
+        workspace_channel_name,
     };
 
     struct Fixture {
@@ -262,7 +262,7 @@ mod real_guild {
         chat.handle_rename(rename, move |renamed| match renamed {
             Renamed::Tab { tab_id, label } if tab_id == tab => tab_rename(&tab_id, &label),
             Renamed::Space { space_id, label } if space_id == workspace => {
-                workspace_rename(&space_id, &label)
+                space_rename(&space_id, &label)
             }
             other => Err(format!(
                 "refused Herdr rename outside the fixture: {other:?}"

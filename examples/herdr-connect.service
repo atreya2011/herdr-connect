@@ -10,7 +10,6 @@ After=default.target
 Type=simple
 WorkingDirectory=%h/herdr-connect-publish
 EnvironmentFile=%h/herdr-connect-publish/.env
-Environment=HERDR_SOCKET_PATH=%h/.config/herdr/herdr.sock
 ExecStart=%h/.cargo/bin/herdr-connect-rs
 Restart=always
 RestartSec=5

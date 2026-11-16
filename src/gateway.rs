@@ -7,7 +7,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::activity::ActivityFrame;
 use crate::broker::{PermissionResponder, handle_component};
 use crate::chat::{Chat, Closed, Inbound, Renamed};
-use crate::{tab_close, tab_rename, workspace_close, workspace_rename};
+use crate::{space_close, space_rename, tab_close, tab_rename};
 
 struct OwnerPromptRequest<C: Chat> {
     responder: Arc<PermissionResponder<C>>,
@@ -50,15 +50,14 @@ async fn process_owner_prompt<C: Chat>(request: OwnerPromptRequest<C>) {
 pub fn close_in_herdr(closed: Closed) -> Result<(), String> {
     match closed {
         Closed::Tab(tab_id) => tab_close(&tab_id),
-        Closed::Space(space_id) => workspace_close(&space_id),
+        Closed::Space(space_id) => space_close(&space_id),
     }
-    .map(drop)
 }
 
 pub fn rename_in_herdr(renamed: Renamed) -> Result<(), String> {
     match renamed {
         Renamed::Tab { tab_id, label } => tab_rename(&tab_id, &label),
-        Renamed::Space { space_id, label } => workspace_rename(&space_id, &label),
+        Renamed::Space { space_id, label } => space_rename(&space_id, &label),
     }
 }
 

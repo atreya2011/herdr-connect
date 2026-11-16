@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use herdr_connect_rs::{
     AgentSnapshot, Chat, ChatError, Closed, Inbound, LogPositions, PermissionResponder, Slack,
-    SlackRoute, handle_component, handle_owner_message, space_list_result, tab_list_result,
-    workspace_close,
+    SlackRoute, handle_component, handle_owner_message, space_close, space_list_result,
+    tab_list_result,
 };
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -337,7 +337,7 @@ impl Owned {
                     .as_ref()
                     .is_some_and(|fixture| fixture.id == workspace.space_id.as_str())
         }) {
-            if let Err(error) = workspace_close(&workspace.space_id) {
+            if let Err(error) = space_close(&workspace.space_id) {
                 errors.push(error);
             }
         }
@@ -646,9 +646,7 @@ impl Driver {
                 self.connection
                     .0
                     .handle_deletion(archive, move |closed| match closed {
-                        Closed::Tab(id) if id == expected_tab => {
-                            herdr_connect_rs::tab_close(&id).map(drop)
-                        }
+                        Closed::Tab(id) if id == expected_tab => herdr_connect_rs::tab_close(&id),
                         _ => Err("refused Herdr close outside the owned workspace".into()),
                     })
                     .await

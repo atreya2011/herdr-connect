@@ -1,16 +1,10 @@
-use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 fn run_with_empty_environment(args: &[&str]) -> Output {
-    let missing_socket: PathBuf = std::env::temp_dir().join(format!(
-        "herdr-connect-rs-startup-{}-missing.sock",
-        std::process::id()
-    ));
     let mut child = Command::new(env!("CARGO_BIN_EXE_herdr-connect-rs"))
         .args(args)
         .env_clear()
-        .env("HERDR_SOCKET_PATH", &missing_socket)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
