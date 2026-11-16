@@ -2334,9 +2334,9 @@ mod tests {
     };
     use herdr_connect_rs::{
         AgentSession, AgentSnapshot, Chat, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, VENDOR_CLAUDE,
-        VENDOR_CODEX, VENDOR_CURSOR, fetch_topology_lists, list_agents, read_claude_incremental,
-        read_codex_incremental, read_cursor_incremental, space_list_result, submit_owner_prompt,
-        subscribe_herdr_events, sync_route, tab_list_result, transition_card_nonce,
+        VENDOR_CODEX, fetch_topology_lists, list_agents, read_claude_incremental,
+        read_codex_incremental, space_list_result, submit_owner_prompt, subscribe_herdr_events,
+        sync_route, tab_list_result, transition_card_nonce,
     };
 
     #[test]
@@ -3097,11 +3097,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn cursor_testrun_dir(home: &Path) -> PathBuf {
-        home.join(".cache/herdr-connect-testrun/testrun-cursor")
-    }
-
-    #[cfg(unix)]
     fn codex_testrun_dir(home: &Path) -> PathBuf {
         home.join(".cache/herdr-connect-testrun/testrun-codex")
     }
@@ -3462,7 +3457,6 @@ mod tests {
         let vendor_args: &[&str] = match kind {
             "claude" => &["--model", "haiku"],
             "codex" => &["--no-daemon", "--model", "gpt-5.6-luna"],
-            "cursor" => &["--yolo"],
             other => return Err(format!("unsupported live-capture test kind: {other}")),
         };
         let bound = Duration::from_secs(10);
@@ -3504,7 +3498,6 @@ mod tests {
         let label = format!("{LIVE_CAPTURE_LABEL}-{kind}");
         let cwd_dir = match kind {
             "codex" => codex_testrun_dir(&home),
-            "cursor" => cursor_testrun_dir(&home),
             _ => claude_testrun_dir(&home),
         };
         clear_directory_contents(&cwd_dir)?;
@@ -3669,7 +3662,6 @@ mod tests {
         let expected_count = match kind {
             "claude" => read_claude_incremental(&log_path, 0)?.0.len(),
             "codex" => read_codex_incremental(&log_path, 0)?.0.len(),
-            "cursor" => read_cursor_incremental(&log_path, 0)?.0.len(),
             other => return Err(format!("unsupported vendor for structural count: {other}")),
         };
         let messages = thread_messages(guild, thread).await?;
@@ -3780,10 +3772,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial]
-    async fn live_capture_posts_first_live_text_before_settle_for_each_vendor() {
-        for kind in ["claude", "cursor"] {
-            run_live_capture_test(kind).await;
-        }
+    async fn live_capture_posts_first_live_text_before_settle_for_claude() {
+        run_live_capture_test("claude").await;
     }
 
     #[cfg(unix)]
@@ -4643,14 +4633,6 @@ mod tests {
     async fn terminal_origin_codex_prompt_mirrors_new_prompts_and_suppresses_bridge_submitted_ones()
     {
         run_terminal_origin_prompt_test(VENDOR_CODEX).await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial]
-    async fn terminal_origin_cursor_prompt_mirrors_new_prompts_and_suppresses_bridge_submitted_ones()
-     {
-        run_terminal_origin_prompt_test(VENDOR_CURSOR).await;
     }
 
     #[cfg(unix)]
