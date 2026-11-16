@@ -2292,6 +2292,8 @@ mod tests {
     #[cfg(unix)]
     mod hc_bridge;
     #[cfg(unix)]
+    mod hc_input;
+    #[cfg(unix)]
     mod slack_owner;
 
     use std::collections::{HashMap, HashSet};

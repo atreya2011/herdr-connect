@@ -28,18 +28,19 @@ const RENAMED_TAB: &str = "testrun-hc-renamed";
 const RENAMED_SPACE: &str = "testrun-hc-bridged";
 const CODEX_SPACE: &str = "testrun-hc-codex";
 const CODEX_TAB: &str = "testrun-hc-codex";
-const SPACES: [&str; 3] = [SPACE, RENAMED_SPACE, CODEX_SPACE];
+pub(super) const INPUT_SPACE: &str = "testrun-hc-input";
+const SPACES: [&str; 4] = [SPACE, RENAMED_SPACE, CODEX_SPACE, INPUT_SPACE];
 const PROMPT: &str = "Reply with exactly the single word alpha and nothing else.";
 const STEP: Duration = Duration::from_secs(180);
 
-struct Fixture {
-    space: String,
-    tab: String,
-    terminal: String,
+pub(super) struct Fixture {
+    pub(super) space: String,
+    pub(super) tab: String,
+    pub(super) terminal: String,
 }
 
-struct Mirror<C: Chat> {
-    connection: ChatConnection<C>,
+pub(super) struct Mirror<C: Chat> {
+    pub(super) connection: ChatConnection<C>,
     state: BridgeState<C>,
     live: UnboundedReceiver<String>,
 }
@@ -124,7 +125,7 @@ fn start_space(space: &str, tab: &str, cwd: &Path, argv: &Value) -> Result<Fixtu
     })
 }
 
-fn start_fixture(cwd: &Path) -> Result<Fixture, String> {
+pub(super) fn start_claude(space: &str, tab: &str, cwd: &Path) -> Result<Fixture, String> {
     let home = std::env::var("HOME").map_err(|_| "HOME is unset".to_owned())?;
     let hook = format!(
         "{} session --vendor claude",
@@ -133,8 +134,8 @@ fn start_fixture(cwd: &Path) -> Result<Fixture, String> {
     let settings =
         json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": hook}]}]}});
     start_space(
-        SPACE,
-        TAB,
+        space,
+        tab,
         cwd,
         &json!([
             Path::new(&home).join(".local/bin/claude"),
@@ -146,7 +147,7 @@ fn start_fixture(cwd: &Path) -> Result<Fixture, String> {
     )
 }
 
-fn leftover_spaces() -> Result<usize, String> {
+pub(super) fn leftover_spaces() -> Result<usize, String> {
     Ok(layout()?
         .spaces
         .iter()
@@ -154,7 +155,7 @@ fn leftover_spaces() -> Result<usize, String> {
         .count())
 }
 
-fn leftover_terminal(terminal: &str) -> Result<bool, String> {
+pub(super) fn leftover_terminal(terminal: &str) -> Result<bool, String> {
     Ok(hc(&["ls", "--all"])?
         .get("terminals")
         .and_then(Value::as_array)
@@ -163,7 +164,7 @@ fn leftover_terminal(terminal: &str) -> Result<bool, String> {
         .any(|listed| listed.get("address").and_then(Value::as_str) == Some(terminal)))
 }
 
-async fn close_fixture(fixture: &Fixture) -> Result<(), String> {
+pub(super) async fn close_fixture(fixture: &Fixture) -> Result<(), String> {
     if layout()?
         .spaces
         .iter()
@@ -236,7 +237,7 @@ async fn archive_slack_channels(slack: &Slack) -> Result<usize, String> {
     Ok(testrun_slack_channels(slack).await?.len())
 }
 
-async fn slack_channel(
+pub(super) async fn slack_channel(
     slack: &Slack,
     fixture: &Fixture,
 ) -> Result<Option<SlackChannelInfo>, String> {
@@ -254,7 +255,7 @@ async fn slack_channel(
         }))
 }
 
-async fn discord_thread(
+pub(super) async fn discord_thread(
     guild: &BlockedCaptureGuild,
     fixture: &Fixture,
 ) -> Result<Option<twilight_model::channel::Channel>, String> {
@@ -276,14 +277,17 @@ async fn discord_thread(
         }))
 }
 
-struct Bridge {
+pub(super) struct Bridge {
     events: HerdrSubscription,
-    discord: Mirror<Discord>,
-    slack: Mirror<Slack>,
+    pub(super) discord: Mirror<Discord>,
+    pub(super) slack: Mirror<Slack>,
 }
 
 impl Bridge {
-    async fn start(guild: &BlockedCaptureGuild, slack_chat: &Arc<Slack>) -> Result<Self, String> {
+    pub(super) async fn start(
+        guild: &BlockedCaptureGuild,
+        slack_chat: &Arc<Slack>,
+    ) -> Result<Self, String> {
         let mut bridge = Self {
             events: subscribe_herdr_events().await?,
             discord: Mirror::new(discord_tuple(guild)),
@@ -302,7 +306,7 @@ impl Bridge {
         doorbell_snapshot(&self.slack.connection, &mut self.slack.state).await;
     }
 
-    async fn pump<F, Fut>(&mut self, goal: &str, mut reached: F) -> Result<(), String>
+    pub(super) async fn pump<F, Fut>(&mut self, goal: &str, mut reached: F) -> Result<(), String>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<bool, String>>,
@@ -517,7 +521,7 @@ async fn exercise_codex(
     close_and_observe(&mut bridge, guild, slack_chat, fixture).await
 }
 
-async fn chats_without_leftovers() -> Result<(BlockedCaptureGuild, Arc<Slack>), String> {
+pub(super) async fn chats_without_leftovers() -> Result<(BlockedCaptureGuild, Arc<Slack>), String> {
     let guild = blocked_capture_guild()
         .ok_or("DISCORD_TOKEN, DISCORD_GUILD_ID and DISCORD_OWNER_ID must be set")?;
     let slack_chat = Arc::new(
@@ -548,7 +552,7 @@ async fn chats_without_leftovers() -> Result<(BlockedCaptureGuild, Arc<Slack>), 
     Ok((guild, slack_chat))
 }
 
-async fn clean_up(
+pub(super) async fn clean_up(
     guild: &BlockedCaptureGuild,
     slack_chat: &Slack,
     fixture: &Fixture,
@@ -587,7 +591,7 @@ async fn hc_space_is_mirrored_renamed_and_closed_in_discord_and_slack() -> Resul
     let home = std::env::var("HOME").map_err(|_| "HOME is unset".to_owned())?;
     let cwd = claude_testrun_dir(Path::new(&home));
     std::fs::create_dir_all(&cwd).map_err(|error| error.to_string())?;
-    let fixture = start_fixture(&cwd)?;
+    let fixture = start_claude(SPACE, TAB, &cwd)?;
     let result = exercise(&guild, &slack_chat, &fixture).await;
     clean_up(&guild, &slack_chat, &fixture, result).await
 }
