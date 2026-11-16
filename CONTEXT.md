@@ -31,7 +31,7 @@ The non-interactive Discord card or Slack message posted when a pane goes blocke
 _Avoid_: Transition card, end card, notification, log dump
 
 **Reported session**:
-The vendor session identity supplied by the agent's Herdr integration. Codex supplies it correctly only when the pane runs `codex --no-daemon`; the shared daemon runs hooks with another pane's environment. Codex reports it only when the first prompt is submitted, at the same moment it creates the session log.
+The vendor session identity of an agent terminal. For Claude, it is the `herdr-connect.session` terminal label that Claude's `SessionStart` hook sets. For Codex, it is the `session_meta` id of the rollout file that the terminal's foreground Codex process holds open; Codex creates that file when the first prompt is submitted.
 _Avoid_: Terminal session, inferred session
 
 **Owner prompt**:

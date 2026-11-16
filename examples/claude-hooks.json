@@ -1,5 +1,15 @@
 {
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "herdr-connect-rs session --vendor claude"
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "",

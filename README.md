@@ -19,7 +19,7 @@ cargo test tests::slack_owner::owner_acceptance_runs_in_order -- --ignored --exa
 
 ## Architecture
 
-Each bridge process connects Herdr to Discord or Slack through the shared chat interface. Discord events arrive over its Gateway WebSocket; Slack events and button taps arrive over Socket Mode. Both adapters use their service's HTTP API for delivery and Herdr's Unix socket for agent operations.
+Each bridge process connects Herdr to Discord or Slack through the shared chat interface. Discord events arrive over its Gateway WebSocket; Slack events and button taps arrive over Socket Mode. Both adapters use their service's HTTP API for delivery. Discovery and events come from the herdr-core `hc` server's Unix socket; prompts, keys, renames, and closes still go to the old Herdr socket.
 
 ```mermaid
 flowchart LR
@@ -27,7 +27,9 @@ flowchart LR
   discord[Discord]
   slack[Slack]
   bridge[herdr-connect-rs]
+  hc[hc server]
   herdr[Herdr]
+  terminals[Agent terminals]
   panes[Agent panes]
 
   owner -->|message in a tab thread| discord
@@ -36,8 +38,10 @@ flowchart LR
   slack -->|Socket Mode: events and button taps| bridge
   bridge -->|HTTP: cards, channels, threads| discord
   bridge -->|HTTP: messages, cards, channels, status| slack
-  bridge -->|"Unix JSON-RPC events.subscribe doorbell"| herdr
-  bridge -->|"Unix JSON-RPC: agent.list, tab.list, agent.prompt"| herdr
+  bridge -->|"hc JSON-RPC events.subscribe doorbell"| hc
+  bridge -->|"hc JSON-RPC: doc.get herdr-app, terminal.list, terminal.label"| hc
+  bridge -->|"Herdr JSON-RPC: agent.prompt, agent.send_keys, tab.rename, tab.close"| herdr
+  hc --> terminals
   herdr --> panes
 ```
 
@@ -45,7 +49,7 @@ flowchart LR
 
 The following topology and delivery rules describe Discord. Slack uses the tab channels described above; both adapters share the session watchers and agent interaction logic.
 
-- **Herdr → Discord:** at startup, the bridge lists agents and tabs and syncs eligible workspace channels and tab threads in a task beside the event loop. It then deletes obsolete topology within its scope: production preserves `testrun-` resources, and test bridges preserve production resources. A Herdr subscribe event wakes the bridge to list agents and tabs and diff snapshots. The mirror is four rules, one watcher per pane:
+- **Herdr → Discord:** at startup, the bridge reads spaces and tabs from the `herdr-app` hc doc and agents from hc `terminal.list`, and syncs eligible workspace channels and tab threads in a task beside the event loop. It then deletes obsolete topology within its scope: production preserves `testrun-` resources, and test bridges preserve production resources. Every frame on one hc `events.subscribe` stream except `heartbeat` and `size` wakes the bridge to read both again and diff snapshots; a dropped stream resubscribes with backoff from 250 ms to 30 s. hc sends no close or rename events, so a space or tab missing from the next snapshot closes its chat topology, and a changed label renames it. A `herdr-app` doc at version 0 is an error, because herdr-app has never written its layout. A terminal is an agent when hc reports its app as `claude-code` or `codex`. A Claude session is the `herdr-connect.session` terminal label that `herdr-connect-rs session --vendor claude` sets from Claude's `SessionStart` hook on the terminal named by `HC_TERMINAL_ID`. A Codex session is the `session_meta` id of the rollout file that the terminal's foreground Codex process holds open. The mirror is four rules, one watcher per pane:
 
   1. **A session-carrying pane appears:** create its tab thread and open one watcher on its vendor log at the saved reading position, or at the current end when this bridge has no saved position -- or at position 0 if the log does not exist on disk yet, so the whole log it later writes is posted. A Codex pane reports its session only when its first prompt is submitted, so a session whose log was created after the bridge first saw the pane without one is also followed from position 0, and the first prompt and its reply are mirrored. For a Codex session with several rollout files, follow the file with the newest filename timestamp; continuation files belong to the same session, and older files are not merged. A pane whose Herdr integration reports no session identity is not mirrored: no tab thread and no card of any kind, until a later snapshot reports one (its workspace channel is per workspace and may still exist because another pane in it has a session). A session-carrying tab whose label is still Herdr's auto-assigned number is renamed, through the bounded `tab.rename` socket request, to a readable `word-word-word` name derived from its tab id, and its thread is named from that label like any owner-given label; owner-given labels are never touched, and a tab already carrying a generated name is not renamed again. A tab whose rename fails keeps its numeric label, is not mirrored, and is retried on every pass; its error is logged once per tab until a rename succeeds. The first snapshot after start emits no transition cards; saved log backlog is still posted.
   2. **The log gains a complete assistant text:** post it as its own plain message (never a tool call), in log order. This is per log position, and status plays no part -- a text written while the pane is `working`, `done`, or `idle` is posted the same way. A bridge restart resumes saved prompt and assistant reading positions, so messages written while the bridge was down are posted once. Discord and Slack save their positions separately under `~/.local/state/herdr-connect/`; separately, each message's nonce is derived from its log position, so if the same position were ever posted twice within Discord's nonce window it would be suppressed as an exact repeat. Content comes from the vendor session Herdr reported, not from scraping the pane.
@@ -60,7 +64,7 @@ For Discord, identity is the topic and the `[tab_id]` suffix. A channel is named
 
 Claude terminal prompts require a human origin or an older record without an origin; plugin messages and other non-human origins are not mirrored. Queued Claude prompts require a human origin. Both forms remove Claude's pasted-content wrappers and restore escaped inner pasted-content tags before mirroring or echo suppression.
 
-- **Permissions (optional):** `herdr-connect-rs hook` uses `HERDR_CLAUDE_BROKER_SOCKET`, or each `--socket <path>` you pass; with several sockets it sends the request to every broker and the first decision wins, so one hook shows cards in both chat services. The hook process treats `HERDR_PANE_ID` as the pane signal: Herdr sets it in every pane agent, so a real pane session cannot lack it, and vendor hooks inherit it. When `HERDR_PANE_ID` is unset, the session is not in a Herdr pane and the hook returns allow in that vendor's hook format without contacting a broker. When it is set, pane sessions keep going through the broker, including Cursor's deny-by-default when the broker returns no decision. Install the matching [Claude](examples/claude-hooks.json), [Codex](examples/codex-hooks.json), or [Cursor](examples/cursor-hooks.json) hook configuration to enable Allow/Deny cards in either chat service.
+- **Permissions (optional):** `herdr-connect-rs hook` uses `HERDR_CLAUDE_BROKER_SOCKET`, or each `--socket <path>` you pass; with several sockets it sends the request to every broker and the first decision wins, so one hook shows cards in both chat services. The hook process treats `HERDR_PANE_ID` as the pane signal: Herdr sets it in every pane agent, so a real pane session cannot lack it, and vendor hooks inherit it. When `HERDR_PANE_ID` is unset, the session is not in a Herdr pane and the hook returns allow in that vendor's hook format without contacting a broker. When it is set, pane sessions keep going through the broker, including Cursor's deny-by-default when the broker returns no decision. The Claude example also runs `herdr-connect-rs session --vendor claude` on `SessionStart`, which the bridge needs to find a Claude session in hc. Install the matching [Claude](examples/claude-hooks.json), [Codex](examples/codex-hooks.json), or [Cursor](examples/cursor-hooks.json) hook configuration to enable Allow/Deny cards in either chat service.
 - **Activity (optional):** `herdr-connect-rs activity --vendor claude`, `--vendor codex`, and `--vendor cursor` use the same broker socket and hook configurations. Each tool call updates one message per pane per turn in its Discord thread or Slack channel. The first call posts it, later calls edit it, and a new turn starts a new message. Slack displays its activity message as a plan block with one task per tool call, the total call count, completed earlier tasks, and the newest task in progress. An accepted owner prompt adds a `Prompt submitted` task, posting the message if the pane has none; the call count excludes it, and a block with no tool calls is titled `Prompt submitted`. The block keeps the latest 50 tasks and retains the text field used for notifications and restart cleanup. The message also carries a Stop button. When the owner taps it, the bridge sends Esc to the pane's agent through Herdr's `agent.send_keys`, which stops the current turn as Esc does in the terminal. A tap from anyone else, or a tap after the pane's agent is no longer `working` or `blocked`, does nothing. Slack deletes the message when the pane goes `idle` or `done`, when a pane returning from `blocked` to `working` starts a new message, or when Claude's `Stop` hook reports the end of the main turn. Herdr keeps reporting `working` while a Claude background agent or task runs, so the `Stop` entry in the Claude example deletes the message as soon as Claude replies; later background tool calls post a new message, which the next `Stop` or the `idle` or `done` status deletes. At startup, Slack also deletes its own activity messages that a previous run left in the newest 100 messages of each mapped channel. A frame is dropped if the tab has no chat route or the latest Herdr snapshot does not report a working pane with a session.
 - **Questions (Claude only):** `AskUserQuestion` opens Claude's terminal dialog and blocks the pane. The owner can answer there or through either chat service; no hook or deadline applies. Cards mention the owner and use the pending vendor log plus the displayed dialog. Single-select questions have option buttons. Multiple-choice questions use a Discord select menu or a Slack menu followed by Submit choices. A message in the mapped thread or channel supplies a single-select free-text answer; multi-select free text is refused.
 
@@ -80,7 +84,7 @@ The no-argument Discord bridge and the `slack` bridge exclude `testrun-` Herdr w
 - `SLACK_OWNER_ID`
 - `SLACK_TEST_BOT_TOKEN`, `SLACK_TEST_APP_TOKEN`, and `SLACK_TEST_OWNER_ID` for the Slack test app; tests never read the production Slack variables
 
-Set `HERDR_SOCKET_PATH` if the Herdr socket is not the default. Slack discovers its team through `auth.test`. Its bot needs `users:read` and `chat:write.customize` to mirror prompts with the owner profile. Never print or commit `.env`. Keep one production bridge per chat destination. Both adapters default to test-only scope; the no-argument, `slack`, and `broker` entry points select service scope. Standalone `broker` keeps test-run exclusion disabled.
+Set `HC_SOCKET` if the hc socket is not `$XDG_RUNTIME_DIR/herdr-core/default.sock`, and `HERDR_SOCKET_PATH` if the Herdr socket is not the default. The live hc tests create `testrun-` spaces through `herdr-app do`, so they need `HERDR_APP_HOME` set to the home of a running herdr-app window. Slack discovers its team through `auth.test`. Its bot needs `users:read` and `chat:write.customize` to mirror prompts with the owner profile. Never print or commit `.env`. Keep one production bridge per chat destination. Both adapters default to test-only scope; the no-argument, `slack`, and `broker` entry points select service scope. Standalone `broker` keeps test-run exclusion disabled.
 
 The no-argument command selects Discord. Use `cargo run -- slack` for Slack. Tests connect only to the Slack test app, so the production Slack bridge can stay connected while tests run.
 
@@ -90,7 +94,7 @@ set -a; . ./.env >/dev/null 2>&1; set +a; cargo run
 
 ## Codex panes
 
-Start Codex panes with `codex --no-daemon`. Without it, Codex runs one shared background server per `CODEX_HOME` that executes hooks with the environment of the pane that started it, so sessions and activity from every Codex pane are attributed to that one pane.
+Start Codex panes with `codex --no-daemon`. The live hc tests also pass `-c check_for_update_on_startup=false`, so a keystroke the test sends never lands in Codex's update dialog. Without it, Codex runs one shared background server per `CODEX_HOME` that executes hooks with the environment of the pane that started it, so sessions and activity from every Codex pane are attributed to that one pane.
 
 ## Docs
 
