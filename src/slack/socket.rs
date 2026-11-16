@@ -321,7 +321,30 @@ impl Slack {
         let Some(name) = info.name.clone() else {
             return Ok(());
         };
-        let (workspace, tab) = (workspace.to_owned(), tab.to_owned());
+        let route = SlackRoute {
+            channel: info.id.clone(),
+        };
+        let renamed = self
+            .apply_channel_name(&info, name, (workspace.to_owned(), tab.to_owned()), apply)
+            .await;
+        if let Err(failure) = &renamed
+            && let Err(reply) = Box::pin(self.send(&route, &format!("refused: {failure}"))).await
+        {
+            return Err(error(format!("{failure}; failure reply failed: {reply}")));
+        }
+        renamed
+    }
+
+    async fn apply_channel_name<F>(
+        &self,
+        info: &SlackChannelInfo,
+        name: String,
+        (workspace, tab): (String, String),
+        apply: F,
+    ) -> Result<(), ChatError>
+    where
+        F: FnOnce(Renamed) -> Result<(), String> + Send + 'static,
+    {
         let (workspace, tab) =
             tokio::task::spawn_blocking(move || super::herdr_tab(&workspace, &tab))
                 .await

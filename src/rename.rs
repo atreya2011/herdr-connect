@@ -162,9 +162,29 @@ where
     if !owner_renamed(&rename, &entries, owner_id) {
         return Ok(());
     }
-    tokio::task::spawn_blocking(move || apply(renamed))
+    let target = rename.id();
+    match tokio::task::spawn_blocking(move || apply(renamed))
         .await
         .map_err(|error| error.to_string())?
+    {
+        Ok(()) => Ok(()),
+        Err(error) => Err(reply_failure(client, target, error).await),
+    }
+}
+
+pub async fn reply_failure(
+    client: &twilight_http::Client,
+    channel: Id<ChannelMarker>,
+    error: String,
+) -> String {
+    match client
+        .create_message(channel)
+        .content(&format!("refused: {error}"))
+        .await
+    {
+        Ok(_) => error,
+        Err(reply) => format!("{error}; failure reply to {channel} failed: {reply}"),
+    }
 }
 
 #[cfg(test)]
@@ -181,7 +201,7 @@ mod tests {
     fn thread(name: &str) -> GuildRename {
         GuildRename::Thread {
             id: Id::new(THREAD),
-            tab_id: "w1F9:t1".into(),
+            tab_id: "tb31f6a8d07e2c4b59d0a4e8b1c73f5a96".into(),
             name: name.to_owned(),
         }
     }
@@ -189,7 +209,7 @@ mod tests {
     fn channel(name: &str) -> GuildRename {
         GuildRename::Channel {
             id: Id::new(9_200),
-            space_id: "w1F9".into(),
+            space_id: "sp7c2d9e04b1a64f38a5e0c9d2b7f61a3e".into(),
             name: name.to_owned(),
         }
     }
@@ -197,7 +217,7 @@ mod tests {
     fn tab(label: &str) -> (Renamed, bool) {
         (
             Renamed::Tab {
-                tab_id: "w1F9:t1".into(),
+                tab_id: "tb31f6a8d07e2c4b59d0a4e8b1c73f5a96".into(),
                 label: label.to_owned(),
             },
             true,
@@ -207,18 +227,18 @@ mod tests {
     #[test]
     fn owner_names_become_herdr_labels_and_bridge_names_are_ignored() {
         let workspaces = [HerdrSpace {
-            space_id: "w1F9".into(),
+            space_id: "sp7c2d9e04b1a64f38a5e0c9d2b7f61a3e".into(),
             label: "testrun-owner-409426260".to_owned(),
         }];
         let tabs = [HerdrTab {
-            tab_id: "w1F9:t1".into(),
-            space_id: "w1F9".into(),
+            tab_id: "tb31f6a8d07e2c4b59d0a4e8b1c73f5a96".into(),
+            space_id: "sp7c2d9e04b1a64f38a5e0c9d2b7f61a3e".into(),
             label: "testrun-tab-409426260".to_owned(),
         }];
         let cases = [
             (
                 "a thread name that keeps the tab suffix",
-                thread("testrun-kept-409426260 [w1F9:t1]"),
+                thread("testrun-kept-409426260 [tb31f6a8d07e2c4b59d0a4e8b1c73f5a96]"),
                 Some(tab("testrun-kept-409426260")),
             ),
             (
@@ -228,7 +248,7 @@ mod tests {
             ),
             (
                 "the thread name the bridge sets",
-                thread("testrun-tab-409426260 [w1F9:t1]"),
+                thread("testrun-tab-409426260 [tb31f6a8d07e2c4b59d0a4e8b1c73f5a96]"),
                 None,
             ),
             (
@@ -236,7 +256,7 @@ mod tests {
                 channel("testrun-chan-409426260"),
                 Some((
                     Renamed::Space {
-                        space_id: "w1F9".into(),
+                        space_id: "sp7c2d9e04b1a64f38a5e0c9d2b7f61a3e".into(),
                         label: "testrun-chan-409426260".to_owned(),
                     },
                     true,
@@ -263,7 +283,7 @@ mod tests {
             action_type: AuditLogEventType::ThreadUpdate,
             changes: vec![AuditLogChange::Name {
                 new: Some(new.to_owned()),
-                old: Some("testrun-tab-409426260 [w1F9:t1]".to_owned()),
+                old: Some("testrun-tab-409426260 [tb31f6a8d07e2c4b59d0a4e8b1c73f5a96]".to_owned()),
             }],
             guild_id: None,
             id: Id::new(1),
