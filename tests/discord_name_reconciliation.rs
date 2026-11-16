@@ -3,11 +3,15 @@
 mod support;
 
 #[cfg(unix)]
+#[path = "support/herdr.rs"]
+mod fixture;
+
+#[cfg(unix)]
 mod real_guild {
-    use std::process::Command;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    use serde_json::json;
     use serial_test::serial;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
     use twilight_model::id::{
@@ -15,74 +19,56 @@ mod real_guild {
         marker::{ChannelMarker, MessageMarker},
     };
 
+    use super::fixture::{
+        Fixture, add_tab, create_fixture, herdr_app, nonce, remove_fixture, wait_for_layout,
+    };
     use super::support::{Guild, channel, cleanup, guild};
     use herdr_connect_rs::{
-        Chat, ChatScope, Discord, GuildRename, Inbound, Renamed, TopologyCache, TopologyRoute,
-        format_thread_name, space_list_result, space_rename, tab_list_result, tab_rename,
-        workspace_channel_name,
+        Chat, ChatScope, Closed, Discord, GuildDeletion, GuildRename, Inbound, Renamed,
+        TopologyCache, TopologyRoute, format_thread_name, layout, space_close, space_list_result,
+        space_rename, tab_close, tab_list_result, tab_rename, workspace_channel_name,
     };
 
-    struct Fixture {
-        space_id: String,
-        tab_id: String,
-        pane_id: String,
-        dir: std::path::PathBuf,
+    async fn herdr_renamed(command: &str, id: &str, name: &str) -> Result<(), String> {
+        herdr_app(command, &json!({"id": id, "name": name}))?;
+        wait_for_layout(&format!("{id} named {name:?}"), |layout| {
+            layout
+                .spaces
+                .iter()
+                .any(|space| space.space_id == id && space.label == name)
+                || layout
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.tab_id == id && tab.label == name)
+        })
+        .await
+        .map(drop)
     }
 
-    fn herdr(args: &[&str]) -> Result<serde_json::Value, String> {
-        let output = Command::new("herdr")
-            .args(args)
-            .output()
-            .map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err(format!(
-                "herdr {args:?} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
+    async fn herdr_labels(
+        space_id: &str,
+        tab_id: &str,
+        wanted: &(String, String),
+    ) -> Result<(String, String), String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let layout = layout()?;
+            let space = layout
+                .spaces
+                .iter()
+                .find(|space| space.space_id == space_id)
+                .ok_or("fixture space disappeared")?;
+            let tab = layout
+                .tabs
+                .iter()
+                .find(|tab| tab.tab_id == tab_id)
+                .ok_or("fixture tab disappeared")?;
+            let labels = (space.label.clone(), tab.label.clone());
+            if &labels == wanted || Instant::now() > deadline {
+                return Ok(labels);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())
-    }
-
-    fn create_fixture(label: &str, tab_label: &str) -> Result<Fixture, String> {
-        let dir = std::path::PathBuf::from(std::env::var("HOME").map_err(|e| e.to_string())?)
-            .join(".cache/herdr-connect-testrun")
-            .join(label);
-        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-        let created = herdr(&[
-            "workspace",
-            "create",
-            "--cwd",
-            dir.to_str().ok_or("cwd is not UTF-8")?,
-            "--label",
-            label,
-            "--no-focus",
-        ])?;
-        let text = |pointer: &str| {
-            created
-                .pointer(pointer)
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| format!("herdr workspace create result missing {pointer}"))
-        };
-        let fixture = Fixture {
-            space_id: text("/result/workspace/workspace_id")?,
-            tab_id: text("/result/tab/tab_id")?,
-            pane_id: text("/result/root_pane/pane_id")?,
-            dir,
-        };
-        herdr(&["tab", "rename", &fixture.tab_id, tab_label])?;
-        Ok(fixture)
-    }
-
-    fn remove_fixture(fixture: &Fixture) -> Result<(), String> {
-        if !space_list_result()?.iter().any(|workspace| {
-            workspace.space_id == fixture.space_id && workspace.label.starts_with("testrun-")
-        }) {
-            return Err("refused to close a non-testrun workspace".to_owned());
-        }
-        let closed = herdr(&["workspace", "close", &fixture.space_id]).map(drop);
-        let removed = std::fs::remove_dir_all(&fixture.dir).map_err(|error| error.to_string());
-        closed.and(removed)
     }
 
     fn discord(guild: &Guild) -> Result<Discord, String> {
@@ -144,18 +130,10 @@ mod real_guild {
         Ok(TopologyRoute {
             space_id: fixture.space_id.clone(),
             tab_id: fixture.tab_id.clone(),
-            pane_id: fixture.pane_id.clone(),
+            pane_id: fixture.terminals[0].clone(),
             channel_name: workspace_channel_name(&fixture.space_id, label)?,
             thread_name: format_thread_name(tab_label, &fixture.tab_id)?,
         })
-    }
-
-    fn nonce() -> Result<String, String> {
-        Ok(std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|error| error.to_string())?
-            .subsec_nanos()
-            .to_string())
     }
 
     async fn run<F, Fut>(exercise: F)
@@ -185,6 +163,7 @@ mod real_guild {
     enum Seen {
         Posted(Id<MessageMarker>),
         Renamed(GuildRename),
+        Deleted(GuildDeletion),
     }
 
     fn read_events(chat: Arc<Discord>) -> (UnboundedReceiver<Seen>, tokio::task::JoinHandle<()>) {
@@ -194,6 +173,7 @@ mod real_guild {
                 let seen = match event {
                     Ok(Inbound::Posted(message)) => Seen::Posted(message.id),
                     Ok(Inbound::Renamed(rename)) => Seen::Renamed(rename),
+                    Ok(Inbound::Deleted(deletion)) => Seen::Deleted(deletion),
                     Ok(_) => continue,
                     Err(_) => return,
                 };
@@ -257,6 +237,7 @@ mod real_guild {
         space_id: &str,
         tab_id: &str,
         rename: GuildRename,
+        wanted: &(String, String),
     ) -> Result<(String, String), String> {
         let (tab, workspace) = (tab_id.to_owned(), space_id.to_owned());
         chat.handle_rename(rename, move |renamed| match renamed {
@@ -270,43 +251,22 @@ mod real_guild {
         })
         .await
         .map_err(|error| error.to_string())?;
-        let tab = tab_list_result()?
-            .into_iter()
-            .find(|tab| tab.tab_id == tab_id)
-            .ok_or("fixture tab disappeared")?;
-        let workspace = space_list_result()?
-            .into_iter()
-            .find(|workspace| workspace.space_id == space_id)
-            .ok_or("fixture workspace disappeared")?;
-        Ok((workspace.label, tab.label))
+        herdr_labels(space_id, tab_id, wanted).await
     }
 
-    fn second_route(
-        fixture: &Fixture,
+    async fn second_route(
+        fixture: &mut Fixture,
         label: &str,
         tab_label: &str,
     ) -> Result<TopologyRoute, String> {
-        let created = herdr(&[
-            "tab",
-            "create",
-            "--workspace",
-            &fixture.space_id,
-            "--cwd",
-            fixture.dir.to_str().ok_or("cwd is not UTF-8")?,
-            "--label",
-            tab_label,
-        ])?;
-        let text = |pointer: &str| {
-            created
-                .pointer(pointer)
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| format!("herdr tab create result missing {pointer}"))
-        };
-        let tab_id = text("/result/tab/tab_id")?;
+        let tab_id = add_tab(fixture, tab_label).await?;
         Ok(TopologyRoute {
             space_id: fixture.space_id.clone(),
-            pane_id: text("/result/root_pane/pane_id")?,
+            pane_id: fixture
+                .terminals
+                .last()
+                .cloned()
+                .ok_or("the added tab has no terminal")?,
             channel_name: workspace_channel_name(&fixture.space_id, label)?,
             thread_name: format_thread_name(tab_label, &tab_id)?,
             tab_id,
@@ -382,7 +342,8 @@ mod real_guild {
         )
         .await?;
         let rename = next_rename(events, &case.renamed_to).await?;
-        let labels = apply_owner_rename(owner, space_id, &case.tab_id, rename).await?;
+        let labels =
+            apply_owner_rename(owner, space_id, &case.tab_id, rename, &case.labels).await?;
         println!(
             "real discord rename {}: renamed_to={} herdr_labels={labels:?}",
             case.name, case.renamed_to
@@ -407,7 +368,7 @@ mod real_guild {
         let renamed_back = thread_name != case.renamed_to;
         if case.target == case.thread && renamed_back {
             let rename = next_rename(events, &thread_name).await?;
-            let echoed = apply_owner_rename(owner, space_id, &case.tab_id, rename).await?;
+            let echoed = apply_owner_rename(owner, space_id, &case.tab_id, rename, &labels).await?;
             println!("real discord rename bridge echo: herdr_labels={echoed:?}");
             if echoed != labels {
                 return Err(format!("bridge rename back changed Herdr to {echoed:?}"));
@@ -416,7 +377,7 @@ mod real_guild {
         Ok(())
     }
 
-    async fn owner_renames(guild: Guild, n: String, fixture: &Fixture) -> Result<(), String> {
+    async fn owner_renames(guild: Guild, n: String, fixture: &mut Fixture) -> Result<(), String> {
         let cache: TopologyCache = Arc::new(tokio::sync::Mutex::new(None));
         let creator = Discord::new(
             Arc::clone(&guild.client),
@@ -431,7 +392,7 @@ mod real_guild {
             .sync_route(&route(fixture, &label, &format!("testrun-tab-{n}"))?)
             .await
             .map_err(|error| error.to_string())?;
-        let second = second_route(fixture, &label, &format!("testrun-second-{n}"))?;
+        let second = second_route(fixture, &label, &format!("testrun-second-{n}")).await?;
         let second_thread = creator
             .sync_route(&second)
             .await
@@ -500,10 +461,10 @@ mod real_guild {
     async fn owner_renaming_a_thread_and_channel_renames_the_herdr_tab_and_workspace() {
         run(|guild| async move {
             let n = nonce()?;
-            let fixture =
-                create_fixture(&format!("testrun-owner-{n}"), &format!("testrun-tab-{n}"))?;
-            let result = Box::pin(owner_renames(guild, n, &fixture)).await;
-            let removed = remove_fixture(&fixture);
+            let mut fixture =
+                create_fixture(&format!("testrun-owner-{n}"), &format!("testrun-tab-{n}")).await?;
+            let result = Box::pin(owner_renames(guild, n, &mut fixture)).await;
+            let removed = remove_fixture(&fixture).await;
             result.and(removed)
         })
         .await;
@@ -516,7 +477,7 @@ mod real_guild {
             let n = nonce()?;
             let label = format!("testrun-names-{n}");
             let first_tab = format!("testrun-first-{n}");
-            let fixture = create_fixture(&label, &first_tab)?;
+            let fixture = create_fixture(&label, &first_tab).await?;
             let result = async {
                 let chat = discord(&guild)?;
                 let thread = chat
@@ -525,8 +486,8 @@ mod real_guild {
                     .map_err(|error| error.to_string())?;
                 let renamed_label = format!("testrun-Renamed Name {n}");
                 let renamed_tab = format!("testrun-second-{n}");
-                herdr(&["workspace", "rename", &fixture.space_id, &renamed_label])?;
-                herdr(&["tab", "rename", &fixture.tab_id, &renamed_tab])?;
+                herdr_renamed("space.rename", &fixture.space_id, &renamed_label).await?;
+                herdr_renamed("tab.rename", &fixture.tab_id, &renamed_tab).await?;
                 chat.topology_changed()
                     .await
                     .map_err(|error| error.to_string())?;
@@ -539,7 +500,7 @@ mod real_guild {
                 .await
             }
             .await;
-            let removed = remove_fixture(&fixture);
+            let removed = remove_fixture(&fixture).await;
             result.and(removed)
         })
         .await;
@@ -552,7 +513,7 @@ mod real_guild {
             let n = nonce()?;
             let label = format!("testrun-startup-{n}");
             let tab = format!("testrun-tab-{n}");
-            let fixture = create_fixture(&label, &tab)?;
+            let fixture = create_fixture(&label, &tab).await?;
             let result = async {
                 let stale = channel(&guild, &format!("testrun-stale-{n}")).await?;
                 guild
@@ -600,7 +561,7 @@ mod real_guild {
                 .await
             }
             .await;
-            let removed = remove_fixture(&fixture);
+            let removed = remove_fixture(&fixture).await;
             result.and(removed)
         })
         .await;
@@ -613,7 +574,7 @@ mod real_guild {
             let n = nonce()?;
             let label = format!("testrun-limit-{n}");
             let first_tab = format!("testrun-one-{n}");
-            let fixture = create_fixture(&label, &first_tab)?;
+            let fixture = create_fixture(&label, &first_tab).await?;
             let result = async {
                 let chat = discord(&guild)?;
                 let thread = chat
@@ -622,7 +583,7 @@ mod real_guild {
                     .map_err(|error| error.to_string())?;
                 for step in ["two", "three"] {
                     let tab = format!("testrun-{step}-{n}");
-                    herdr(&["tab", "rename", &fixture.tab_id, &tab])?;
+                    herdr_renamed("tab.rename", &fixture.tab_id, &tab).await?;
                     chat.topology_changed()
                         .await
                         .map_err(|error| error.to_string())?;
@@ -634,12 +595,7 @@ mod real_guild {
                     )
                     .await?;
                 }
-                herdr(&[
-                    "tab",
-                    "rename",
-                    &fixture.tab_id,
-                    &format!("testrun-four-{n}"),
-                ])?;
+                herdr_renamed("tab.rename", &fixture.tab_id, &format!("testrun-four-{n}")).await?;
                 let started = Instant::now();
                 chat.topology_changed()
                     .await
@@ -671,7 +627,7 @@ mod real_guild {
                 Ok(())
             }
             .await;
-            let removed = remove_fixture(&fixture);
+            let removed = remove_fixture(&fixture).await;
             result.and(removed)
         })
         .await;
@@ -684,7 +640,7 @@ mod real_guild {
             let n = nonce()?;
             let label = format!("testrun-back-{n}");
             let first_tab = format!("testrun-one-{n}");
-            let fixture = create_fixture(&label, &first_tab)?;
+            let fixture = create_fixture(&label, &first_tab).await?;
             let result = async {
                 let chat = discord(&guild)?;
                 let thread = chat
@@ -693,7 +649,7 @@ mod real_guild {
                     .map_err(|error| error.to_string())?;
                 for step in ["two", "three"] {
                     let tab = format!("testrun-{step}-{n}");
-                    herdr(&["tab", "rename", &fixture.tab_id, &tab])?;
+                    herdr_renamed("tab.rename", &fixture.tab_id, &tab).await?;
                     chat.topology_changed()
                         .await
                         .map_err(|error| error.to_string())?;
@@ -706,17 +662,12 @@ mod real_guild {
                     .await?;
                 }
                 let kept = format!("testrun-three-{n}");
-                herdr(&[
-                    "tab",
-                    "rename",
-                    &fixture.tab_id,
-                    &format!("testrun-four-{n}"),
-                ])?;
+                herdr_renamed("tab.rename", &fixture.tab_id, &format!("testrun-four-{n}")).await?;
                 chat.topology_changed()
                     .await
                     .map_err(|error| error.to_string())?;
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                herdr(&["tab", "rename", &fixture.tab_id, &kept])?;
+                herdr_renamed("tab.rename", &fixture.tab_id, &kept).await?;
                 chat.topology_changed()
                     .await
                     .map_err(|error| error.to_string())?;
@@ -729,7 +680,7 @@ mod real_guild {
                 Ok(())
             }
             .await;
-            let removed = remove_fixture(&fixture);
+            let removed = remove_fixture(&fixture).await;
             result.and(removed)
         })
         .await;
@@ -742,7 +693,7 @@ mod real_guild {
             let n = nonce()?;
             let label = format!("testrun-archived-{n}");
             let first_tab = format!("testrun-old-{n}");
-            let fixture = create_fixture(&label, &first_tab)?;
+            let fixture = create_fixture(&label, &first_tab).await?;
             let result = async {
                 let thread = discord(&guild)?
                     .sync_route(&route(&fixture, &label, &first_tab)?)
@@ -755,7 +706,7 @@ mod real_guild {
                     .await
                     .map_err(|error| error.to_string())?;
                 let renamed_tab = format!("testrun-new-{n}");
-                herdr(&["tab", "rename", &fixture.tab_id, &renamed_tab])?;
+                herdr_renamed("tab.rename", &fixture.tab_id, &renamed_tab).await?;
                 let restarted = discord(&guild)?;
                 restarted
                     .sync_route(&route(&fixture, &label, &renamed_tab)?)
@@ -770,7 +721,7 @@ mod real_guild {
                 .await
             }
             .await;
-            let removed = remove_fixture(&fixture);
+            let removed = remove_fixture(&fixture).await;
             result.and(removed)
         })
         .await;
@@ -783,7 +734,7 @@ mod real_guild {
             let n = nonce()?;
             let label = format!("testrun-cleared-{n}");
             let first_tab = format!("testrun-before-{n}");
-            let fixture = create_fixture(&label, &first_tab)?;
+            let fixture = create_fixture(&label, &first_tab).await?;
             let result = async {
                 let chat = discord(&guild)?;
                 let thread = chat
@@ -792,7 +743,7 @@ mod real_guild {
                     .map_err(|error| error.to_string())?;
                 *chat.topology_cache().lock().await = None;
                 let renamed_tab = format!("testrun-after-{n}");
-                herdr(&["tab", "rename", &fixture.tab_id, &renamed_tab])?;
+                herdr_renamed("tab.rename", &fixture.tab_id, &renamed_tab).await?;
                 chat.topology_changed()
                     .await
                     .map_err(|error| error.to_string())?;
@@ -805,7 +756,202 @@ mod real_guild {
                 .await
             }
             .await;
-            let removed = remove_fixture(&fixture);
+            let removed = remove_fixture(&fixture).await;
+            result.and(removed)
+        })
+        .await;
+    }
+
+    async fn next_deletion(
+        events: &mut UnboundedReceiver<Seen>,
+        target: Id<ChannelMarker>,
+    ) -> Result<GuildDeletion, String> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Seen::Deleted(deletion) =
+                    events.recv().await.ok_or("gateway reader stopped")?
+                    && match &deletion {
+                        GuildDeletion::Thread { id } => *id == target,
+                        GuildDeletion::Channel(channel) => channel.id == target,
+                    }
+                {
+                    return Ok(deletion);
+                }
+            }
+        })
+        .await
+        .map_err(|_| format!("no deletion event for {target} within 30 seconds"))?
+    }
+
+    fn close_fixture(
+        fixture: &Fixture,
+        tab: &str,
+    ) -> impl FnOnce(Closed) -> Result<(), String> + Send + 'static {
+        let (space, tab) = (fixture.space_id.clone(), tab.to_owned());
+        move |closed| match closed {
+            Closed::Tab(tab_id) if tab_id == tab => tab_close(&tab_id),
+            Closed::Space(space_id) if space_id == space => space_close(&space_id),
+            other => Err(format!(
+                "refused Herdr close outside the fixture: {other:?}"
+            )),
+        }
+    }
+
+    async fn parent_of(
+        guild: &Guild,
+        thread: Id<ChannelMarker>,
+    ) -> Result<Id<ChannelMarker>, String> {
+        guild
+            .client
+            .channel(thread)
+            .await
+            .map_err(|error| error.to_string())?
+            .model()
+            .await
+            .map_err(|error| error.to_string())?
+            .parent_id
+            .ok_or_else(|| "thread has no parent".to_owned())
+    }
+
+    async fn delete_as_owner(
+        guild: &Guild,
+        owner: &Discord,
+        events: &mut UnboundedReceiver<Seen>,
+        target: Id<ChannelMarker>,
+        close: impl FnOnce(Closed) -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        guild
+            .client
+            .delete_channel(target)
+            .await
+            .map_err(|error| error.to_string())?;
+        let deletion = next_deletion(events, target).await?;
+        owner
+            .handle_deletion(deletion, close)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn owner_closes(guild: &Guild, n: &str, fixture: &mut Fixture) -> Result<(), String> {
+        let owner = Arc::new(owner_as_bot(guild, Arc::new(tokio::sync::Mutex::new(None))).await?);
+        let label = format!("testrun-close-{n}");
+        let kept = owner
+            .sync_route(&route(fixture, &label, &format!("testrun-kept-{n}"))?)
+            .await
+            .map_err(|error| error.to_string())?;
+        let closed = second_route(fixture, &label, &format!("testrun-closed-{n}")).await?;
+        let thread = owner
+            .sync_route(&closed)
+            .await
+            .map_err(|error| error.to_string())?;
+        let parent = parent_of(guild, thread).await?;
+        let (mut events, reader) = read_events(Arc::clone(&owner));
+        let result = async {
+            gateway_ready(guild, kept, &mut events).await?;
+            let close = close_fixture(fixture, &closed.tab_id);
+            delete_as_owner(guild, &owner, &mut events, thread, close).await?;
+            wait_for_layout("only the kept tab", |layout| {
+                layout
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.tab_id == fixture.tab_id.as_str())
+                    && layout
+                        .tabs
+                        .iter()
+                        .all(|tab| tab.tab_id != closed.tab_id.as_str())
+            })
+            .await?;
+            println!("real discord close: thread deleted, Herdr tab closed");
+            let close = close_fixture(fixture, &closed.tab_id);
+            delete_as_owner(guild, &owner, &mut events, parent, close).await?;
+            wait_for_layout("the fixture space closed", |layout| {
+                layout
+                    .spaces
+                    .iter()
+                    .all(|space| space.space_id != fixture.space_id.as_str())
+            })
+            .await?;
+            println!("real discord close: channel deleted, Herdr space closed");
+            Ok(())
+        }
+        .await;
+        reader.abort();
+        result
+    }
+
+    async fn refused_close(guild: &Guild, n: &str, fixture: &mut Fixture) -> Result<(), String> {
+        let owner = Arc::new(owner_as_bot(guild, Arc::new(tokio::sync::Mutex::new(None))).await?);
+        let gone = second_route(
+            fixture,
+            &format!("testrun-gone-{n}"),
+            &format!("testrun-gone-tab-{n}"),
+        )
+        .await?;
+        let thread = owner
+            .sync_route(&gone)
+            .await
+            .map_err(|error| error.to_string())?;
+        let parent = parent_of(guild, thread).await?;
+        let (mut events, reader) = read_events(Arc::clone(&owner));
+        let result = async {
+            gateway_ready(guild, thread, &mut events).await?;
+            herdr_app("tab.close", &json!({"id": gone.tab_id, "confirmed": true}))?;
+            wait_for_layout("the tab closed in Herdr", |layout| {
+                layout
+                    .tabs
+                    .iter()
+                    .all(|tab| tab.tab_id != gone.tab_id.as_str())
+            })
+            .await?;
+            let close = close_fixture(fixture, &gone.tab_id);
+            let refused = delete_as_owner(guild, &owner, &mut events, thread, close).await;
+            let expected = format!("herdr-app do tab.close failed: no tab \"{}\"", gone.tab_id);
+            let replied = guild
+                .client
+                .channel_messages(parent)
+                .await
+                .map_err(|error| error.to_string())?
+                .models()
+                .await
+                .map_err(|error| error.to_string())?
+                .iter()
+                .any(|message| message.content == format!("refused: {expected}"));
+            println!("real discord close refusal: error={refused:?} replied={replied}");
+            if refused != Err(expected.clone()) || !replied {
+                return Err(format!(
+                    "wanted error {expected:?} and its reply, got {refused:?} replied={replied}"
+                ));
+            }
+            Ok(())
+        }
+        .await;
+        reader.abort();
+        result
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn owner_deleting_a_thread_and_channel_closes_the_herdr_tab_and_space() {
+        run(|guild| async move {
+            let n = nonce()?;
+            let mut fixture =
+                create_fixture(&format!("testrun-close-{n}"), &format!("testrun-kept-{n}")).await?;
+            let result = Box::pin(owner_closes(&guild, &n, &mut fixture)).await;
+            let removed = remove_fixture(&fixture).await;
+            result.and(removed)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn deleting_the_thread_of_a_tab_already_closed_replies_with_the_herdr_error() {
+        run(|guild| async move {
+            let n = nonce()?;
+            let mut fixture =
+                create_fixture(&format!("testrun-gone-{n}"), &format!("testrun-kept-{n}")).await?;
+            let result = Box::pin(refused_close(&guild, &n, &mut fixture)).await;
+            let removed = remove_fixture(&fixture).await;
             result.and(removed)
         })
         .await;
