@@ -138,7 +138,7 @@ HERDR_APP_HOME=/tmp/herdr-app-test cargo test -- --test-threads=1
 - Fixtures create each `testrun-` space with `herdr-app do space.new` in a folder under `~/.cache/herdr-connect-testrun/`, wait for it in the layout doc, and clean up with `herdr-app do space.close` and `hc rm` for the finished terminals before a named zero-leftover check.
 - Claude agents run `$HOME/.local/bin/claude` with a `SessionStart` hook that runs the test build's `session --vendor claude`; a version manager's `claude` shim can fail inside an hc terminal. Codex agents run `codex --no-daemon -c check_for_update_on_startup=false`.
 - Fixtures pass `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, when set, to the agents they start. The Codex activity test needs `CODEX_HOME` set to the home of the active Codex account.
-- Slack owner rename/archive checks wait up to 90 seconds for their matching events. A live rename event arrived after 60.66 seconds while the connection remained healthy.
+- Slack owner rename/archive checks and the socket delivery check wait up to 90 seconds for their matching events. A live rename event arrived after 60.66 seconds while the connection remained healthy.
 - The Discord startup-sweep tests refuse with `startup sweep refused before deletion of non-testrun topology` while the guild holds production topology that hc does not know, such as channels created for old Herdr. They pass only after the production cutover described in [Deploy](#deploy).
 
 ## Codex terminals

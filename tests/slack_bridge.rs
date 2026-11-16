@@ -360,7 +360,7 @@ async fn slack_socket_real_events() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
         let found = slack.sync(&route, false).await?;
         let sent = slack.send(&found, "testrun socket delivery").await?;
-        let received = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let received = tokio::time::timeout(std::time::Duration::from_secs(90), async {
             loop {
                 if let Some(Ok(Inbound::Posted(message))) = slack.next_event().await
                     && message.origin.ts == sent
