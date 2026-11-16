@@ -6,8 +6,8 @@ use twilight_model::id::Id;
 use twilight_model::id::marker::{ChannelMarker, GuildMarker, UserMarker};
 
 use crate::{
-    Closed, TopologyCache, delete_thread_created_message, forget_owned, resolve_owner_deleted_tab,
-    resolve_owner_deleted_workspace,
+    Closed, OwnedTab, TopologyCache, delete_thread_created_message, forget_owned,
+    resolve_owner_deleted_tab, resolve_owner_deleted_workspace, tab_list_result,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,9 +42,7 @@ impl GuildDeletion {
 
     fn owned_close(&self) -> Option<Close> {
         match self {
-            Self::Thread { id } => {
-                resolve_owner_deleted_tab(*id).map(|(tab, parent)| Close::Tab(tab, parent))
-            }
+            Self::Thread { id } => resolve_owner_deleted_tab(*id).map(Close::Tab),
             Self::Channel(channel) => {
                 resolve_owner_deleted_workspace(channel).map(Close::Workspace)
             }
@@ -54,7 +52,7 @@ impl GuildDeletion {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Close {
-    Tab(String, Id<ChannelMarker>),
+    Tab(OwnedTab),
     Workspace(String),
 }
 
@@ -117,12 +115,17 @@ where
         return Ok(());
     };
     let message = match &close {
-        Close::Tab(_, parent) => delete_thread_created_message(client, *parent, id).await,
+        Close::Tab(tab) => delete_thread_created_message(client, tab.parent, id).await,
         Close::Workspace(_) => Ok(()),
     };
     let guard = topology_cache.lock().await;
     let result = tokio::task::spawn_blocking(move || match close {
-        Close::Tab(tab_id, _) => closer(Closed::Tab(tab_id)),
+        Close::Tab(tab) => {
+            if tab.listed_elsewhere(&tab_list_result()?) {
+                return Ok(());
+            }
+            closer(Closed::Tab(tab.tab_id))
+        }
         Close::Workspace(space_id) => closer(Closed::Space(space_id)),
     })
     .await

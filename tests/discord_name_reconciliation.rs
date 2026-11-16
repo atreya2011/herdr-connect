@@ -956,4 +956,94 @@ mod real_guild {
         })
         .await;
     }
+
+    async fn foreign_thread(
+        guild: &Guild,
+        n: &str,
+        home: &Fixture,
+        foreign: &Fixture,
+    ) -> Result<(), String> {
+        let owner = Arc::new(owner_as_bot(guild, Arc::new(tokio::sync::Mutex::new(None))).await?);
+        let home_thread = owner
+            .sync_route(&route(
+                home,
+                &format!("testrun-home-{n}"),
+                &format!("testrun-home-tab-{n}"),
+            )?)
+            .await
+            .map_err(|error| error.to_string())?;
+        let parent = parent_of(guild, home_thread).await?;
+        let foreign_label = format!("testrun-foreign-tab-{n}");
+        let (mut events, reader) = read_events(Arc::clone(&owner));
+        let result = async {
+            gateway_ready(guild, home_thread, &mut events).await?;
+            let thread = guild
+                .client
+                .create_thread(
+                    parent,
+                    &format!("testrun-foreign-{n} [{}]", foreign.tab_id),
+                    twilight_model::channel::ChannelType::PublicThread,
+                )
+                .await
+                .map_err(|error| error.to_string())?
+                .model()
+                .await
+                .map_err(|error| error.to_string())?
+                .id;
+            let renamed_to = format!("testrun-moved-{n} [{}]", foreign.tab_id);
+            rename_as_owner(guild, thread, true, &renamed_to).await?;
+            let rename = next_rename(&mut events, &renamed_to).await?;
+            owner
+                .handle_rename(rename, |renamed| {
+                    Err(format!("renamed a tab of another space: {renamed:?}"))
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            let refuse = |closed| Err(format!("closed a tab of another space: {closed:?}"));
+            delete_as_owner(guild, &owner, &mut events, thread, refuse).await?;
+            let tab = tab_list_result()?
+                .into_iter()
+                .find(|tab| tab.tab_id == foreign.tab_id.as_str())
+                .ok_or("the other space's tab closed")?;
+            println!(
+                "real discord foreign thread: rename and delete ignored, tab label {:?}",
+                tab.label
+            );
+            if tab.label != foreign_label {
+                return Err(format!("the other space's tab is now {:?}", tab.label));
+            }
+            Ok(())
+        }
+        .await;
+        reader.abort();
+        result
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn owner_actions_on_a_thread_naming_another_spaces_tab_leave_that_tab_alone() {
+        run(|guild| async move {
+            let n = nonce()?;
+            let home = create_fixture(
+                &format!("testrun-home-{n}"),
+                &format!("testrun-home-tab-{n}"),
+            )
+            .await?;
+            let foreign = match create_fixture(
+                &format!("testrun-foreign-{n}"),
+                &format!("testrun-foreign-tab-{n}"),
+            )
+            .await
+            {
+                Ok(foreign) => foreign,
+                Err(error) => return remove_fixture(&home).await.and(Err(error)),
+            };
+            let result = Box::pin(foreign_thread(&guild, &n, &home, &foreign)).await;
+            let removed = remove_fixture(&home)
+                .await
+                .and(remove_fixture(&foreign).await);
+            result.and(removed)
+        })
+        .await;
+    }
 }

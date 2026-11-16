@@ -14,6 +14,7 @@ pub enum GuildRename {
     Thread {
         id: Id<ChannelMarker>,
         tab_id: String,
+        space_id: String,
         name: String,
     },
     Channel {
@@ -46,10 +47,11 @@ impl GuildRename {
 
 #[must_use]
 pub fn owned_rename(channel: Channel) -> Option<GuildRename> {
-    if let Some((tab_id, _)) = resolve_owner_deleted_tab(channel.id) {
+    if let Some(owned) = resolve_owner_deleted_tab(channel.id) {
         return Some(GuildRename::Thread {
             id: channel.id,
-            tab_id,
+            tab_id: owned.tab_id,
+            space_id: owned.space_id,
             name: channel.name?,
         });
     }
@@ -68,8 +70,15 @@ pub fn herdr_rename(
     tabs: &[HerdrTab],
 ) -> Option<(Renamed, bool)> {
     match rename {
-        GuildRename::Thread { tab_id, name, .. } => {
-            let tab = tabs.iter().find(|tab| &tab.tab_id == tab_id)?;
+        GuildRename::Thread {
+            tab_id,
+            space_id,
+            name,
+            ..
+        } => {
+            let tab = tabs
+                .iter()
+                .find(|tab| &tab.tab_id == tab_id && &tab.space_id == space_id)?;
             let workspace = workspaces
                 .iter()
                 .find(|workspace| workspace.space_id == tab.space_id)?;
@@ -201,6 +210,7 @@ mod tests {
         GuildRename::Thread {
             id: Id::new(THREAD),
             tab_id: "tb31f6a8d07e2c4b59d0a4e8b1c73f5a96".into(),
+            space_id: "sp7c2d9e04b1a64f38a5e0c9d2b7f61a3e".into(),
             name: name.to_owned(),
         }
     }
@@ -248,6 +258,16 @@ mod tests {
             (
                 "the thread name the bridge sets",
                 thread("testrun-tab-409426260 [tb31f6a8d07e2c4b59d0a4e8b1c73f5a96]"),
+                None,
+            ),
+            (
+                "a thread under a channel of another space",
+                GuildRename::Thread {
+                    id: Id::new(THREAD),
+                    tab_id: "tb31f6a8d07e2c4b59d0a4e8b1c73f5a96".into(),
+                    space_id: "sp0e4b7a2c9d1f63e8b5a0c7d2e9f4b61a".into(),
+                    name: "testrun-moved-409426260 [tb31f6a8d07e2c4b59d0a4e8b1c73f5a96]".to_owned(),
+                },
                 None,
             ),
             (

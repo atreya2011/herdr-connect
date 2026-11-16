@@ -503,6 +503,21 @@ struct OwnedThread {
     parent: Id<ChannelMarker>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedTab {
+    pub tab_id: String,
+    pub parent: Id<ChannelMarker>,
+    pub space_id: String,
+}
+
+impl OwnedTab {
+    #[must_use]
+    pub fn listed_elsewhere(&self, tabs: &[HerdrTab]) -> bool {
+        tabs.iter()
+            .any(|tab| tab.tab_id == self.tab_id && tab.space_id != self.space_id)
+    }
+}
+
 static OWNED_TOPOLOGY: LazyLock<std::sync::Mutex<OwnedTopology>> =
     LazyLock::new(|| std::sync::Mutex::new(OwnedTopology::default()));
 
@@ -599,13 +614,14 @@ pub fn forget_owned(id: Id<ChannelMarker>) {
 }
 
 #[must_use]
-pub fn resolve_owner_deleted_tab(
-    thread_id: Id<ChannelMarker>,
-) -> Option<(String, Id<ChannelMarker>)> {
-    owned_topology()
-        .threads
-        .get(&thread_id)
-        .map(|thread| (thread.tab_id.clone(), thread.parent))
+pub fn resolve_owner_deleted_tab(thread_id: Id<ChannelMarker>) -> Option<OwnedTab> {
+    let owned = owned_topology();
+    let thread = owned.threads.get(&thread_id)?;
+    Some(OwnedTab {
+        tab_id: thread.tab_id.clone(),
+        parent: thread.parent,
+        space_id: owned.workspaces.get(&thread.parent)?.clone(),
+    })
 }
 
 #[must_use]

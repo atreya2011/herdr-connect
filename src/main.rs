@@ -6471,14 +6471,11 @@ mod tests {
 
     #[cfg(unix)]
     async fn closed_topology_exercise(guild: &BlockedCaptureGuild) -> Result<(), String> {
-        let nonce = format!(
-            "{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system clock is after unix epoch")
-                .as_nanos()
-        );
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is after unix epoch")
+            .as_nanos();
+        let nonce = format!("{}-{nanos}", std::process::id());
         let space_id = format!("{CLOSED_TOPOLOGY_LABEL}-{nonce}");
         let channel = guild
             .client
@@ -6520,7 +6517,7 @@ mod tests {
         let mut closures = Vec::new();
         let mut suffixes = Vec::new();
         for (index, case) in cases.iter().enumerate() {
-            let tab_id = format!("{space_id}:t{index}");
+            let tab_id = format!("tb{:032x}", nanos + index as u128);
             let suffix = format!(" [{tab_id}]");
             match case.presence {
                 ClosureBatchPresence::Active => {
@@ -6878,7 +6875,7 @@ mod tests {
             .await
             .map_err(|error| error.to_string())?;
         herdr_connect_rs::register_archived_tab_threads(guild.client.as_ref(), guild.id).await?;
-        if herdr_connect_rs::resolve_owner_deleted_tab(thread.id).map(|(tab, _)| tab)
+        if herdr_connect_rs::resolve_owner_deleted_tab(thread.id).map(|owned| owned.tab_id)
             != Some(second_tab.tab_id.clone())
         {
             return Err("the archived registration did not record the thread".to_owned());

@@ -379,13 +379,11 @@ impl Discord {
                 if !owned_thread_is_test_run(*id) {
                     return Ok(false);
                 }
-                let Some((tab, parent)) = crate::resolve_owner_deleted_tab(*id) else {
+                let Some(owned) = crate::resolve_owner_deleted_tab(*id) else {
                     return Ok(false);
                 };
-                let Some(space) = crate::owned_channel_space(parent) else {
-                    return Ok(false);
-                };
-                self.accepts_herdr_route(&space, &tab).await
+                self.accepts_herdr_route(&owned.space_id, &owned.tab_id)
+                    .await
             }
         }
     }
@@ -467,16 +465,16 @@ impl Discord {
                 crate::route_is_test_run(&space_id, "")
             }
             GuildDeletion::Thread { id } => {
-                let Some((tab_id, _)) = crate::resolve_owner_deleted_tab(id) else {
+                let Some(owned) = crate::resolve_owner_deleted_tab(id) else {
                     return Ok(false);
                 };
-                let Some(tab) = crate::tab_list_result()?
-                    .into_iter()
-                    .find(|tab| tab.tab_id == tab_id)
-                else {
+                if !crate::tab_list_result()?
+                    .iter()
+                    .any(|tab| tab.tab_id == owned.tab_id && tab.space_id == owned.space_id)
+                {
                     return Ok(false);
-                };
-                crate::route_is_test_run(&tab.space_id, &tab_id)
+                }
+                crate::route_is_test_run(&owned.space_id, &owned.tab_id)
             }
         })
         .await
