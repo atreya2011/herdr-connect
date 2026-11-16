@@ -60,8 +60,8 @@ pub use gateway::drive_gateway;
 pub use herdr::{
     AgentSession, AgentSnapshot, EVENT_KEY, HerdrSpace, HerdrSubscription, HerdrTab,
     STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, TEST_RUN_PREFIX,
-    agent_read_detection, generated_tab_name, hc_call, is_numeric_label, lifecycle_subscriptions,
-    list_agents, list_mirrored, name_unlabeled_tabs, request_rpc_result, retain_mirrored,
+    agent_read_detection, generated_tab_name, hc_call, is_numeric_label, layout,
+    lifecycle_subscriptions, list_agents, list_mirrored, name_unlabeled_tabs, retain_mirrored,
     retain_test_runs, route_is_test_run, space_list_result, status_subscriptions, stop_agent,
     subscribe_herdr_events, tab_close, tab_list_result, tab_rename, workspace_close,
     workspace_rename,
@@ -90,11 +90,11 @@ pub use topology::{
     HerdrName, TopologyCache, TopologyRoute, archived_threads, cached_route, channel_is_test_run,
     delete_tab_thread, delete_thread_created_message, delete_topology_absent_from_herdr,
     delete_workspace_channel, enable_production_topology, fetch_topology_lists, forget_owned,
-    herdr_names, is_test_run_name, owned_thread_is_test_run, production_topology_enabled,
-    reconcile_topology_cache, register_archived_tab_threads, remember_tab_threads,
-    remember_workspace_channels, resolve_owner_deleted_tab, resolve_owner_deleted_workspace,
-    route_topology, sync_topology, topology_absent_from_herdr, workspace_channel_id,
-    workspace_channel_name,
+    herdr_names, is_test_run_name, owned_channel_space, owned_thread_is_test_run,
+    production_topology_enabled, reconcile_topology_cache, register_archived_tab_threads,
+    remember_tab_threads, remember_workspace_channels, resolve_owner_deleted_tab,
+    resolve_owner_deleted_workspace, route_topology, sync_topology, topology_absent_from_herdr,
+    workspace_channel_id, workspace_channel_name,
 };
 pub use watcher::{Transition, is_postable_transition};
 

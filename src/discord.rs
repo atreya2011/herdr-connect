@@ -379,13 +379,13 @@ impl Discord {
                 if !owned_thread_is_test_run(*id) {
                     return Ok(false);
                 }
-                let Some((tab, _)) = crate::resolve_owner_deleted_tab(*id) else {
+                let Some((tab, parent)) = crate::resolve_owner_deleted_tab(*id) else {
                     return Ok(false);
                 };
-                let Some((workspace, _)) = tab.split_once(':') else {
+                let Some(space) = crate::owned_channel_space(parent) else {
                     return Ok(false);
                 };
-                self.accepts_herdr_route(workspace, &tab).await
+                self.accepts_herdr_route(&space, &tab).await
             }
         }
     }

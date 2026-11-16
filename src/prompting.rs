@@ -178,7 +178,7 @@ fn matching_agent<'agents>(
 }
 
 fn resolve_prompt_pane(agent: &AgentSnapshot) -> Result<String, String> {
-    let pane_id = agent.pane_id.as_str();
+    let pane_id = agent.terminal_id.as_str();
     match agent.agent_status.trim() {
         STATUS_IDLE | STATUS_DONE | STATUS_WORKING => Ok(pane_id.to_owned()),
         STATUS_BLOCKED => Err("refused: agent state is blocked".to_owned()),
@@ -190,7 +190,7 @@ fn resolve_prompt_pane(agent: &AgentSnapshot) -> Result<String, String> {
 pub fn submit_owner_prompt(target: &str, text: &str) -> Result<String, String> {
     let status_at_submission = list_agents()?
         .iter()
-        .find(|agent| agent.pane_id == target)
+        .find(|agent| agent.terminal_id == target)
         .map(|agent| agent.agent_status.trim().to_owned())
         .unwrap_or_default();
     record_owner_prompt_submission(target, text);
@@ -270,7 +270,7 @@ fn pane_left_idle(target: &str, bound: Duration) -> Result<bool, String> {
     loop {
         let left_idle = list_agents()?
             .iter()
-            .any(|agent| agent.pane_id == target && agent.agent_status.trim() != STATUS_IDLE);
+            .any(|agent| agent.terminal_id == target && agent.agent_status.trim() != STATUS_IDLE);
         if left_idle {
             return Ok(true);
         }
@@ -327,7 +327,7 @@ async fn pane_still_working(pane_id: &str) -> Result<bool, String> {
 fn pane_status_is_working(agents: &[AgentSnapshot], pane_id: &str) -> bool {
     agents
         .iter()
-        .any(|agent| agent.pane_id == pane_id && agent.agent_status.trim() == STATUS_WORKING)
+        .any(|agent| agent.terminal_id == pane_id && agent.agent_status.trim() == STATUS_WORKING)
 }
 
 fn agent_list_failure_reply(error: &str) -> String {

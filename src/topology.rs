@@ -39,7 +39,7 @@ pub fn route_topology(
     let (tab_id, space_id, pane_id) = (
         agent.tab_id.as_str(),
         agent.space_id.as_str(),
-        agent.pane_id.as_str(),
+        agent.terminal_id.as_str(),
     );
     let matching_tabs: Vec<&HerdrTab> = tabs.iter().filter(|tab| tab.tab_id == tab_id).collect();
     let [tab] = matching_tabs.as_slice() else {
@@ -623,7 +623,12 @@ pub fn is_test_run_name(name: Option<&str>) -> bool {
 
 #[must_use]
 pub fn resolve_owner_deleted_workspace(deleted: &Channel) -> Option<String> {
-    owned_topology().workspaces.get(&deleted.id).cloned()
+    owned_channel_space(deleted.id)
+}
+
+#[must_use]
+pub fn owned_channel_space(channel_id: Id<ChannelMarker>) -> Option<String> {
+    owned_topology().workspaces.get(&channel_id).cloned()
 }
 
 pub async fn delete_tab_thread<S: std::hash::BuildHasher + Sync>(

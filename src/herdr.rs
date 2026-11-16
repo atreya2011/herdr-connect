@@ -1,5 +1,5 @@
 use std::borrow::Borrow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::io::{BufRead, BufReader, Write};
@@ -25,7 +25,14 @@ pub const EVENT_KEY: &str = "event";
 
 pub const TEST_RUN_PREFIX: &str = "testrun-";
 
+pub const SESSION_LABEL: &str = "herdr-connect.session";
+
 const SUBSCRIPTION_TYPE_KEY: &str = "type";
+const LAYOUT_DOC: &str = "herdr-app";
+const TAB_LABEL: &str = "herdr.tab";
+const APP_CLAUDE: &str = "claude-code";
+const APP_CODEX: &str = "codex";
+const LIVE: &str = "live";
 
 const RPC_ID_KEY: &str = "id";
 const ERROR_CODE_KEY: &str = "code";
@@ -211,6 +218,318 @@ pub struct AgentSession {
     pub value: String,
 }
 
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct HerdrSpace {
+    pub space_id: SpaceId,
+    pub label: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct HerdrTab {
+    pub tab_id: TabId,
+    pub space_id: SpaceId,
+    pub label: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Default)]
+pub struct Layout {
+    pub spaces: Vec<HerdrSpace>,
+    pub tabs: Vec<HerdrTab>,
+}
+
+#[derive(Deserialize)]
+struct LayoutDoc {
+    spaces: Vec<DocSpace>,
+}
+
+#[derive(Deserialize)]
+struct DocSpace {
+    id: SpaceId,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    folder: Option<String>,
+    tabs: Vec<DocTab>,
+}
+
+#[derive(Deserialize)]
+struct DocTab {
+    id: TabId,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+fn display_name(name: Option<&str>, default: impl FnOnce() -> String) -> String {
+    name.map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map_or_else(default, str::to_owned)
+}
+
+fn parse_layout(result: &Value) -> Result<Layout, String> {
+    if result.get("version").and_then(Value::as_u64) == Some(0) {
+        return Err(format!("hc doc {LAYOUT_DOC} has never been written"));
+    }
+    let doc = LayoutDoc::deserialize(result.get("value").unwrap_or(&Value::Null))
+        .map_err(|error| format!("hc doc {LAYOUT_DOC} is malformed: {error}"))?;
+    let mut layout = Layout::default();
+    for space in doc.spaces {
+        let name = display_name(space.name.as_deref(), || {
+            space
+                .folder
+                .as_deref()
+                .and_then(|folder| Path::new(folder).file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
+        for (index, tab) in space.tabs.into_iter().enumerate() {
+            layout.tabs.push(HerdrTab {
+                label: display_name(tab.name.as_deref(), || (index + 1).to_string()),
+                tab_id: tab.id,
+                space_id: space.id.clone(),
+            });
+        }
+        layout.spaces.push(HerdrSpace {
+            space_id: space.id,
+            label: name,
+        });
+    }
+    Ok(layout)
+}
+
+pub fn layout() -> Result<Layout, String> {
+    parse_layout(&hc_call("doc.get", &json!({"name": LAYOUT_DOC}))?)
+}
+
+pub fn tab_list_result() -> Result<Vec<HerdrTab>, String> {
+    layout().map(|layout| layout.tabs)
+}
+
+pub fn space_list_result() -> Result<Vec<HerdrSpace>, String> {
+    layout().map(|layout| layout.spaces)
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentSnapshot {
+    pub agent: Option<String>,
+    pub terminal_id: TerminalId,
+    pub agent_status: String,
+    pub tab_id: TabId,
+    pub space_id: SpaceId,
+    pub cwd: Option<String>,
+    pub session: Option<AgentSession>,
+}
+
+#[derive(Deserialize)]
+struct HcTerminal {
+    address: TerminalId,
+    state: String,
+    #[serde(default)]
+    labels: HashMap<String, String>,
+    #[serde(default)]
+    status: Option<HcStatus>,
+    #[serde(default)]
+    foreground: Option<HcForeground>,
+}
+
+#[derive(Deserialize)]
+struct HcStatus {
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HcForeground {
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    pid: Option<u32>,
+}
+
+fn codex_session_in(fd_dir: &Path) -> Result<Option<String>, String> {
+    let entries = match std::fs::read_dir(fd_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("read {}: {error}", fd_dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read {}: {error}", fd_dir.display()))?;
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let is_rollout = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("rollout-"))
+            && target
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            && target
+                .components()
+                .any(|part| part.as_os_str() == "sessions");
+        if !is_rollout {
+            continue;
+        }
+        let file = std::fs::File::open(&target)
+            .map_err(|error| format!("open {}: {error}", target.display()))?;
+        let mut first = String::new();
+        BufReader::new(file)
+            .read_line(&mut first)
+            .map_err(|error| format!("read {}: {error}", target.display()))?;
+        let meta: Value = serde_json::from_str(&first)
+            .map_err(|error| format!("{} has no session_meta line: {error}", target.display()))?;
+        if meta.get("type").and_then(Value::as_str) != Some("session_meta") {
+            return Err(format!(
+                "{} does not start with session_meta",
+                target.display()
+            ));
+        }
+        return meta
+            .pointer("/payload/id")
+            .and_then(Value::as_str)
+            .map(|id| Some(id.to_owned()))
+            .ok_or_else(|| format!("{} session_meta has no payload.id", target.display()));
+    }
+    Ok(None)
+}
+
+fn agent_snapshot(terminal: HcTerminal, layout: &Layout) -> Result<Option<AgentSnapshot>, String> {
+    if terminal.state != LIVE {
+        return Ok(None);
+    }
+    let Some(status) = terminal.status else {
+        return Ok(None);
+    };
+    let vendor = match status.app.as_deref() {
+        Some(APP_CLAUDE) => crate::VENDOR_CLAUDE,
+        Some(APP_CODEX) => crate::VENDOR_CODEX,
+        _ => return Ok(None),
+    };
+    let Some(tab) = terminal
+        .labels
+        .get(TAB_LABEL)
+        .and_then(|tab| layout.tabs.iter().find(|known| known.tab_id == *tab))
+    else {
+        return Ok(None);
+    };
+    let agent_status = status
+        .state
+        .ok_or_else(|| format!("hc terminal {} has an app but no state", terminal.address))?;
+    let session = if vendor == crate::VENDOR_CLAUDE {
+        terminal.labels.get(SESSION_LABEL).cloned()
+    } else {
+        match terminal
+            .foreground
+            .as_ref()
+            .and_then(|foreground| foreground.pid)
+        {
+            Some(pid) => codex_session_in(&Path::new("/proc").join(pid.to_string()).join("fd"))?,
+            None => None,
+        }
+    };
+    Ok(Some(AgentSnapshot {
+        agent: Some(vendor.to_owned()),
+        agent_status,
+        tab_id: tab.tab_id.clone(),
+        space_id: tab.space_id.clone(),
+        cwd: terminal.foreground.and_then(|foreground| foreground.cwd),
+        session: session
+            .filter(|session| !session.is_empty())
+            .map(|value| AgentSession {
+                agent: vendor.to_owned(),
+                value,
+            }),
+        terminal_id: terminal.address,
+    }))
+}
+
+fn agents_in(terminals: &Value, layout: &Layout) -> Result<Vec<AgentSnapshot>, String> {
+    let terminals = terminals
+        .get("terminals")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "hc terminal.list response did not contain terminals".to_owned())?;
+    let mut agents = Vec::new();
+    for value in terminals {
+        let terminal = HcTerminal::deserialize(value)
+            .map_err(|error| format!("{error} in hc terminal.list entry: {value}"))?;
+        agents.extend(agent_snapshot(terminal, layout)?);
+    }
+    Ok(agents)
+}
+
+pub fn topology() -> Result<(Vec<AgentSnapshot>, Layout), String> {
+    let layout = layout()?;
+    let terminals = hc_call("terminal.list", &json!({}))?;
+    Ok((agents_in(&terminals, &layout)?, layout))
+}
+
+pub fn list_agents() -> Result<Vec<AgentSnapshot>, String> {
+    topology().map(|(agents, _)| agents)
+}
+
+pub fn agent_read_detection(terminal: &str) -> Result<String, String> {
+    hc_call("terminal.read", &json!({"terminal": terminal, "lines": 0}))?
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "hc terminal.read response did not contain text".to_owned())
+}
+
+pub fn route_is_test_run(space_id: &str, tab_id: &str) -> Result<bool, String> {
+    let layout = layout()?;
+    Ok(layout
+        .spaces
+        .iter()
+        .any(|space| space.space_id == space_id && space.label.starts_with(TEST_RUN_PREFIX))
+        || layout
+            .tabs
+            .iter()
+            .any(|tab| tab.tab_id == tab_id && tab.label.starts_with(TEST_RUN_PREFIX)))
+}
+
+pub fn retain_mirrored(
+    agents: &mut Vec<AgentSnapshot>,
+    tabs: &mut Vec<HerdrTab>,
+    spaces: &[HerdrSpace],
+) {
+    let open: HashSet<&SpaceId> = spaces
+        .iter()
+        .filter(|space| !space.label.starts_with(TEST_RUN_PREFIX))
+        .map(|space| &space.space_id)
+        .collect();
+    let test_run_tabs: HashSet<TabId> = tabs
+        .iter()
+        .filter(|tab| tab.label.starts_with(TEST_RUN_PREFIX))
+        .map(|tab| tab.tab_id.clone())
+        .collect();
+    agents.retain(|agent| open.contains(&agent.space_id) && !test_run_tabs.contains(&agent.tab_id));
+    tabs.retain(|tab| open.contains(&tab.space_id) && !test_run_tabs.contains(&tab.tab_id));
+}
+
+pub fn retain_test_runs(
+    agents: &mut Vec<AgentSnapshot>,
+    tabs: &mut Vec<HerdrTab>,
+    spaces: &[HerdrSpace],
+) {
+    let test_spaces = spaces
+        .iter()
+        .filter(|space| space.label.starts_with(TEST_RUN_PREFIX))
+        .map(|space| &space.space_id)
+        .collect::<HashSet<_>>();
+    tabs.retain(|tab| {
+        test_spaces.contains(&tab.space_id) || tab.label.starts_with(TEST_RUN_PREFIX)
+    });
+    let test_tabs = tabs.iter().map(|tab| &tab.tab_id).collect::<HashSet<_>>();
+    agents.retain(|agent| test_tabs.contains(&agent.tab_id));
+}
+
+pub fn list_mirrored() -> Result<(Vec<AgentSnapshot>, Vec<HerdrTab>), String> {
+    let (mut agents, Layout { spaces, mut tabs }) = topology()?;
+    retain_mirrored(&mut agents, &mut tabs, &spaces);
+    Ok((agents, tabs))
+}
+
 fn legacy_socket_path() -> Result<PathBuf, String> {
     std::env::var_os("HERDR_SOCKET_PATH").map_or_else(
         || {
@@ -221,10 +540,6 @@ fn legacy_socket_path() -> Result<PathBuf, String> {
         },
         |path| Ok(PathBuf::from(path)),
     )
-}
-
-pub fn request_rpc_result(method: &str) -> Result<String, String> {
-    request_rpc_result_with_params(method, &json!({}))
 }
 
 fn request_rpc_result_with_params(method: &str, params: &Value) -> Result<String, String> {
@@ -319,12 +634,12 @@ pub fn agent_send_keys(target: &str, keys: &[&str]) -> Result<String, String> {
     )
 }
 
-pub fn stop_agent(pane_id: &str) -> Result<(), String> {
+pub fn stop_agent(terminal_id: &str) -> Result<(), String> {
     if list_agents()?.iter().any(|agent| {
-        agent.pane_id == pane_id
+        agent.terminal_id == terminal_id
             && matches!(agent.agent_status.as_str(), STATUS_WORKING | STATUS_BLOCKED)
     }) {
-        agent_send_keys(pane_id, &["esc"])?;
+        agent_send_keys(terminal_id, &["esc"])?;
     }
     Ok(())
 }
@@ -341,36 +656,17 @@ pub fn workspace_close(workspace_id: &str) -> Result<String, String> {
     request_rpc_result_with_params("workspace.close", &json!({"workspace_id": workspace_id}))
 }
 
-pub fn agent_read_detection(target: &str) -> Result<String, String> {
-    let value: Value = serde_json::from_str(&request_rpc_result_with_params(
-        "agent.read",
-        &json!({TARGET_KEY: target, "source": "detection", "strip_ansi": true}),
-    )?)
-    .map_err(|error| error.to_string())?;
-    value
-        .pointer("/read/text")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| "agent.read response did not contain read.text".to_owned())
-}
-#[derive(Debug, PartialEq, Eq, Clone, Deserialize)]
-pub struct HerdrTab {
-    pub tab_id: TabId,
-    #[serde(rename = "workspace_id")]
-    pub space_id: SpaceId,
-    pub label: String,
+pub fn tab_rename(tab_id: &str, label: &str) -> Result<(), String> {
+    request_rpc_result_with_params("tab.rename", &json!({"tab_id": tab_id, "label": label}))
+        .map(|_| ())
 }
 
-pub fn tab_list_result() -> Result<Vec<HerdrTab>, String> {
-    let value: Value =
-        serde_json::from_str(&request_rpc_result("tab.list")?).map_err(|e| e.to_string())?;
-    value
-        .get("tabs")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "tab.list response did not contain tabs".to_owned())?
-        .iter()
-        .map(|tab| HerdrTab::deserialize(tab).map_err(|error| error.to_string()))
-        .collect()
+pub fn workspace_rename(workspace_id: &str, label: &str) -> Result<(), String> {
+    request_rpc_result_with_params(
+        "workspace.rename",
+        &json!({"workspace_id": workspace_id, "label": label}),
+    )
+    .map(|_| ())
 }
 
 const NAME_WORDS: [&str; 64] = [
@@ -449,122 +745,6 @@ fn rename_failure_to_report(
             .insert(tab_id.to_owned())
             .then(|| format!("herdr tab.rename {tab_id} failed: {error}")),
     }
-}
-
-pub fn tab_rename(tab_id: &str, label: &str) -> Result<(), String> {
-    request_rpc_result_with_params("tab.rename", &json!({"tab_id": tab_id, "label": label}))
-        .map(|_| ())
-}
-
-pub fn workspace_rename(workspace_id: &str, label: &str) -> Result<(), String> {
-    request_rpc_result_with_params(
-        "workspace.rename",
-        &json!({"workspace_id": workspace_id, "label": label}),
-    )
-    .map(|_| ())
-}
-
-#[derive(Clone, Deserialize, Debug)]
-pub struct AgentSnapshot {
-    pub agent: Option<String>,
-    pub terminal_id: TerminalId,
-    pub agent_status: String,
-    pub tab_id: TabId,
-    #[serde(rename = "workspace_id")]
-    pub space_id: SpaceId,
-    pub pane_id: String,
-    pub cwd: Option<String>,
-    #[serde(alias = "agent_session")]
-    pub session: Option<AgentSession>,
-}
-pub fn list_agents() -> Result<Vec<AgentSnapshot>, String> {
-    let value: Value =
-        serde_json::from_str(&request_rpc_result("agent.list")?).map_err(|e| e.to_string())?;
-    value
-        .get("agents")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "agent.list response did not contain agents".into())
-        .and_then(|a| {
-            a.iter()
-                .map(|v| {
-                    AgentSnapshot::deserialize(v)
-                        .map_err(|error| format!("{error} in agent.list entry: {v}"))
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
-}
-
-#[derive(Debug, PartialEq, Eq, Clone, Deserialize)]
-pub struct HerdrSpace {
-    #[serde(rename = "workspace_id")]
-    pub space_id: SpaceId,
-    pub label: String,
-}
-
-pub fn space_list_result() -> Result<Vec<HerdrSpace>, String> {
-    let value: Value =
-        serde_json::from_str(&request_rpc_result("workspace.list")?).map_err(|e| e.to_string())?;
-    value
-        .get("workspaces")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "workspace.list response did not contain workspaces".to_owned())?
-        .iter()
-        .map(|workspace| HerdrSpace::deserialize(workspace).map_err(|error| error.to_string()))
-        .collect()
-}
-
-pub fn route_is_test_run(space_id: &str, tab_id: &str) -> Result<bool, String> {
-    if space_list_result()?.iter().any(|workspace| {
-        workspace.space_id == space_id && workspace.label.starts_with(TEST_RUN_PREFIX)
-    }) {
-        return Ok(true);
-    }
-    Ok(tab_list_result()?
-        .iter()
-        .any(|tab| tab.tab_id == tab_id && tab.label.starts_with(TEST_RUN_PREFIX)))
-}
-
-pub fn retain_mirrored(
-    agents: &mut Vec<AgentSnapshot>,
-    tabs: &mut Vec<HerdrTab>,
-    spaces: &[HerdrSpace],
-) {
-    let open: HashSet<&SpaceId> = spaces
-        .iter()
-        .filter(|space| !space.label.starts_with(TEST_RUN_PREFIX))
-        .map(|space| &space.space_id)
-        .collect();
-    let test_run_tabs: HashSet<TabId> = tabs
-        .iter()
-        .filter(|tab| tab.label.starts_with(TEST_RUN_PREFIX))
-        .map(|tab| tab.tab_id.clone())
-        .collect();
-    agents.retain(|agent| open.contains(&agent.space_id) && !test_run_tabs.contains(&agent.tab_id));
-    tabs.retain(|tab| open.contains(&tab.space_id) && !test_run_tabs.contains(&tab.tab_id));
-}
-
-pub fn retain_test_runs(
-    agents: &mut Vec<AgentSnapshot>,
-    tabs: &mut Vec<HerdrTab>,
-    spaces: &[HerdrSpace],
-) {
-    let test_spaces = spaces
-        .iter()
-        .filter(|space| space.label.starts_with(TEST_RUN_PREFIX))
-        .map(|space| &space.space_id)
-        .collect::<HashSet<_>>();
-    tabs.retain(|tab| {
-        test_spaces.contains(&tab.space_id) || tab.label.starts_with(TEST_RUN_PREFIX)
-    });
-    let test_tabs = tabs.iter().map(|tab| &tab.tab_id).collect::<HashSet<_>>();
-    agents.retain(|agent| test_tabs.contains(&agent.tab_id));
-}
-
-pub fn list_mirrored() -> Result<(Vec<AgentSnapshot>, Vec<HerdrTab>), String> {
-    let mut agents = list_agents()?;
-    let mut tabs = tab_list_result()?;
-    retain_mirrored(&mut agents, &mut tabs, &space_list_result()?);
-    Ok((agents, tabs))
 }
 
 #[must_use]
@@ -693,9 +873,9 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     use super::{
-        AgentSession, AgentSnapshot, HerdrSubscription, HerdrTab, NAME_WORDS,
-        acknowledge_prompt_result, generated_tab_name, rename_failure_to_report,
-        tabs_needing_names,
+        AgentSession, AgentSnapshot, HerdrSpace, HerdrSubscription, HerdrTab, Layout, NAME_WORDS,
+        acknowledge_prompt_result, agents_in, codex_session_in, generated_tab_name, parse_layout,
+        rename_failure_to_report, tabs_needing_names,
     };
 
     #[tokio::test]
@@ -739,6 +919,159 @@ mod tests {
             event.get("event").and_then(Value::as_str),
             Some("pane.agent_status_changed")
         );
+    }
+
+    #[test]
+    fn layout_reads_display_names_and_refuses_a_never_written_doc() {
+        let doc = json!({"version": 23, "value": {"spaces": [
+            {"id": "spA", "name": "misc", "folder": "/home/u/src/a", "tabs": [
+                {"id": "tbA1", "name": "prototype"},
+                {"id": "tbA2", "name": ""},
+            ]},
+            {"id": "spB", "name": "", "folder": "/home/u/src/bot-org", "tabs": [
+                {"id": "tbB1"},
+            ]},
+        ]}});
+        assert_eq!(
+            parse_layout(&doc),
+            Ok(Layout {
+                spaces: vec![
+                    HerdrSpace {
+                        space_id: "spA".into(),
+                        label: "misc".to_owned()
+                    },
+                    HerdrSpace {
+                        space_id: "spB".into(),
+                        label: "bot-org".to_owned()
+                    },
+                ],
+                tabs: vec![
+                    HerdrTab {
+                        tab_id: "tbA1".into(),
+                        space_id: "spA".into(),
+                        label: "prototype".to_owned()
+                    },
+                    HerdrTab {
+                        tab_id: "tbA2".into(),
+                        space_id: "spA".into(),
+                        label: "2".to_owned()
+                    },
+                    HerdrTab {
+                        tab_id: "tbB1".into(),
+                        space_id: "spB".into(),
+                        label: "1".to_owned()
+                    },
+                ],
+            })
+        );
+        assert_eq!(
+            parse_layout(&json!({"version": 0, "value": null})),
+            Err("hc doc herdr-app has never been written".to_owned())
+        );
+        assert!(
+            parse_layout(&json!({"version": 3, "value": {"spaces": "x"}}))
+                .is_err_and(|error| error.starts_with("hc doc herdr-app is malformed"))
+        );
+    }
+
+    fn terminal(address: &str, state: &str, app: Option<&str>, tab: &str) -> Value {
+        json!({
+            "address": address,
+            "state": state,
+            "cwd": "/home/u",
+            "labels": {"herdr.tab": tab, "herdr.space": "spA", "herdr-connect.session": "s-1"},
+            "status": app.map(|app| json!({"app": app, "state": "working"})),
+            "foreground": {"cwd": "/home/u/src/a", "name": "claude", "pid": null},
+        })
+    }
+
+    #[test]
+    fn agents_are_live_claude_or_codex_terminals_in_a_layout_tab() {
+        let layout = Layout {
+            spaces: vec![HerdrSpace {
+                space_id: "spA".into(),
+                label: "misc".to_owned(),
+            }],
+            tabs: vec![HerdrTab {
+                tab_id: "tbA1".into(),
+                space_id: "spA".into(),
+                label: "prototype".to_owned(),
+            }],
+        };
+        let list = json!({"hidden_finished": 0, "terminals": [
+            terminal("t1", "live", Some("claude-code"), "tbA1"),
+            terminal("t2", "live", Some("codex"), "tbA1"),
+            terminal("t3", "finished", Some("claude-code"), "tbA1"),
+            terminal("t4", "live", None, "tbA1"),
+            terminal("t5", "live", Some("cursor"), "tbA1"),
+            terminal("t6", "live", Some("claude-code"), "tbGone"),
+        ]});
+        let agents: Vec<String> = agents_in(&list, &layout)
+            .unwrap()
+            .into_iter()
+            .map(|agent| {
+                format!(
+                    "{} {:?} {} {}/{} {:?} {:?}",
+                    agent.terminal_id,
+                    agent.agent,
+                    agent.agent_status,
+                    agent.space_id,
+                    agent.tab_id,
+                    agent.cwd,
+                    agent.session.map(|session| (session.agent, session.value)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            agents,
+            [
+                r#"t1 Some("claude") working spA/tbA1 Some("/home/u/src/a") Some(("claude", "s-1"))"#,
+                r#"t2 Some("codex") working spA/tbA1 Some("/home/u/src/a") None"#,
+            ]
+        );
+        let stateless = json!({"terminals": [{"address": "t7", "state": "live", "labels": {"herdr.tab": "tbA1"}, "status": {"app": "claude-code"}}]});
+        assert_eq!(
+            agents_in(&stateless, &layout).map(|agents| agents.len()),
+            Err("hc terminal t7 has an app but no state".to_owned())
+        );
+        assert_eq!(
+            agents_in(&json!({}), &layout).map(|agents| agents.len()),
+            Err("hc terminal.list response did not contain terminals".to_owned())
+        );
+    }
+
+    #[test]
+    fn codex_session_comes_from_the_open_rollout_file_of_its_process() {
+        let root =
+            std::env::temp_dir().join(format!("herdr-connect-rollout-{}", std::process::id()));
+        let sessions = root.join("sessions/2026/11/16");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let rollout = sessions.join("rollout-2026-11-16T00-00-00-abc.jsonl");
+        std::fs::write(
+            &rollout,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"019a-session\"}}\n{\"type\":\"event\"}\n",
+        )
+        .unwrap();
+        let open = std::fs::File::open(&rollout).unwrap();
+        let found = codex_session_in(std::path::Path::new("/proc/self/fd"));
+        drop(open);
+        let broken = sessions.join("rollout-2026-11-16T00-00-01-def.jsonl");
+        std::fs::write(&broken, "{\"type\":\"event\"}\n").unwrap();
+        let open = std::fs::File::open(&broken).unwrap();
+        let refused = codex_session_in(std::path::Path::new("/proc/self/fd"));
+        drop(open);
+        let gone = codex_session_in(std::path::Path::new("/proc/0/fd"));
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(found, Ok(Some("019a-session".to_owned())));
+        assert_eq!(
+            refused,
+            Err(format!(
+                "{} does not start with session_meta",
+                broken.display()
+            ))
+        );
+        assert_eq!(gone, Ok(None));
     }
 
     #[test]
@@ -815,11 +1148,10 @@ mod tests {
     fn agent_in_tab(tab_id: &str, session: bool) -> AgentSnapshot {
         AgentSnapshot {
             agent: Some("claude".to_owned()),
-            terminal_id: format!("{tab_id}:terminal").into(),
+            terminal_id: format!("t-{tab_id}").into(),
             agent_status: "idle".to_owned(),
             tab_id: tab_id.into(),
-            space_id: "w-1".into(),
-            pane_id: format!("{tab_id}:pane"),
+            space_id: "sp1".into(),
             cwd: Some("/tmp/work".to_owned()),
             session: session.then(|| AgentSession {
                 agent: "claude".to_owned(),
@@ -831,7 +1163,7 @@ mod tests {
     fn tab(tab_id: &str, label: &str) -> HerdrTab {
         HerdrTab {
             tab_id: tab_id.into(),
-            space_id: "w-1".into(),
+            space_id: "sp1".into(),
             label: label.to_owned(),
         }
     }

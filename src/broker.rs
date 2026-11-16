@@ -476,7 +476,7 @@ fn shown_question_index(
 ) -> Result<Option<usize>, String> {
     let blocked = list_agents()?
         .iter()
-        .any(|agent| agent.pane_id == pane_id && agent.agent_status == STATUS_BLOCKED);
+        .any(|agent| agent.terminal_id == pane_id && agent.agent_status == STATUS_BLOCKED);
     if !blocked {
         return Ok(None);
     }

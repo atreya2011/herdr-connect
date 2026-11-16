@@ -51,6 +51,7 @@ pub struct Slack {
 fn error(error: impl Display) -> ChatError {
     ChatError::from(error.to_string())
 }
+const SLACK_ID_CHARS: usize = 10;
 fn identity(channel: &SlackChannelInfo) -> Option<(&str, &str)> {
     let topic = channel
         .topic
@@ -59,8 +60,7 @@ fn identity(channel: &SlackChannelInfo) -> Option<(&str, &str)> {
         .strip_prefix("herdr workspace [")?;
     let (workspace, tab) = topic.split_once("] tab [")?;
     let tab = tab.strip_suffix(']')?;
-    let (parent, short) = tab.split_once(':')?;
-    (parent == workspace && short.starts_with('t')).then_some((workspace, tab))
+    (!workspace.is_empty() && !tab.is_empty() && !tab.contains(']')).then_some((workspace, tab))
 }
 fn channel_scope(scope: ChatScope, ignore_test_runs: bool, channel: &SlackChannelInfo) -> bool {
     let test_run = channel
@@ -90,17 +90,15 @@ fn slack_name_parts(
     tab: &str,
     tab_id: &str,
 ) -> Result<[String; 4], ChatError> {
-    let (parent, short) = tab_id
-        .split_once(':')
-        .ok_or_else(|| error("tab id has no workspace prefix"))?;
-    if parent != space_id {
-        return Err(error("tab and workspace ids disagree"));
-    }
     let (workspace, tab) = (normalize(workspace), normalize(tab));
     if workspace.is_empty() || tab.is_empty() {
         return Err(error("a label has no Slack channel-name characters"));
     }
-    let (parent, short) = (normalize(parent), normalize(short));
+    let short_id = |id: &str| normalize(&id.chars().take(SLACK_ID_CHARS).collect::<String>());
+    let (parent, short) = (short_id(space_id), short_id(tab_id));
+    if parent.is_empty() || short.is_empty() {
+        return Err(error("a Herdr id has no Slack channel-name characters"));
+    }
     let room = 80_usize
         .checked_sub(parent.chars().count() + short.chars().count() + 3)
         .filter(|room| *room >= 2)
@@ -720,18 +718,18 @@ mod tests {
     #[test]
     fn owner_channel_names_become_tab_labels_and_bridge_names_are_ignored() {
         let workspace = HerdrSpace {
-            space_id: "w1F7".into(),
+            space_id: "sp0f1e2d3c4b5a69788796a5b4c3d2e1f0".into(),
             label: "testrun-slack-1794106534313".to_owned(),
         };
         let tab = HerdrTab {
-            tab_id: "w1F7:t1".into(),
-            space_id: "w1F7".into(),
+            tab_id: "tb00112233445566778899aabbccddeeff".into(),
+            space_id: "sp0f1e2d3c4b5a69788796a5b4c3d2e1f0".into(),
             label: "testrun-build".to_owned(),
         };
         let cases = [
             (
                 "a name that keeps the bridge prefix and suffix",
-                "testrun-slack-1794106534313-w1f7-testrun-deploy-t1",
+                "testrun-slack-1794106534313-sp0f1e2d3c-testrun-deploy-tb00112233",
                 Some("testrun-deploy"),
             ),
             (
@@ -741,7 +739,7 @@ mod tests {
             ),
             (
                 "the name the bridge sets",
-                "testrun-slack-1794106534313-w1f7-testrun-build-t1",
+                "testrun-slack-1794106534313-sp0f1e2d3c-testrun-build-tb00112233",
                 None,
             ),
         ];

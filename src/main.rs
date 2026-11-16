@@ -280,7 +280,7 @@ async fn shown_question(
             break;
         }
         tokio::time::sleep(PENDING_QUESTION_POLL).await;
-        match agent_read_detection(&snapshot.pane_id) {
+        match agent_read_detection(&snapshot.terminal_id) {
             Ok(current) => detection = current,
             Err(error) => {
                 last_error = Some(error);
@@ -374,7 +374,7 @@ fn update_activity_eligibility<C: Chat>(
     snapshot: &AgentSnapshot,
     status: &str,
 ) {
-    let pane_id = snapshot.pane_id.as_str();
+    let pane_id = snapshot.terminal_id.as_str();
     if status == STATUS_WORKING && snapshot.session.is_some() {
         state.activity_eligible_panes.insert(pane_id.to_owned());
     } else {
@@ -518,7 +518,7 @@ async fn process_scoped_snapshot<C: Chat>(
         if matches!(status.as_str(), STATUS_IDLE | STATUS_DONE)
             || (status == STATUS_WORKING && !leaving_turn_end)
         {
-            delete_activity_message(discord, state, &snapshot.pane_id).await;
+            delete_activity_message(discord, state, &snapshot.terminal_id).await;
         }
     }
     remember_previous_status(state, &terminal, &status);
@@ -1393,15 +1393,21 @@ async fn sync_startup_topology<C: Chat>(chat: &C, agents: &[AgentSnapshot], tabs
         .filter(|agent| synced_tabs.insert(agent.tab_id.clone()))
         .map(|agent| route_topology(agents, tabs, &agent.terminal_id))
         .collect();
-    chat.startup_sweep(routes, || match (space_list_result(), tab_list_result()) {
-        (Ok(workspaces), Ok(live_tabs)) => Ok((
-            workspaces
-                .into_iter()
-                .map(|workspace| workspace.space_id.into())
-                .collect(),
-            live_tabs.into_iter().map(|tab| tab.tab_id.into()).collect(),
-        )),
-        (Err(error), _) | (_, Err(error)) => Err(error),
+    chat.startup_sweep(routes, || {
+        herdr_connect_rs::layout().map(|layout| {
+            (
+                layout
+                    .spaces
+                    .into_iter()
+                    .map(|space| space.space_id.into())
+                    .collect(),
+                layout
+                    .tabs
+                    .into_iter()
+                    .map(|tab| tab.tab_id.into())
+                    .collect(),
+            )
+        })
     })
     .await;
 }
@@ -1419,7 +1425,6 @@ fn next_state_change_sequence(
 fn prune_departed_state<C: Chat>(
     state: &mut BridgeState<C>,
     current_terminals: &HashSet<String>,
-    current_panes: &HashSet<String>,
     current_tabs: &HashSet<String>,
 ) -> Vec<(String, InformationalCard<C>)> {
     state
@@ -1442,11 +1447,11 @@ fn prune_departed_state<C: Chat>(
         .retain(|tab_id| current_tabs.contains(tab_id));
     state
         .activity_messages
-        .retain(|pane_id, _| current_panes.contains(pane_id));
+        .retain(|pane_id, _| current_terminals.contains(pane_id));
     state
         .activity_eligible_panes
-        .retain(|pane_id| current_panes.contains(pane_id));
-    forget_departed_owner_prompt_suppressions(current_panes);
+        .retain(|pane_id| current_terminals.contains(pane_id));
+    forget_departed_owner_prompt_suppressions(current_terminals);
     let departed_cards = state
         .informational_cards
         .iter()
@@ -1857,7 +1862,10 @@ fn abort_broker(broker: &mut Option<BrokerTask>) {
 }
 
 fn pane_ids_from_agents(agents: &[AgentSnapshot]) -> Vec<String> {
-    let mut ids: Vec<String> = agents.iter().map(|agent| agent.pane_id.clone()).collect();
+    let mut ids: Vec<String> = agents
+        .iter()
+        .map(|agent| agent.terminal_id.to_string())
+        .collect();
     ids.sort();
     ids.dedup();
     ids
@@ -2296,7 +2304,6 @@ async fn apply_herdr_snapshot<C: Chat>(
     let current_terminals: HashSet<String> =
         agents.iter().map(|s| s.terminal_id.to_string()).collect();
     let current_tabs: HashSet<String> = tabs.iter().map(|tab| tab.tab_id.to_string()).collect();
-    let current_panes: HashSet<String> = agents.iter().map(|s| s.pane_id.clone()).collect();
     let mut cleared_tabs = HashSet::new();
     for (terminal, watch) in &state.live_watches {
         if !current_terminals.contains(terminal)
@@ -2315,8 +2322,7 @@ async fn apply_herdr_snapshot<C: Chat>(
     state
         .previous
         .retain(|terminal, _| current_terminals.contains(terminal));
-    let departed_cards =
-        prune_departed_state(state, &current_terminals, &current_panes, &current_tabs);
+    let departed_cards = prune_departed_state(state, &current_terminals, &current_tabs);
     for (terminal, card) in departed_cards {
         if excluded_terminals.contains(&terminal) {
             continue;
@@ -2603,7 +2609,6 @@ mod tests {
                 agent_status: STATUS_IDLE.to_owned(),
                 tab_id: "w1:t1".into(),
                 space_id: "w1".into(),
-                pane_id: "w1:p1".to_owned(),
                 cwd: Some(cwd.clone()),
                 session: Some(AgentSession {
                     agent: VENDOR_CLAUDE.to_owned(),
@@ -2730,7 +2735,6 @@ mod tests {
                     agent_status: STATUS_IDLE.to_owned(),
                     tab_id: "w1:t1".into(),
                     space_id: "w1".into(),
-                    pane_id: "w1:p1".to_owned(),
                     cwd: Some(cwd.clone()),
                     session: Some(AgentSession {
                         agent: vendor.to_owned(),
@@ -2783,12 +2787,7 @@ mod tests {
             0,
         );
 
-        prune_departed_state(
-            &mut state,
-            &HashSet::new(),
-            &HashSet::new(),
-            &HashSet::new(),
-        );
+        prune_departed_state(&mut state, &HashSet::new(), &HashSet::new());
         let returned_nonce = transition_card_nonce(
             terminal,
             next_state_change_sequence(&mut state.state_change_sequences, terminal),
@@ -2809,7 +2808,6 @@ mod tests {
             agent_status: "done".to_owned(),
             tab_id: "w1:t1".into(),
             space_id: "w1".into(),
-            pane_id: "w1:p1".to_owned(),
             cwd: Some(cwd.to_owned()),
             session: Some(session.clone()),
         };
@@ -2925,7 +2923,6 @@ mod tests {
             agent_status: STATUS_DONE.to_owned(),
             tab_id: "w1:t1".into(),
             space_id: "w1".into(),
-            pane_id: "w1:p1".to_owned(),
             cwd: Some("/srv/bridge".to_owned()),
             session: Some(session.clone()),
         };
@@ -3480,7 +3477,7 @@ mod tests {
     fn snapshot_for_pane(pane_id: &str) -> Result<AgentSnapshot, String> {
         list_agents()?
             .into_iter()
-            .find(|agent| agent.pane_id == pane_id)
+            .find(|agent| agent.terminal_id == pane_id)
             .ok_or_else(|| format!("agent.list has no entry for pane {pane_id}"))
     }
 
@@ -6992,7 +6989,7 @@ mod tests {
         state.rename_errors_reported.insert("w-1:4".to_owned());
         let current_tabs = HashSet::from(["w-1:4".to_owned()]);
         let none = HashSet::new();
-        super::prune_departed_state(&mut state, &none, &none, &current_tabs);
+        super::prune_departed_state(&mut state, &none, &current_tabs);
         assert_eq!(
             state.rename_errors_reported,
             HashSet::from(["w-1:4".to_owned()])
