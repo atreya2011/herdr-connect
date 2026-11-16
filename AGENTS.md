@@ -30,6 +30,6 @@ The test run needs the hc server and a herdr-app window at `HERDR_APP_HOME`; [RE
 
 - Commits go to `main` in small atomic chunks.
 - Source is modules under `src/` with crate-root re-exports.
-- Prompts may stall at the terminal level for any vendor. The bridge acknowledges submission with state unconfirmed and, when hc `terminal.send` reports that the prompt did not start a turn, recovers with a two-rung ladder: Enter first; only if the terminal is still neither `working` nor on a later turn after five seconds, Ctrl+U then one fresh resubmission. The ladder never runs for an agent that was `working` at submission: the agent queues that prompt.
+- Prompts may stall at the terminal level for any vendor. The bridge acknowledges submission with state unconfirmed and, when hc `terminal.send` reports that the prompt did not start a turn, recovers with a two-rung ladder: Enter first; only if the terminal is still neither `working` nor on a later turn after five seconds, Ctrl+U then one fresh resubmission. The ladder never runs for an agent that was `working` at submission: the agent queues that prompt. It never runs for a prompt that starts with `/`: a local slash command such as Claude's `/cost` opens a dialog without starting a turn, and the ladder would type into that dialog.
 - Refusal replies exist only inside mapped Discord tab threads or Slack tab channels.
 - Use the terms in `CONTEXT.md`. Read `ROADMAP.md` before selecting new implementation work.

@@ -189,7 +189,7 @@ pub fn submit_owner_prompt(target: &str, text: &str) -> Result<(), String> {
     record_owner_prompt_submission(target, text);
     let sent = terminal_send(target, text, false)
         .inspect_err(|_| forget_owner_prompt_submission(target, text))?;
-    if !stall_recovery_applies(&sent) {
+    if !stall_recovery_applies(text, &sent) {
         return Ok(());
     }
     terminal_keys(target, &["enter"])?;
@@ -200,8 +200,10 @@ pub fn submit_owner_prompt(target: &str, text: &str) -> Result<(), String> {
     terminal_send(target, text, false).map(drop)
 }
 
-fn stall_recovery_applies(sent: &Sent) -> bool {
-    sent.started != Some(true) && matches!(sent.status.as_deref(), Some(STATUS_IDLE | STATUS_DONE))
+fn stall_recovery_applies(text: &str, sent: &Sent) -> bool {
+    !text.starts_with('/')
+        && sent.started != Some(true)
+        && matches!(sent.status.as_deref(), Some(STATUS_IDLE | STATUS_DONE))
 }
 
 fn record_owner_prompt_submission(pane_id: &str, text: &str) {
@@ -352,20 +354,25 @@ mod tests {
     #[test]
     fn stall_recovery_runs_only_for_an_unstarted_prompt_to_an_idle_or_done_terminal() {
         let cases = [
-            (Some(false), Some("idle"), true),
-            (Some(false), Some("done"), true),
-            (Some(false), Some("working"), false),
-            (Some(false), Some("blocked"), false),
-            (Some(true), Some("idle"), false),
-            (Some(true), Some("working"), false),
+            ("beta", Some(false), Some("idle"), true),
+            ("beta", Some(false), Some("done"), true),
+            ("beta", Some(false), Some("working"), false),
+            ("beta", Some(false), Some("blocked"), false),
+            ("beta", Some(true), Some("idle"), false),
+            ("beta", Some(true), Some("working"), false),
+            ("/cost", Some(false), Some("idle"), false),
         ];
-        for (started, status, expected) in cases {
+        for (text, started, status, expected) in cases {
             let sent = Sent {
                 started,
                 status: status.map(str::to_owned),
                 turn: 0,
             };
-            assert_eq!(stall_recovery_applies(&sent), expected, "{sent:?}");
+            assert_eq!(
+                stall_recovery_applies(text, &sent),
+                expected,
+                "{text:?} {sent:?}"
+            );
         }
     }
 

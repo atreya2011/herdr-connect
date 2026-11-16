@@ -32,6 +32,8 @@ const ESSAY_PROMPT: &str = "Write a 3000-word essay about rivers. Use no tools."
 const LONG_SENTENCE: &str = "Reply with exactly the word acknowledged and nothing else. ";
 const LONG_SENTENCE_REPEATS: usize = 60;
 const DRAFT_HOLD: Duration = Duration::from_secs(60);
+const LOCAL_COMMAND: &str = "/cost";
+const ONE_SEND_BOUND: Duration = Duration::from_secs(10);
 const DETACH_KEY: &[u8] = b"\x1c";
 
 fn home() -> Result<PathBuf, String> {
@@ -395,6 +397,53 @@ async fn long_owner_prompt_to_an_idle_hc_terminal_starts_its_turn() -> Result<()
     let fixture = start_claude(INPUT_SPACE, INPUT_TAB, &claude_cwd()?)?;
     let result = exercise_long_prompt(&fixture).await;
     hc_only_clean_up(&fixture, result).await
+}
+
+async fn exercise_local_command(
+    guild: &BlockedCaptureGuild,
+    slack: &Arc<Slack>,
+    fixture: &Fixture,
+) -> Result<(), String> {
+    let mut bridge = Bridge::start(guild, slack).await?;
+    let (thread, _) = mirrored_routes(&mut bridge, guild, slack, fixture).await?;
+    let (_, turn) = wait_state(
+        &fixture.terminal,
+        "Claude idle before the local command",
+        Duration::from_secs(60),
+        |status, _| status == "idle",
+    )
+    .await?;
+    let responder = Arc::clone(&bridge.discord.connection.1);
+    let posted = Instant::now();
+    discord_owner_post(guild, &responder, thread, LOCAL_COMMAND).await?;
+    let elapsed = posted.elapsed();
+    let after = terminal_state(&fixture.terminal)?;
+    println!("observed: {LOCAL_COMMAND} handled in {elapsed:?}, terminal {after:?}");
+    if after != ("idle".to_owned(), turn) {
+        return Err(format!("the local command started a turn: {after:?}"));
+    }
+    if elapsed >= ONE_SEND_BOUND {
+        return Err(format!(
+            "the bridge ran the stall ladder on the local command: {elapsed:?}"
+        ));
+    }
+    if !discord_texts(guild, thread)
+        .await?
+        .iter()
+        .any(|text| text == ACCEPTED_REPLY)
+    {
+        return Err("the local command was not acknowledged in its thread".to_owned());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn owner_local_slash_command_that_starts_no_turn_is_sent_once() -> Result<(), String> {
+    let (guild, slack) = chats_without_leftovers().await?;
+    let fixture = start_claude(INPUT_SPACE, INPUT_TAB, &claude_cwd()?)?;
+    let result = Box::pin(exercise_local_command(&guild, &slack, &fixture)).await;
+    clean_up(&guild, &slack, &fixture, result).await
 }
 
 fn attach_client(terminal: &str) -> Result<Child, String> {

@@ -21,7 +21,6 @@ Every production Discord workspace channel and Slack tab channel created under o
 
 ### Defects observed on hc
 
-- The stall ladder runs for local slash commands: hc reports `started: false` for `/cost`, so the bridge presses Enter, then Ctrl+U, then sends `/cost` again.
 - Owner-prompt echo suppression holds one entry per submission for the whole process. With the Discord and Slack mirrors in one process, the first mirror consumes it, and Slack posted an owner prompt as a terminal prompt.
 - A mid-turn owner prompt to Codex is not queued as a separate turn: Codex 0.169.0 merges a prompt submitted with Enter into the current turn, and hc `terminal.send` refuses with `still starting: its output has not settled` while Codex output streams. The test `terminal_origin_codex_prompt_mirrors_new_prompts_and_suppresses_bridge_submitted_ones` fails.
 - In a short turn, a tool-call activity frame that arrives after hc status leaves `working` is dropped, because a tool-call frame needs a `working` agent with a session.
