@@ -2290,6 +2290,8 @@ async fn run_connected_bridge<C: Chat>(
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
+    mod hc_bridge;
+    #[cfg(unix)]
     mod slack_owner;
 
     use std::collections::{HashMap, HashSet};
