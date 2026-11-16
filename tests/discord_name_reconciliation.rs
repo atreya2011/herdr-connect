@@ -917,9 +917,9 @@ mod real_guild {
                 .iter()
                 .any(|message| message.content == format!("refused: {expected}"));
             println!("real discord close refusal: error={refused:?} replied={replied}");
-            if refused != Err(expected.clone()) || !replied {
+            if refused != Err(expected.clone()) || replied {
                 return Err(format!(
-                    "wanted error {expected:?} and its reply, got {refused:?} replied={replied}"
+                    "wanted error {expected:?} and no reply, got {refused:?} replied={replied}"
                 ));
             }
             Ok(())
@@ -945,7 +945,7 @@ mod real_guild {
 
     #[tokio::test]
     #[serial]
-    async fn deleting_the_thread_of_a_tab_already_closed_replies_with_the_herdr_error() {
+    async fn deleting_the_thread_of_a_tab_already_closed_returns_the_herdr_error_without_a_reply() {
         run(|guild| async move {
             let n = nonce()?;
             let mut fixture =

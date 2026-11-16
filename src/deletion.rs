@@ -5,7 +5,6 @@ use twilight_model::guild::audit_log::{AuditLogEntry, AuditLogEventType};
 use twilight_model::id::Id;
 use twilight_model::id::marker::{ChannelMarker, GuildMarker, UserMarker};
 
-use crate::rename::reply_failure;
 use crate::{
     Closed, TopologyCache, delete_thread_created_message, forget_owned, resolve_owner_deleted_tab,
     resolve_owner_deleted_workspace,
@@ -117,12 +116,9 @@ where
     let Some(close) = decide_close(&deletion, &entries, owner_id) else {
         return Ok(());
     };
-    let (message, reply_channel) = match &close {
-        Close::Tab(_, parent) => (
-            delete_thread_created_message(client, *parent, id).await,
-            Some(*parent),
-        ),
-        Close::Workspace(_) => (Ok(()), None),
+    let message = match &close {
+        Close::Tab(_, parent) => delete_thread_created_message(client, *parent, id).await,
+        Close::Workspace(_) => Ok(()),
     };
     let guard = topology_cache.lock().await;
     let result = tokio::task::spawn_blocking(move || match close {
@@ -132,11 +128,7 @@ where
     .await
     .map_err(|error| error.to_string())?;
     drop(guard);
-    match (result, reply_channel) {
-        (Ok(()), _) => forget_owned(id),
-        (Err(error), Some(parent)) => return Err(reply_failure(client, parent, error).await),
-        (Err(error), None) => return Err(error),
-    }
+    result.map(|()| forget_owned(id))?;
     message
 }
 

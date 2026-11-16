@@ -162,17 +162,16 @@ where
     if !owner_renamed(&rename, &entries, owner_id) {
         return Ok(());
     }
-    let target = rename.id();
-    match tokio::task::spawn_blocking(move || apply(renamed))
+    let applied = tokio::task::spawn_blocking(move || apply(renamed))
         .await
-        .map_err(|error| error.to_string())?
-    {
-        Ok(()) => Ok(()),
-        Err(error) => Err(reply_failure(client, target, error).await),
+        .map_err(|error| error.to_string())?;
+    match (applied, rename) {
+        (Err(error), GuildRename::Thread { id, .. }) => Err(reply_failure(client, id, error).await),
+        (applied, _) => applied,
     }
 }
 
-pub async fn reply_failure(
+async fn reply_failure(
     client: &twilight_http::Client,
     channel: Id<ChannelMarker>,
     error: String,
