@@ -346,8 +346,7 @@ struct HcTerminal {
 struct HcStatus {
     #[serde(default)]
     app: Option<String>,
-    #[serde(default)]
-    state: Option<String>,
+    state: String,
 }
 
 #[derive(Deserialize)]
@@ -424,9 +423,6 @@ fn agent_snapshot(terminal: HcTerminal, layout: &Layout) -> Result<Option<AgentS
     else {
         return Ok(None);
     };
-    let agent_status = status
-        .state
-        .ok_or_else(|| format!("hc terminal {} has an app but no state", terminal.address))?;
     let session = if vendor == crate::VENDOR_CLAUDE {
         terminal.labels.get(SESSION_LABEL).cloned()
     } else {
@@ -441,7 +437,7 @@ fn agent_snapshot(terminal: HcTerminal, layout: &Layout) -> Result<Option<AgentS
     };
     Ok(Some(AgentSnapshot {
         agent: Some(vendor.to_owned()),
-        agent_status,
+        agent_status: status.state,
         tab_id: tab.tab_id.clone(),
         space_id: tab.space_id.clone(),
         cwd: terminal.foreground.and_then(|foreground| foreground.cwd),
@@ -1045,11 +1041,6 @@ mod tests {
                 r#"t1 Some("claude") working spA/tbA1 Some("/home/u/src/a") Some(("claude", "s-1"))"#,
                 r#"t2 Some("codex") working spA/tbA1 Some("/home/u/src/a") None"#,
             ]
-        );
-        let stateless = json!({"terminals": [{"address": "t7", "state": "live", "labels": {"herdr.tab": "tbA1"}, "status": {"app": "claude-code"}}]});
-        assert_eq!(
-            agents_in(&stateless, &layout).map(|agents| agents.len()),
-            Err("hc terminal t7 has an app but no state".to_owned())
         );
         assert_eq!(
             agents_in(&json!({}), &layout).map(|agents| agents.len()),
