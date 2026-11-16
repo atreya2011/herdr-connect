@@ -1,12 +1,15 @@
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+#[path = "support/herdr.rs"]
+mod fixture;
 
+use fixture::{
+    Fixture, add_tab, create_fixture, herdr_app, nonce, remove_fixture, wait_for_layout,
+};
 use herdr_connect_rs::{
     ActivityPlan, Chat, ChatScope, Inbound, PermissionVendor, Question, QuestionOption, Slack,
     SlackRoute, TopologyClosure, TopologyRoute, activity_message_text, prompt_activity_text,
     slack_channel_name, space_list_result, tab_list_result,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use slack_morphism::prelude::*;
 
 fn test_env(name: &str) -> Result<String, String> {
@@ -21,53 +24,13 @@ async fn test_slack() -> Result<Slack, Box<dyn std::error::Error>> {
     .await?)
 }
 
-fn herdr(args: &[&str]) -> Result<Value, String> {
-    let output = Command::new("herdr")
-        .args(args)
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
-    }
-    serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())
-}
-
 #[tokio::test]
 async fn slack_topology_real_workspace() -> Result<(), Box<dyn std::error::Error>> {
     let token = test_env("SLACK_TEST_BOT_TOKEN")?;
     let slack = test_slack().await?;
-    let label = format!(
-        "testrun-slack-{}",
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()
-    );
-    let created = herdr(&[
-        "workspace",
-        "create",
-        "--label",
-        &label,
-        "--cwd",
-        "/tmp",
-        "--no-focus",
-    ])?;
-    let workspace = created["result"]["workspace"]["workspace_id"]
-        .as_str()
-        .ok_or("created workspace has no id")?;
-    let tab = created["result"]["tab"]["tab_id"]
-        .as_str()
-        .ok_or("created tab has no id")?;
-    herdr(&["tab", "rename", tab, "testrun-build"])?;
-    let route = TopologyRoute {
-        space_id: workspace.into(),
-        tab_id: tab.into(),
-        pane_id: created["result"]["root_pane"]["pane_id"]
-            .as_str()
-            .ok_or("created pane has no id")?
-            .into(),
-        channel_name: label.clone(),
-        thread_name: format!("testrun-build [{tab}]"),
-    };
+    let (route, fixture) = create_route().await?;
     let result = exercise_topology(&slack, &route, token).await;
-    let leftovers = cleanup(&slack, &label, workspace).await?;
+    let leftovers = cleanup(&slack, &route.channel_name, &fixture).await?;
     assert_eq!(
         leftovers, 0,
         "zero-leftover check: unarchived testrun- Slack channels"
@@ -116,7 +79,7 @@ async fn exercise_topology(
             .contains(&SlackUserId::from(slack.owner_id())),
     ));
     checks.extend(exercise_rename(slack, route, &found).await?);
-    herdr(&["tab", "close", tab])?;
+    herdr_app("tab.close", &json!({"id": tab, "confirmed": true}))?;
     slack
         .close(&TopologyClosure::Tab {
             space_id: workspace.into(),
@@ -145,8 +108,23 @@ async fn exercise_rename(
     found: &SlackRoute,
 ) -> Result<Vec<(&'static str, bool)>, Box<dyn std::error::Error>> {
     let workspace_label = format!("{}-renamed", route.channel_name);
-    herdr(&["workspace", "rename", &route.space_id, &workspace_label])?;
-    herdr(&["tab", "rename", &route.tab_id, "testrun-renamed"])?;
+    herdr_app(
+        "space.rename",
+        &json!({"id": route.space_id, "name": workspace_label}),
+    )?;
+    herdr_app(
+        "tab.rename",
+        &json!({"id": route.tab_id, "name": "testrun-renamed"}),
+    )?;
+    wait_for_layout("the renamed space and tab", |layout| {
+        layout.spaces.iter().any(|space| {
+            space.space_id == route.space_id.as_str() && space.label == workspace_label
+        }) && layout
+            .tabs
+            .iter()
+            .any(|tab| tab.tab_id == route.tab_id.as_str() && tab.label == "testrun-renamed")
+    })
+    .await?;
     let expected = slack_channel_name(
         &workspace_label,
         &route.space_id,
@@ -202,7 +180,7 @@ async fn exercise_rename(
 async fn cleanup(
     slack: &Slack,
     label: &str,
-    workspace: &str,
+    fixture: &Fixture,
 ) -> Result<usize, Box<dyn std::error::Error>> {
     for channel in slack.channels().await? {
         if channel
@@ -218,12 +196,7 @@ async fn cleanup(
                 .await?;
         }
     }
-    if space_list_result()?
-        .iter()
-        .any(|entry| entry.space_id == workspace)
-    {
-        herdr(&["workspace", "close", workspace])?;
-    }
+    remove_fixture(fixture).await?;
     let leftovers = slack
         .channels()
         .await?
@@ -239,44 +212,24 @@ async fn cleanup(
     Ok::<_, Box<dyn std::error::Error>>(leftovers)
 }
 
-fn create_route() -> Result<TopologyRoute, Box<dyn std::error::Error>> {
-    let label = format!(
-        "testrun-slack-{}",
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()
-    );
-    let created = herdr(&[
-        "workspace",
-        "create",
-        "--label",
-        &label,
-        "--cwd",
-        "/tmp",
-        "--no-focus",
-    ])?;
-    let workspace = created["result"]["workspace"]["workspace_id"]
-        .as_str()
-        .ok_or("created workspace has no id")?;
-    let tab = created["result"]["tab"]["tab_id"]
-        .as_str()
-        .ok_or("created tab has no id")?;
-    herdr(&["tab", "rename", tab, "testrun-build"])?;
-    Ok(TopologyRoute {
-        space_id: workspace.into(),
-        tab_id: tab.into(),
-        pane_id: created["result"]["root_pane"]["pane_id"]
-            .as_str()
-            .ok_or("created pane has no id")?
-            .into(),
+async fn create_route() -> Result<(TopologyRoute, Fixture), Box<dyn std::error::Error>> {
+    let label = format!("testrun-slack-{}", nonce()?);
+    let fixture = create_fixture(&label, "testrun-build").await?;
+    let route = TopologyRoute {
+        space_id: fixture.space_id.clone(),
+        tab_id: fixture.tab_id.clone(),
+        pane_id: fixture.terminals[0].clone(),
         channel_name: label,
-        thread_name: format!("testrun-build [{tab}]"),
-    })
+        thread_name: format!("testrun-build [{}]", fixture.tab_id),
+    };
+    Ok((route, fixture))
 }
 
 #[tokio::test]
 async fn slack_delivery_real_channel() -> Result<(), Box<dyn std::error::Error>> {
     let token = test_env("SLACK_TEST_BOT_TOKEN")?;
     let slack = test_slack().await?;
-    let route = create_route()?;
+    let (route, fixture) = create_route().await?;
     let result = async {
         let (parent, found) = slack.sync_route_with_parent(&route).await?;
         slack
@@ -320,7 +273,7 @@ async fn slack_delivery_real_channel() -> Result<(), Box<dyn std::error::Error>>
         Ok::<_, Box<dyn std::error::Error>>(checks)
     }
     .await;
-    let leftovers = cleanup(&slack, &route.channel_name, &route.space_id).await?;
+    let leftovers = cleanup(&slack, &route.channel_name, &fixture).await?;
     assert_eq!(
         leftovers, 0,
         "zero-leftover check: unarchived testrun- Slack channels"
@@ -335,7 +288,7 @@ async fn slack_delivery_real_channel() -> Result<(), Box<dyn std::error::Error>>
 async fn slack_working_status_loading_text_follows_the_newest_plan_task()
 -> Result<(), Box<dyn std::error::Error>> {
     let slack = test_slack().await?;
-    let route = create_route()?;
+    let (route, fixture) = create_route().await?;
     let result = async {
         let found = slack.sync(&route, false).await?;
         let owner = slack.send(&found, "testrun owner prompt").await?;
@@ -378,7 +331,7 @@ async fn slack_working_status_loading_text_follows_the_newest_plan_task()
         Ok::<_, Box<dyn std::error::Error>>(observed)
     }
     .await;
-    let leftovers = cleanup(&slack, &route.channel_name, &route.space_id).await?;
+    let leftovers = cleanup(&slack, &route.channel_name, &fixture).await?;
     assert_eq!(
         leftovers, 0,
         "zero-leftover check: unarchived testrun- Slack channels"
@@ -400,7 +353,7 @@ async fn slack_working_status_loading_text_follows_the_newest_plan_task()
 #[tokio::test]
 async fn slack_socket_real_events() -> Result<(), Box<dyn std::error::Error>> {
     let slack = test_slack().await?;
-    let route = create_route()?;
+    let (route, fixture) = create_route().await?;
     let result = async {
         slack
             .connect_socket(test_env("SLACK_TEST_APP_TOKEN")?)
@@ -422,7 +375,7 @@ async fn slack_socket_real_events() -> Result<(), Box<dyn std::error::Error>> {
     }
     .await;
     let shutdown = slack.shutdown_socket().await;
-    let leftovers = cleanup(&slack, &route.channel_name, &route.space_id).await?;
+    let leftovers = cleanup(&slack, &route.channel_name, &fixture).await?;
     shutdown?;
     assert_eq!(
         leftovers, 0,
@@ -437,7 +390,7 @@ async fn slack_socket_real_events() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio::test]
 async fn slack_cards_real_channel() -> Result<(), Box<dyn std::error::Error>> {
     let slack = test_slack().await?;
-    let route = create_route()?;
+    let (route, fixture) = create_route().await?;
     let result = async {
         let found = slack.sync_route(&route).await?;
         let permission = slack
@@ -522,7 +475,7 @@ async fn slack_cards_real_channel() -> Result<(), Box<dyn std::error::Error>> {
     }
     .await;
     let shutdown = slack.shutdown_socket().await;
-    let leftovers = cleanup(&slack, &route.channel_name, &route.space_id).await?;
+    let leftovers = cleanup(&slack, &route.channel_name, &fixture).await?;
     shutdown?;
     assert_eq!(
         leftovers, 0,
@@ -637,7 +590,17 @@ async fn preserve_service_orphan(
         .channel
         .name
         .ok_or("owned Slack channel has no name")?;
-    herdr(&["workspace", "close", &route.space_id])?;
+    herdr_app(
+        "space.close",
+        &json!({"id": route.space_id, "confirmed": true}),
+    )?;
+    wait_for_layout("the owned space closed", |layout| {
+        layout
+            .spaces
+            .iter()
+            .all(|space| space.space_id != route.space_id.as_str())
+    })
+    .await?;
     if space_list_result()?
         .iter()
         .any(|workspace| workspace.space_id == route.space_id)
@@ -665,7 +628,7 @@ async fn preserve_service_orphan(
 async fn slack_sweep_real_topology() -> Result<(), Box<dyn std::error::Error>> {
     let token = test_env("SLACK_TEST_BOT_TOKEN")?;
     let slack = test_slack().await?;
-    let route = create_route()?;
+    let (route, mut fixture) = create_route().await?;
     let result = async {
         let filtered = test_slack()
             .await?
@@ -676,28 +639,28 @@ async fn slack_sweep_real_topology() -> Result<(), Box<dyn std::error::Error>> {
             .cached_route(&route)
             .await?
             .ok_or("startup did not create route")?;
-        let created = herdr(&[
-            "tab",
-            "create",
-            "--workspace",
-            &route.space_id,
-            "--label",
-            "testrun-obsolete",
-            "--cwd",
-            "/tmp",
-            "--no-focus",
-        ])?;
-        let tab = created["result"]["tab"]["tab_id"]
-            .as_str()
-            .ok_or("new tab has no id")?;
+        let tab = add_tab(&mut fixture, "testrun-obsolete").await?;
         let obsolete = TopologyRoute {
-            tab_id: tab.into(),
+            tab_id: tab.clone(),
             thread_name: format!("testrun-obsolete [{tab}]"),
             ..route.clone()
         };
         let old = slack.sync_route(&obsolete).await?;
-        herdr(&["tab", "close", tab])?;
-        herdr(&["tab", "rename", &route.tab_id, "testrun-renamed"])?;
+        herdr_app("tab.close", &json!({"id": tab, "confirmed": true}))?;
+        herdr_app(
+            "tab.rename",
+            &json!({"id": route.tab_id, "name": "testrun-renamed"}),
+        )?;
+        wait_for_layout("the obsolete tab closed and the tab renamed", |layout| {
+            layout
+                .tabs
+                .iter()
+                .all(|listed| listed.tab_id != tab.as_str())
+                && layout.tabs.iter().any(|listed| {
+                    listed.tab_id == route.tab_id.as_str() && listed.label == "testrun-renamed"
+                })
+        })
+        .await?;
         let restarted = test_slack().await?;
         sweep_preserving_channels(&restarted, Vec::new()).await?;
         let mut checks = Vec::new();
@@ -739,7 +702,7 @@ async fn slack_sweep_real_topology() -> Result<(), Box<dyn std::error::Error>> {
         Ok::<_, Box<dyn std::error::Error>>(checks)
     }
     .await;
-    let leftovers = cleanup(&slack, &route.channel_name, &route.space_id).await?;
+    let leftovers = cleanup(&slack, &route.channel_name, &fixture).await?;
     assert_eq!(
         leftovers, 0,
         "zero-leftover check: unarchived testrun- Slack channels"
