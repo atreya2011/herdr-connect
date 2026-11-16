@@ -17,18 +17,18 @@ use herdr_connect_rs::{
 };
 use herdr_connect_rs::{
     AgentLogCapture, AgentSession, AgentSnapshot, Chat, ChatError, ChatScope, Discord,
-    ENV_DISCORD_GUILD_ID, ENV_DISCORD_OWNER_ID, ENV_DISCORD_TOKEN, ENV_HOME, EVENT_KEY, Follower,
-    HerdrSubscription, HerdrTab, LogPositions, OwnerIdentity, Question, STATUS_BLOCKED,
-    STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Slack, TopologyCache, TopologyClosure, TopologyRoute,
-    Transition, TransitionMessage, agent_read_detection, create_transition_messages,
-    dialog_shows_question, drive_gateway, fetch_startup_owner_identity,
-    forget_departed_owner_prompt_suppressions, format_detection_question, hook_timeout,
-    is_postable_transition, list_agents, list_mirrored, live_message_nonce, load_discord_config,
-    name_unlabeled_tabs, read_claude_incremental, read_claude_prompts_incremental,
-    read_codex_incremental, read_codex_prompts_incremental, read_cursor_incremental,
-    read_cursor_prompts_incremental, route_topology, space_list_result, split_live_message,
-    status_subscriptions, subscribe_herdr_events, tab_list_result, take_owner_prompt_suppression,
-    transition_card_nonce,
+    ENV_DISCORD_GUILD_ID, ENV_DISCORD_OWNER_ID, ENV_DISCORD_TOKEN, ENV_HC_TERMINAL_ID, ENV_HOME,
+    EVENT_KEY, Follower, HerdrSubscription, HerdrTab, LogPositions, OwnerIdentity, Question,
+    SESSION_LABEL, STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Slack, TerminalId,
+    TopologyCache, TopologyClosure, TopologyRoute, Transition, TransitionMessage,
+    agent_read_detection, create_transition_messages, dialog_shows_question, drive_gateway,
+    fetch_startup_owner_identity, forget_departed_owner_prompt_suppressions,
+    format_detection_question, hook_timeout, is_postable_transition, label_terminal, list_agents,
+    list_mirrored, live_message_nonce, load_discord_config, name_unlabeled_tabs,
+    read_claude_incremental, read_claude_prompts_incremental, read_codex_incremental,
+    read_codex_prompts_incremental, read_cursor_incremental, read_cursor_prompts_incremental,
+    route_topology, space_list_result, split_live_message, status_subscriptions,
+    subscribe_herdr_events, tab_list_result, take_owner_prompt_suppression, transition_card_nonce,
 };
 use herdr_connect_rs::{
     Decision, ENV_HERDR_PANE_ID, HookSession, Interaction, PermissionResponder, PermissionVendor,
@@ -1541,6 +1541,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let args: Vec<String> = args.collect();
             return run_broker(&args).await;
         }
+        Some("session") => {
+            let args: Vec<String> = args.collect();
+            return run_session(&args).await;
+        }
         Some("slack") => {
             if args.next().is_some() {
                 return Err("slack takes no arguments".into());
@@ -1551,6 +1555,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(other) => return Err(format!("unknown subcommand: {other}").into()),
     }
     run_bridge().await
+}
+
+async fn run_session(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args != ["--vendor", "claude"] {
+        return Err("session takes --vendor claude".into());
+    }
+    let mut input = Vec::new();
+    tokio::io::stdin().read_to_end(&mut input).await?;
+    let Some(terminal) = std::env::var_os(ENV_HC_TERMINAL_ID) else {
+        return Ok(());
+    };
+    let terminal = TerminalId::from(
+        terminal
+            .into_string()
+            .map_err(|_| format!("{ENV_HC_TERMINAL_ID} is not valid UTF-8"))?,
+    );
+    let hook: serde_json::Value = serde_json::from_slice(&input)?;
+    let session = hook
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|session| !session.is_empty())
+        .ok_or("Claude SessionStart input has no session_id")?
+        .to_owned();
+    tokio::task::spawn_blocking(move || label_terminal(&terminal, SESSION_LABEL, &session))
+        .await??;
+    Ok(())
 }
 
 async fn run_hook(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {

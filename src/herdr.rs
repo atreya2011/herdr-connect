@@ -26,6 +26,7 @@ pub const EVENT_KEY: &str = "event";
 pub const TEST_RUN_PREFIX: &str = "testrun-";
 
 pub const SESSION_LABEL: &str = "herdr-connect.session";
+pub const ENV_HC_TERMINAL_ID: &str = "HC_TERMINAL_ID";
 
 const SUBSCRIPTION_TYPE_KEY: &str = "type";
 const LAYOUT_DOC: &str = "herdr-app";
@@ -466,6 +467,14 @@ pub fn topology() -> Result<(Vec<AgentSnapshot>, Layout), String> {
 
 pub fn list_agents() -> Result<Vec<AgentSnapshot>, String> {
     topology().map(|(agents, _)| agents)
+}
+
+pub fn label_terminal(terminal: &TerminalId, key: &str, value: &str) -> Result<(), String> {
+    hc_call(
+        "terminal.label",
+        &json!({"terminal": terminal, "labels": {key: value}}),
+    )
+    .map(|_| ())
 }
 
 pub fn agent_read_detection(terminal: &str) -> Result<String, String> {
