@@ -1,4 +1,6 @@
+use std::io::Write;
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,6 +31,8 @@ const BETA_PROMPT: &str = "Reply with exactly the single word beta and nothing e
 const ESSAY_PROMPT: &str = "Write a 3000-word essay about rivers. Use no tools.";
 const LONG_SENTENCE: &str = "Reply with exactly the word acknowledged and nothing else. ";
 const LONG_SENTENCE_REPEATS: usize = 60;
+const DRAFT_HOLD: Duration = Duration::from_secs(60);
+const DETACH_KEY: &[u8] = b"\x1c";
 
 fn home() -> Result<PathBuf, String> {
     std::env::var("HOME")
@@ -390,6 +394,93 @@ async fn long_owner_prompt_to_an_idle_hc_terminal_starts_its_turn() -> Result<()
     );
     let fixture = start_claude(INPUT_SPACE, INPUT_TAB, &claude_cwd()?)?;
     let result = exercise_long_prompt(&fixture).await;
+    hc_only_clean_up(&fixture, result).await
+}
+
+fn attach_client(terminal: &str) -> Result<Child, String> {
+    Command::new("script")
+        .args(["-qfc", &format!("hc attach {terminal}"), "/dev/null"])
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("script hc attach {terminal}: {error}"))
+}
+
+fn type_into(client: &mut Child, keys: &[u8]) -> Result<(), String> {
+    client
+        .stdin
+        .as_mut()
+        .ok_or("the attach client has no stdin")?
+        .write_all(keys)
+        .map_err(|error| format!("type into the attach client: {error}"))
+}
+
+fn detach(mut client: Child) -> Result<(), String> {
+    let detached = type_into(&mut client, DETACH_KEY);
+    let killed = client
+        .kill()
+        .map_err(|error| format!("kill the attach client: {error}"));
+    let waited = client
+        .wait()
+        .map(drop)
+        .map_err(|error| format!("wait for the attach client: {error}"));
+    detached.and(killed).and(waited)
+}
+
+async fn exercise_draft_hold(fixture: &Fixture, client: &mut Child) -> Result<(), String> {
+    let (_, turn) = wait_state(
+        &fixture.terminal,
+        "Claude idle before the draft",
+        Duration::from_secs(60),
+        |status, _| status == "idle",
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    type_into(client, b"draft")?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let terminal = fixture.terminal.clone();
+    let started = Instant::now();
+    let send = tokio::task::spawn_blocking(move || submit_owner_prompt(&terminal, BETA_PROMPT));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    type_into(client, b" ")?;
+    send.await.map_err(|error| error.to_string())??;
+    let held = started.elapsed();
+    println!("observed: the send behind the draft returned after {held:?}");
+    if held <= DRAFT_HOLD {
+        return Err(format!(
+            "hc returned the send behind the draft after {held:?}, within the draft hold"
+        ));
+    }
+    wait_state(
+        &fixture.terminal,
+        "the prompt behind the draft started a turn",
+        Duration::from_secs(20),
+        |status, now| status == "working" || now > turn,
+    )
+    .await
+    .map(drop)
+}
+
+#[tokio::test]
+#[serial]
+async fn owner_prompt_behind_a_terminal_draft_outlasts_the_draft_hold_and_starts_its_turn()
+-> Result<(), String> {
+    assert_eq!(
+        leftover_spaces()?,
+        0,
+        "named zero-leftover check: testrun-hc spaces before the run"
+    );
+    let fixture = start_claude(INPUT_SPACE, INPUT_TAB, &claude_cwd()?)?;
+    let result = match attach_client(&fixture.terminal) {
+        Ok(mut client) => {
+            let result = exercise_draft_hold(&fixture, &mut client).await;
+            let detached = detach(client);
+            result.and(detached)
+        }
+        Err(error) => Err(error),
+    };
     hc_only_clean_up(&fixture, result).await
 }
 

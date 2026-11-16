@@ -36,7 +36,7 @@ const ERROR_CODE_KEY: &str = "code";
 const ERROR_KEY: &str = "error";
 const ERROR_MESSAGE_KEY: &str = "message";
 const RPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const SEND_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const SEND_READ_TIMEOUT: Duration = Duration::from_secs(75);
 const INTERRUPT_STILL_WORKING: &str = "still_working";
 
 static RPC_SEQUENCE: AtomicU64 = AtomicU64::new(0);

@@ -47,7 +47,7 @@ flowchart LR
 
 ### herdr-core and herdr-app
 
-The bridge sends newline-delimited JSON-RPC 2.0 requests to the hc socket at `HC_SOCKET`, or at `$XDG_RUNTIME_DIR/herdr-core/default.sock` when `HC_SOCKET` is unset. Each call opens its own connection and waits up to 10 seconds for its result, or 60 seconds for `terminal.send`. An hc error becomes `hc <method> failed: <kind>: <message>`.
+The bridge sends newline-delimited JSON-RPC 2.0 requests to the hc socket at `HC_SOCKET`, or at `$XDG_RUNTIME_DIR/herdr-core/default.sock` when `HC_SOCKET` is unset. Each call opens its own connection and waits up to 10 seconds for its result, or 75 seconds for `terminal.send`, because hc holds a send for up to 60 seconds after the last key of a draft typed in the terminal. An hc error becomes `hc <method> failed: <kind>: <message>`.
 
 | hc method | Use |
 |-----------|-----|
