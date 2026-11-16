@@ -7,15 +7,15 @@ use twilight_model::id::Id;
 use twilight_model::id::marker::{ChannelMarker, GuildMarker, UserMarker};
 
 use crate::{
-    AgentSnapshot, HerdrTab, HerdrWorkspace, TEST_RUN_PREFIX, bridge_eprintln, format_thread_name,
-    workspace_list_result,
+    AgentSnapshot, HerdrSpace, HerdrTab, TEST_RUN_PREFIX, bridge_eprintln, format_thread_name,
+    space_list_result,
 };
 
 pub type TopologyCache = Arc<Mutex<Option<(Vec<Channel>, Vec<Channel>)>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopologyRoute {
-    pub workspace_id: String,
+    pub space_id: String,
     pub tab_id: String,
     pub pane_id: String,
     pub channel_name: String,
@@ -36,9 +36,9 @@ pub fn route_topology(
             "herdr topology has duplicate or missing terminal {terminal_id}"
         ));
     };
-    let (tab_id, workspace_id, pane_id) = (
+    let (tab_id, space_id, pane_id) = (
         agent.tab_id.as_str(),
-        agent.workspace_id.as_str(),
+        agent.space_id.as_str(),
         agent.pane_id.as_str(),
     );
     let matching_tabs: Vec<&HerdrTab> = tabs.iter().filter(|tab| tab.tab_id == tab_id).collect();
@@ -49,20 +49,18 @@ pub fn route_topology(
             format!("herdr topology error: duplicate tab identifier {tab_id}")
         });
     };
-    if tab.workspace_id != workspace_id {
-        return Err(format!(
-            "herdr topology error: tab {tab_id} workspace mismatch"
-        ));
+    if tab.space_id != space_id {
+        return Err(format!("herdr topology error: tab {tab_id} space mismatch"));
     }
-    let workspaces = workspace_list_result()?;
+    let workspaces = space_list_result()?;
     let workspace = workspaces
         .iter()
-        .find(|workspace| workspace.workspace_id == workspace_id)
-        .ok_or_else(|| format!("herdr topology error: workspace {workspace_id} disappeared"))?;
-    let channel_name = workspace_channel_name(workspace_id, &workspace.label)?;
+        .find(|workspace| workspace.space_id == space_id)
+        .ok_or_else(|| format!("herdr topology error: space {space_id} disappeared"))?;
+    let channel_name = workspace_channel_name(space_id, &workspace.label)?;
     let thread_name = format_thread_name(&tab.label, tab_id)?;
     Ok(TopologyRoute {
-        workspace_id: workspace_id.to_owned(),
+        space_id: space_id.to_owned(),
         tab_id: tab_id.to_owned(),
         pane_id: pane_id.to_owned(),
         channel_name,
@@ -70,7 +68,7 @@ pub fn route_topology(
     })
 }
 
-pub fn workspace_channel_name(workspace_id: &str, label: &str) -> Result<String, String> {
+pub fn workspace_channel_name(space_id: &str, label: &str) -> Result<String, String> {
     let mut name = String::new();
     for c in label.trim().to_lowercase().chars() {
         if c.is_alphanumeric() || c == '_' {
@@ -82,7 +80,7 @@ pub fn workspace_channel_name(workspace_id: &str, label: &str) -> Result<String,
     let name: String = name.trim_matches('-').chars().take(100).collect();
     if name.is_empty() {
         return Err(format!(
-            "herdr workspace {workspace_id} has no usable channel name"
+            "herdr workspace {space_id} has no usable channel name"
         ));
     }
     Ok(name)
@@ -98,19 +96,17 @@ pub struct HerdrName {
 pub fn herdr_names(
     channels: &[Channel],
     active_threads: &[Channel],
-    workspaces: &[HerdrWorkspace],
+    workspaces: &[HerdrSpace],
     tabs: &[HerdrTab],
 ) -> Vec<HerdrName> {
     let mut changes = Vec::new();
     for channel in channels {
-        let Some(workspace) = workspace_topic_id(channel).and_then(|id| {
-            workspaces
-                .iter()
-                .find(|workspace| workspace.workspace_id == id)
-        }) else {
+        let Some(workspace) = workspace_topic_id(channel)
+            .and_then(|id| workspaces.iter().find(|workspace| workspace.space_id == id))
+        else {
             continue;
         };
-        match workspace_channel_name(&workspace.workspace_id, &workspace.label) {
+        match workspace_channel_name(&workspace.space_id, &workspace.label) {
             Ok(name) => changes.push(HerdrName {
                 id: channel.id,
                 current: channel.name.as_deref() == Some(name.as_str()),
@@ -129,7 +125,7 @@ pub fn herdr_names(
                 .and_then(thread_tab_suffix)
                 .and_then(|id| {
                     tabs.iter()
-                        .find(|tab| tab.tab_id == id && tab.workspace_id == workspace.workspace_id)
+                        .find(|tab| tab.tab_id == id && tab.space_id == workspace.space_id)
                 })
             else {
                 continue;
@@ -226,7 +222,7 @@ pub fn cached_route(
     active_threads: &[Channel],
     route: &TopologyRoute,
 ) -> Result<Option<Id<ChannelMarker>>, String> {
-    let Some(workspace_channel) = workspace_channel_id(channels, &route.workspace_id) else {
+    let Some(workspace_channel) = workspace_channel_id(channels, &route.space_id) else {
         return Ok(None);
     };
     let thread_suffix = format!(" [{}]", route.tab_id);
@@ -248,21 +244,21 @@ pub async fn sync_topology(
     owner_id: &str,
 ) -> Result<twilight_model::id::Id<twilight_model::id::marker::ChannelMarker>, String> {
     let TopologyRoute {
-        workspace_id,
+        space_id,
         tab_id,
         channel_name,
         thread_name,
         ..
     } = route;
     let thread_suffix = format!(" [{tab_id}]");
-    let topic = format!("herdr workspace [{workspace_id}]");
+    let topic = format!("herdr workspace [{space_id}]");
     let matching_channels: Vec<_> = channels
         .iter()
         .filter(|channel| channel.topic.as_deref() == Some(topic.as_str()))
         .collect();
     if matching_channels.len() > 1 {
         return Err(format!(
-            "Discord topology has duplicate channels for workspace {workspace_id}"
+            "Discord topology has duplicate channels for workspace {space_id}"
         ));
     }
     if !production_topology_enabled()
@@ -467,8 +463,8 @@ async fn delete_channel_if_present(
 }
 
 #[must_use]
-pub fn workspace_channel_id(channels: &[Channel], workspace_id: &str) -> Option<Id<ChannelMarker>> {
-    let topic = format!("herdr workspace [{workspace_id}]");
+pub fn workspace_channel_id(channels: &[Channel], space_id: &str) -> Option<Id<ChannelMarker>> {
+    let topic = format!("herdr workspace [{space_id}]");
     channels
         .iter()
         .find(|channel| channel.topic.as_deref() == Some(topic.as_str()))
@@ -536,11 +532,11 @@ pub fn remember_workspace_channels(channels: &[Channel]) {
         } else {
             owned.test_run_channels.remove(&channel.id);
         }
-        if let Some(workspace_id) = workspace_topic_id(channel) {
+        if let Some(space_id) = workspace_topic_id(channel) {
             owned
                 .workspaces
                 .entry(channel.id)
-                .or_insert_with(|| workspace_id.to_owned());
+                .or_insert_with(|| space_id.to_owned());
         }
     }
 }
@@ -564,7 +560,7 @@ pub fn remember_tab_threads(threads: &[Channel]) {
         let Some(parent) = thread.parent_id else {
             continue;
         };
-        let Some(workspace_id) = owned.workspaces.get(&parent) else {
+        let Some(space_id) = owned.workspaces.get(&parent) else {
             continue;
         };
         let Some(name) = thread.name.as_ref() else {
@@ -573,7 +569,7 @@ pub fn remember_tab_threads(threads: &[Channel]) {
         let Some(tab_id) = thread_tab_suffix(name) else {
             continue;
         };
-        if tab_id.starts_with(&format!("{workspace_id}:t")) {
+        if tab_id.starts_with(&format!("{space_id}:t")) {
             let tab_id = tab_id.to_owned();
             let name = name.clone();
             owned.threads.insert(
@@ -635,11 +631,11 @@ pub async fn delete_tab_thread<S: std::hash::BuildHasher + Sync>(
     channels: &[Channel],
     active_threads: &mut Vec<Channel>,
     archived_cache: &mut HashMap<Id<ChannelMarker>, Vec<Channel>, S>,
-    workspace_id: &str,
+    space_id: &str,
     tab_id: &str,
     ignore_test_runs: bool,
 ) -> Result<(), String> {
-    let Some(workspace_channel) = workspace_channel_id(channels, workspace_id) else {
+    let Some(workspace_channel) = workspace_channel_id(channels, space_id) else {
         return Ok(());
     };
     if ignore_test_runs && channel_is_test_run(channels, workspace_channel) {
@@ -688,10 +684,10 @@ pub async fn delete_workspace_channel(
     client: &twilight_http::Client,
     channels: &mut Vec<Channel>,
     active_threads: &[Channel],
-    workspace_id: &str,
+    space_id: &str,
     ignore_test_runs: bool,
 ) -> Result<(), String> {
-    let Some(channel_id) = workspace_channel_id(channels, workspace_id) else {
+    let Some(channel_id) = workspace_channel_id(channels, space_id) else {
         return Ok(());
     };
     if !production_topology_enabled() && !channel_is_test_run(channels, channel_id) {
@@ -727,10 +723,10 @@ pub async fn topology_absent_from_herdr<S: std::hash::BuildHasher + Sync>(
 ) -> Result<Vec<Channel>, String> {
     let mut absent = Vec::new();
     for channel in channels {
-        let Some(workspace_id) = workspace_topic_id(channel) else {
+        let Some(space_id) = workspace_topic_id(channel) else {
             continue;
         };
-        let workspace_absent = !live_workspace_ids.contains(workspace_id);
+        let workspace_absent = !live_workspace_ids.contains(space_id);
         if workspace_absent {
             absent.push(channel.clone());
         }
@@ -740,7 +736,7 @@ pub async fn topology_absent_from_herdr<S: std::hash::BuildHasher + Sync>(
             .cloned()
             .collect();
         threads.extend(archived_threads(client, channel.id).await?);
-        let tab_id_prefix = format!("{workspace_id}:t");
+        let tab_id_prefix = format!("{space_id}:t");
         absent.extend(threads.into_iter().filter(|thread| {
             workspace_absent
                 || thread
@@ -793,15 +789,9 @@ pub async fn delete_topology_absent_from_herdr<S: std::hash::BuildHasher + Sync>
         {
             continue;
         }
-        if let Some(workspace_id) = workspace_topic_id(&channel) {
-            delete_workspace_channel(
-                client,
-                channels,
-                active_threads,
-                workspace_id,
-                ignore_test_runs,
-            )
-            .await?;
+        if let Some(space_id) = workspace_topic_id(&channel) {
+            delete_workspace_channel(client, channels, active_threads, space_id, ignore_test_runs)
+                .await?;
         } else if let Some(parent) = channel.parent_id {
             if !orphaned_channels.contains(&parent) {
                 delete_channel_if_present(client, channel.id).await?;

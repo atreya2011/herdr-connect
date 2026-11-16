@@ -356,7 +356,7 @@ impl<C: Chat> PermissionResponder<C> {
                     return Err("permission request has ambiguous pane mapping".to_owned());
                 }
             };
-            if ignore_test_runs && route_is_test_run(&agent.workspace_id, &agent.tab_id)? {
+            if ignore_test_runs && route_is_test_run(&agent.space_id, &agent.tab_id)? {
                 return Ok(None);
             }
             route_topology(&agents, &tabs, &agent.terminal_id).map(Some)

@@ -162,7 +162,7 @@ impl Chat for Slack {
     }
     async fn cached_route(&self, route: &TopologyRoute) -> Result<Option<SlackRoute>, ChatError> {
         if self.scope == crate::ChatScope::TestRuns
-            && self.excluded(&route.workspace_id, &route.tab_id).await?
+            && self.excluded(&route.space_id, &route.tab_id).await?
         {
             return Ok(None);
         }
@@ -426,12 +426,12 @@ impl Chat for Slack {
         posted: SlackMessageEvent,
     ) -> Result<Option<OwnerMessage<Self>>, ChatError> {
         Ok(self.resolve_owner_message(posted).await?.map(
-            |(route, message, content, tab_id, workspace_id)| OwnerMessage {
+            |(route, message, content, tab_id, space_id)| OwnerMessage {
                 route,
                 message,
                 content,
                 tab_id,
-                workspace_id,
+                space_id,
             },
         ))
     }

@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use herdr_connect_rs::{
     AgentSnapshot, Chat, ChatError, Closed, Inbound, LogPositions, PermissionResponder, Slack,
-    SlackRoute, handle_component, handle_owner_message, workspace_close, workspace_list_result,
+    SlackRoute, handle_component, handle_owner_message, space_list_result, workspace_close,
 };
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -329,25 +329,25 @@ impl Owned {
     }
     fn cleanup_herdr(&self) -> Result<(), String> {
         let mut errors = Vec::new();
-        for workspace in workspace_list_result()?.iter().filter(|workspace| {
+        for workspace in space_list_result()?.iter().filter(|workspace| {
             workspace.label == self.label
                 || self
                     .workspace
                     .as_ref()
-                    .is_some_and(|fixture| fixture.id == workspace.workspace_id)
+                    .is_some_and(|fixture| fixture.id == workspace.space_id)
         }) {
-            if let Err(error) = workspace_close(&workspace.workspace_id) {
+            if let Err(error) = workspace_close(&workspace.space_id) {
                 errors.push(error);
             }
         }
-        let remaining = workspace_list_result()?
+        let remaining = space_list_result()?
             .iter()
             .filter(|workspace| {
                 workspace.label == self.label
                     || self
                         .workspace
                         .as_ref()
-                        .is_some_and(|fixture| fixture.id == workspace.workspace_id)
+                        .is_some_and(|fixture| fixture.id == workspace.space_id)
             })
             .count();
         println!("named zero-leftover check: {remaining} owned Herdr workspaces");
@@ -520,7 +520,7 @@ impl Driver {
             return Ok(());
         }
         self.snapshot = snapshot_for_pane(&self.pane)?;
-        if self.snapshot.workspace_id != self.workspace || self.snapshot.tab_id != self.tab {
+        if self.snapshot.space_id != self.workspace || self.snapshot.tab_id != self.tab {
             return Err("test agent moved outside the owned workspace or tab".into());
         }
         let tab = matching_tab(&self.tab)?;
@@ -828,9 +828,9 @@ impl Driver {
             Goal::Stopped => Ok(self.settled()? && self.activity_remaining().is_empty()),
             Goal::Archived => Ok(self.archived_by_owner
                 && tab_list_result()?.iter().all(|tab| tab.tab_id != self.tab)
-                && workspace_list_result()?
+                && space_list_result()?
                     .iter()
-                    .any(|workspace| workspace.workspace_id == self.workspace)),
+                    .any(|workspace| workspace.space_id == self.workspace)),
         }
     }
 

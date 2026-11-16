@@ -17,7 +17,7 @@ const MAX_SUMMARY_CHARS: usize = 80;
 pub struct ActivityFrame {
     pub kind: String,
     pub vendor: String,
-    pub workspace_id: String,
+    pub space_id: String,
     pub tab_id: String,
     pub pane_id: String,
     pub session_id: String,

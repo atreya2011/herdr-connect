@@ -155,24 +155,19 @@ pub enum Ack<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Closed {
     Tab(String),
-    Workspace(String),
+    Space(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Renamed {
     Tab { tab_id: String, label: String },
-    Workspace { workspace_id: String, label: String },
+    Space { space_id: String, label: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TopologyClosure {
-    Tab {
-        workspace_id: String,
-        tab_id: String,
-    },
-    Workspace {
-        workspace_id: String,
-    },
+    Tab { space_id: String, tab_id: String },
+    Space { space_id: String },
 }
 
 pub struct Component<C: Chat> {
@@ -188,7 +183,7 @@ pub struct OwnerMessage<C: Chat> {
     pub message: C::Message,
     pub content: String,
     pub tab_id: String,
-    pub workspace_id: String,
+    pub space_id: String,
 }
 
 pub enum Inbound<C: Chat> {

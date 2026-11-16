@@ -26,9 +26,9 @@ use herdr_connect_rs::{
     is_postable_transition, list_agents, list_mirrored, live_message_nonce, load_discord_config,
     name_unlabeled_tabs, read_claude_incremental, read_claude_prompts_incremental,
     read_codex_incremental, read_codex_prompts_incremental, read_cursor_incremental,
-    read_cursor_prompts_incremental, route_topology, split_live_message, status_subscriptions,
-    subscribe_herdr_events, tab_list_result, take_owner_prompt_suppression, transition_card_nonce,
-    workspace_list_result,
+    read_cursor_prompts_incremental, route_topology, space_list_result, split_live_message,
+    status_subscriptions, subscribe_herdr_events, tab_list_result, take_owner_prompt_suppression,
+    transition_card_nonce,
 };
 use herdr_connect_rs::{
     Decision, ENV_HERDR_PANE_ID, HookSession, Interaction, PermissionResponder, PermissionVendor,
@@ -435,7 +435,7 @@ async fn process_snapshot<C: Chat>(
 ) {
     match discord
         .0
-        .accepts_herdr_route(&snapshot.workspace_id, &snapshot.tab_id)
+        .accepts_herdr_route(&snapshot.space_id, &snapshot.tab_id)
         .await
     {
         Ok(true) => process_scoped_snapshot(snapshot, agents, tabs, discord, state).await,
@@ -1169,7 +1169,7 @@ async fn handle_live_event<C: Chat>(
     };
     let (path, start_position, route) = (watch.path.clone(), watch.follower, watch.route.clone());
     if state.ignore_test_runs
-        && (!state.mirrored_topology.contains(&route.workspace_id)
+        && (!state.mirrored_topology.contains(&route.space_id)
             || !state.mirrored_topology.contains(&route.tab_id))
     {
         return;
@@ -1270,14 +1270,14 @@ async fn handle_activity_event<C: Chat>(
         return;
     }
     if state.ignore_test_runs
-        && (!state.mirrored_topology.contains(&frame.workspace_id)
+        && (!state.mirrored_topology.contains(&frame.space_id)
             || !state.mirrored_topology.contains(&frame.tab_id))
     {
         return;
     }
     let (_, responder, _) = discord;
     let route = TopologyRoute {
-        workspace_id: frame.workspace_id,
+        space_id: frame.space_id,
         tab_id: frame.tab_id,
         pane_id: frame.pane_id.clone(),
         channel_name: String::new(),
@@ -1390,17 +1390,15 @@ async fn sync_startup_topology<C: Chat>(chat: &C, agents: &[AgentSnapshot], tabs
         .filter(|agent| synced_tabs.insert(agent.tab_id.clone()))
         .map(|agent| route_topology(agents, tabs, &agent.terminal_id))
         .collect();
-    chat.startup_sweep(routes, || {
-        match (workspace_list_result(), tab_list_result()) {
-            (Ok(workspaces), Ok(live_tabs)) => Ok((
-                workspaces
-                    .into_iter()
-                    .map(|workspace| workspace.workspace_id)
-                    .collect(),
-                live_tabs.into_iter().map(|tab| tab.tab_id).collect(),
-            )),
-            (Err(error), _) | (_, Err(error)) => Err(error),
-        }
+    chat.startup_sweep(routes, || match (space_list_result(), tab_list_result()) {
+        (Ok(workspaces), Ok(live_tabs)) => Ok((
+            workspaces
+                .into_iter()
+                .map(|workspace| workspace.space_id)
+                .collect(),
+            live_tabs.into_iter().map(|tab| tab.tab_id).collect(),
+        )),
+        (Err(error), _) | (_, Err(error)) => Err(error),
     })
     .await;
 }
@@ -1734,13 +1732,13 @@ async fn run_activity(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     {
         return Ok(());
     }
-    let workspace_id = std::env::var("HERDR_WORKSPACE_ID")?;
+    let space_id = std::env::var("HERDR_WORKSPACE_ID")?;
     let tab_id = std::env::var("HERDR_TAB_ID")?;
     let pane_id = std::env::var("HERDR_PANE_ID")?;
     let frame = ActivityFrame {
         kind: ACTIVITY_KIND.to_owned(),
         vendor: vendor.to_owned(),
-        workspace_id,
+        space_id,
         tab_id,
         pane_id,
         session_id: request.session_id,
@@ -1865,11 +1863,11 @@ fn pane_ids_from_agents(agents: &[AgentSnapshot]) -> Vec<String> {
 fn lifecycle_closure(event: &serde_json::Value) -> Option<TopologyClosure> {
     match event.get(EVENT_KEY)?.as_str()? {
         "tab_closed" => Some(TopologyClosure::Tab {
-            workspace_id: event.pointer("/data/workspace_id")?.as_str()?.to_owned(),
+            space_id: event.pointer("/data/workspace_id")?.as_str()?.to_owned(),
             tab_id: event.pointer("/data/tab_id")?.as_str()?.to_owned(),
         }),
-        "workspace_closed" => Some(TopologyClosure::Workspace {
-            workspace_id: event.pointer("/data/workspace_id")?.as_str()?.to_owned(),
+        "workspace_closed" => Some(TopologyClosure::Space {
+            space_id: event.pointer("/data/workspace_id")?.as_str()?.to_owned(),
         }),
         _ => None,
     }
@@ -1988,7 +1986,7 @@ async fn apply_lifecycle_event<C: Chat>(
     if let Some(closure) = lifecycle_closure(event) {
         let id = match &closure {
             TopologyClosure::Tab { tab_id, .. } => tab_id,
-            TopologyClosure::Workspace { workspace_id } => workspace_id,
+            TopologyClosure::Space { space_id } => space_id,
         };
         if !runtime.state.ignore_test_runs || runtime.state.mirrored_topology.contains(id) {
             match discord.1.chat().close_topology(&closure).await {
@@ -2038,7 +2036,7 @@ fn spawn_startup_topology_sweep<C: Chat>(
     match list_topology(ignore_test_runs) {
         Ok((mut agents, mut tabs)) => {
             if discord.0.scope() == ChatScope::TestRuns {
-                let workspaces = match workspace_list_result() {
+                let workspaces = match space_list_result() {
                     Ok(workspaces) => workspaces,
                     Err(error) => {
                         bridge_eprintln!("herdr startup scope error: {error}");
@@ -2223,13 +2221,12 @@ fn update_mirrored_topology(
             if let Some((workspace, _)) = id.split_once(':') {
                 (current_workspaces.contains(workspace) && !live_tabs.contains(&id)).then(|| {
                     TopologyClosure::Tab {
-                        workspace_id: workspace.to_owned(),
+                        space_id: workspace.to_owned(),
                         tab_id: id.clone(),
                     }
                 })
             } else {
-                (!live_workspaces.contains(&id))
-                    .then_some(TopologyClosure::Workspace { workspace_id: id })
+                (!live_workspaces.contains(&id)).then_some(TopologyClosure::Space { space_id: id })
             }
         })
         .collect()
@@ -2242,7 +2239,7 @@ async fn apply_herdr_snapshot<C: Chat>(
     let mut agents = list_agents()?;
     let mut tabs = tab_list_result()?;
     let workspaces = if discord.0.scope() == ChatScope::TestRuns || state.ignore_test_runs {
-        workspace_list_result()?
+        space_list_result()?
     } else {
         Vec::new()
     };
@@ -2257,7 +2254,7 @@ async fn apply_herdr_snapshot<C: Chat>(
             .collect();
         let live_workspaces = workspaces
             .iter()
-            .map(|workspace| workspace.workspace_id.clone())
+            .map(|workspace| workspace.space_id.clone())
             .collect();
         let live_tabs = tabs.iter().map(|tab| tab.tab_id.clone()).collect();
         herdr_connect_rs::retain_mirrored(&mut agents, &mut tabs, &workspaces);
@@ -2276,7 +2273,7 @@ async fn apply_herdr_snapshot<C: Chat>(
                     .label
                     .starts_with(herdr_connect_rs::TEST_RUN_PREFIX)
             })
-            .map(|workspace| workspace.workspace_id)
+            .map(|workspace| workspace.space_id)
             .chain(tabs.iter().map(|tab| tab.tab_id.clone()))
             .collect();
         for closure in update_mirrored_topology(
@@ -2516,8 +2513,8 @@ mod tests {
         AgentSession, AgentSnapshot, Chat, ENV_HERDR_PANE_ID, STATUS_DONE, STATUS_IDLE,
         STATUS_WORKING, VENDOR_CLAUDE, VENDOR_CODEX, VENDOR_CURSOR, fetch_topology_lists,
         lifecycle_subscriptions, read_claude_incremental, read_codex_incremental,
-        read_cursor_incremental, status_subscriptions, submit_owner_prompt, subscribe_herdr_events,
-        sync_route, transition_card_nonce, workspace_list_result,
+        read_cursor_incremental, space_list_result, status_subscriptions, submit_owner_prompt,
+        subscribe_herdr_events, sync_route, transition_card_nonce,
     };
 
     #[test]
@@ -2601,7 +2598,7 @@ mod tests {
                 terminal_id: "terminal-resume".to_owned(),
                 agent_status: STATUS_IDLE.to_owned(),
                 tab_id: "w1:t1".to_owned(),
-                workspace_id: "w1".to_owned(),
+                space_id: "w1".to_owned(),
                 pane_id: "w1:p1".to_owned(),
                 cwd: Some(cwd.clone()),
                 session: Some(AgentSession {
@@ -2728,7 +2725,7 @@ mod tests {
                     terminal_id: terminal.clone(),
                     agent_status: STATUS_IDLE.to_owned(),
                     tab_id: "w1:t1".to_owned(),
-                    workspace_id: "w1".to_owned(),
+                    space_id: "w1".to_owned(),
                     pane_id: "w1:p1".to_owned(),
                     cwd: Some(cwd.clone()),
                     session: Some(AgentSession {
@@ -2807,7 +2804,7 @@ mod tests {
             terminal_id: "claude-search-root-terminal".to_owned(),
             agent_status: "done".to_owned(),
             tab_id: "w1:t1".to_owned(),
-            workspace_id: "w1".to_owned(),
+            space_id: "w1".to_owned(),
             pane_id: "w1:p1".to_owned(),
             cwd: Some(cwd.to_owned()),
             session: Some(session.clone()),
@@ -2923,7 +2920,7 @@ mod tests {
             terminal_id: "codex-no-home-terminal".to_owned(),
             agent_status: STATUS_DONE.to_owned(),
             tab_id: "w1:t1".to_owned(),
-            workspace_id: "w1".to_owned(),
+            space_id: "w1".to_owned(),
             pane_id: "w1:p1".to_owned(),
             cwd: Some("/srv/bridge".to_owned()),
             session: Some(session.clone()),
@@ -3199,8 +3196,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn create_tab(label: &str, workspace_id: &str, cwd: &str) -> Result<Tab, String> {
-        create_tab_with_env(label, workspace_id, cwd, &passthrough_env_args())
+    fn create_tab(label: &str, space_id: &str, cwd: &str) -> Result<Tab, String> {
+        create_tab_with_env(label, space_id, cwd, &passthrough_env_args())
     }
 
     #[cfg(unix)]
@@ -3219,12 +3216,12 @@ mod tests {
     #[cfg(unix)]
     fn create_tab_with_env(
         label: &str,
-        workspace_id: &str,
+        space_id: &str,
         cwd: &str,
         env_args: &[String],
     ) -> Result<Tab, String> {
-        if !workspace_list_result()?.iter().any(|workspace| {
-            workspace.workspace_id == workspace_id && workspace.label.starts_with("testrun-")
+        if !space_list_result()?.iter().any(|workspace| {
+            workspace.space_id == space_id && workspace.label.starts_with("testrun-")
         }) {
             return create_isolated_tab(label, cwd, env_args);
         }
@@ -3232,7 +3229,7 @@ mod tests {
             "tab",
             "create",
             "--workspace",
-            workspace_id,
+            space_id,
             "--cwd",
             cwd,
             "--label",
@@ -3261,20 +3258,19 @@ mod tests {
         let Some(tab) = tabs.iter().find(|tab| tab.tab_id == tab_id) else {
             return;
         };
-        let workspaces =
-            workspace_list_result().expect("workspace.list succeeds for fixture cleanup");
+        let workspaces = space_list_result().expect("workspace.list succeeds for fixture cleanup");
         if !workspaces.iter().any(|workspace| {
-            workspace.workspace_id == tab.workspace_id && workspace.label.starts_with("testrun-")
+            workspace.space_id == tab.space_id && workspace.label.starts_with("testrun-")
         }) {
             return;
         }
         if tabs
             .iter()
-            .filter(|listed| listed.workspace_id == tab.workspace_id)
+            .filter(|listed| listed.space_id == tab.space_id)
             .count()
             == 1
         {
-            close_workspace(&tab.workspace_id);
+            close_workspace(&tab.space_id);
             return;
         }
         let _ = Command::new("herdr")
@@ -3409,7 +3405,7 @@ mod tests {
             args.push(env_arg);
         }
         let created = herdr_json(&args)?;
-        let workspace_id = created["result"]["workspace"]["workspace_id"]
+        let space_id = created["result"]["workspace"]["workspace_id"]
             .as_str()
             .ok_or("herdr workspace create result missing workspace_id")?
             .to_owned();
@@ -3422,7 +3418,7 @@ mod tests {
             .ok_or("herdr workspace create result missing pane_id")?
             .to_owned();
         Ok(Workspace {
-            id: workspace_id,
+            id: space_id,
             tab_id,
             pane_id,
         })
@@ -3450,9 +3446,10 @@ mod tests {
 
     #[cfg(unix)]
     fn cleanup_workspace_fixture(workspace: &Workspace, cwd: &Path) -> Result<(), String> {
-        if !workspace_list_result()?.iter().any(|listed| {
-            listed.workspace_id == workspace.id && listed.label.starts_with("testrun-")
-        }) {
+        if !space_list_result()?
+            .iter()
+            .any(|listed| listed.space_id == workspace.id && listed.label.starts_with("testrun-"))
+        {
             return Err("refused to close a non-testrun workspace".to_owned());
         }
         let closed = herdr_json(&["workspace", "close", &workspace.id]).map(drop);
@@ -3461,15 +3458,15 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn close_workspace(workspace_id: &str) {
+    fn close_workspace(space_id: &str) {
         let _ = Command::new("herdr")
-            .args(["workspace", "close", workspace_id])
+            .args(["workspace", "close", space_id])
             .output();
     }
 
     #[cfg(unix)]
     fn remaining_workspaces(label: &str) -> Result<usize, String> {
-        Ok(workspace_list_result()?
+        Ok(space_list_result()?
             .into_iter()
             .filter(|workspace| workspace.label == label)
             .count())
@@ -3564,7 +3561,7 @@ mod tests {
 
     #[cfg(unix)]
     fn subscribe_tab_fixture() -> Result<(Tab, PathBuf), String> {
-        let workspace_id = std::env::var("HERDR_WORKSPACE_ID").map_err(|_| {
+        let space_id = std::env::var("HERDR_WORKSPACE_ID").map_err(|_| {
             "HERDR_WORKSPACE_ID is set by the real Herdr pane environment".to_owned()
         })?;
         let home = std::env::var("HOME")
@@ -3575,7 +3572,7 @@ mod tests {
         let cwd = cwd_dir
             .to_str()
             .ok_or_else(|| "temp cwd is valid UTF-8".to_owned())?;
-        create_tab(SUBSCRIBE_LABEL, &workspace_id, cwd).map(|tab| (tab, cwd_dir))
+        create_tab(SUBSCRIBE_LABEL, &space_id, cwd).map(|tab| (tab, cwd_dir))
     }
 
     #[cfg(unix)]
@@ -3699,7 +3696,7 @@ mod tests {
 
     #[cfg(unix)]
     fn live_capture_tab_fixture(kind: &str) -> Result<(Tab, PathBuf), String> {
-        let workspace_id = std::env::var("HERDR_WORKSPACE_ID").map_err(|_| {
+        let space_id = std::env::var("HERDR_WORKSPACE_ID").map_err(|_| {
             "HERDR_WORKSPACE_ID is set by the real Herdr pane environment".to_owned()
         })?;
         let home = std::env::var("HOME")
@@ -3715,7 +3712,7 @@ mod tests {
         let cwd = cwd_dir
             .to_str()
             .ok_or_else(|| "temp cwd is valid UTF-8".to_owned())?;
-        let tab = create_tab(&label, &workspace_id, cwd)?;
+        let tab = create_tab(&label, &space_id, cwd)?;
         Ok((tab, cwd_dir))
     }
 
@@ -4898,7 +4895,7 @@ mod tests {
 
     #[cfg(unix)]
     fn activity_tab_fixture() -> Result<(Tab, PathBuf), String> {
-        let workspace_id = std::env::var("HERDR_WORKSPACE_ID").map_err(|_| {
+        let space_id = std::env::var("HERDR_WORKSPACE_ID").map_err(|_| {
             "HERDR_WORKSPACE_ID is set by the real Herdr pane environment".to_owned()
         })?;
         let home = std::env::var("HOME")
@@ -4910,7 +4907,7 @@ mod tests {
         let cwd = cwd_dir
             .to_str()
             .ok_or_else(|| "temp cwd is valid UTF-8".to_owned())?;
-        let tab = create_tab(&label, &workspace_id, cwd)?;
+        let tab = create_tab(&label, &space_id, cwd)?;
         Ok((tab, cwd_dir))
     }
 
@@ -5075,7 +5072,7 @@ mod tests {
         herdr_connect_rs::ActivityFrame {
             kind: herdr_connect_rs::ACTIVITY_KIND.to_owned(),
             vendor: vendor.to_owned(),
-            workspace_id: route.workspace_id.clone(),
+            space_id: route.space_id.clone(),
             tab_id: route.tab_id.clone(),
             pane_id: route.pane_id.clone(),
             session_id: "late-frame-synthetic".to_owned(),
@@ -6034,7 +6031,7 @@ mod tests {
         label: &str,
         test_home: &CodexTestHome,
     ) -> Result<(Tab, PathBuf), String> {
-        let workspace_id = std::env::var("HERDR_WORKSPACE_ID").map_err(|_| {
+        let space_id = std::env::var("HERDR_WORKSPACE_ID").map_err(|_| {
             "HERDR_WORKSPACE_ID is set by the real Herdr pane environment".to_owned()
         })?;
         let home = std::env::var("HOME")
@@ -6045,7 +6042,7 @@ mod tests {
         let cwd = cwd_dir
             .to_str()
             .ok_or_else(|| "temp cwd is valid UTF-8".to_owned())?;
-        let tab = create_tab_with_env(label, &workspace_id, cwd, &test_home.env_args()?)?;
+        let tab = create_tab_with_env(label, &space_id, cwd, &test_home.env_args()?)?;
         Ok((tab, cwd_dir))
     }
 
@@ -6452,9 +6449,9 @@ mod tests {
     #[cfg(unix)]
     async fn delete_workspace_discord_channel(
         guild: &BlockedCaptureGuild,
-        workspace_id: &str,
+        space_id: &str,
     ) -> Result<bool, String> {
-        let topic = format!("herdr workspace [{workspace_id}]");
+        let topic = format!("herdr workspace [{space_id}]");
         for channel in guild_channels_for_guild(guild).await? {
             if is_test_channel(&channel) && channel.topic.as_deref() == Some(topic.as_str()) {
                 guild
@@ -6470,15 +6467,15 @@ mod tests {
     #[cfg(unix)]
     fn slack_channel_of_workspace(
         channel: &slack_morphism::prelude::SlackChannelInfo,
-        workspace_id: &str,
+        space_id: &str,
     ) -> bool {
         channel.name.as_deref().is_some_and(|name| {
             name.starts_with("testrun-")
-                && (name.contains(&format!("-{}-", workspace_id.to_lowercase()))
+                && (name.contains(&format!("-{}-", space_id.to_lowercase()))
                     || channel.topic.as_ref().is_some_and(|topic| {
                         topic
                             .value
-                            .starts_with(&format!("herdr workspace [{workspace_id}] tab ["))
+                            .starts_with(&format!("herdr workspace [{space_id}] tab ["))
                     }))
         })
     }
@@ -6486,7 +6483,7 @@ mod tests {
     #[cfg(unix)]
     async fn archive_workspace_slack_channels(
         slack: &herdr_connect_rs::Slack,
-        workspace_id: &str,
+        space_id: &str,
     ) -> Result<usize, String> {
         use slack_morphism::prelude::{
             SlackApiConversationsArchiveRequest, SlackApiToken, SlackClient,
@@ -6500,7 +6497,7 @@ mod tests {
                 .into(),
         );
         for channel in slack.channels().await? {
-            if slack_channel_of_workspace(&channel, workspace_id) {
+            if slack_channel_of_workspace(&channel, space_id) {
                 client
                     .open_session(&token)
                     .conversations_archive(&SlackApiConversationsArchiveRequest::new(channel.id))
@@ -6512,7 +6509,7 @@ mod tests {
             .channels()
             .await?
             .iter()
-            .filter(|channel| slack_channel_of_workspace(channel, workspace_id))
+            .filter(|channel| slack_channel_of_workspace(channel, space_id))
             .count())
     }
 
@@ -6542,8 +6539,8 @@ mod tests {
         let cwd = std::env::temp_dir();
         let tab = create_isolated_tab(&label, cwd.to_str().expect("temp dir is UTF-8"), &[])
             .expect("testrun tab is created");
-        let workspace_id = matching_tab(&tab.tab_id).map(|listed| listed.workspace_id);
-        let result = match &workspace_id {
+        let space_id = matching_tab(&tab.tab_id).map(|listed| listed.space_id);
+        let result = match &space_id {
             Ok(_) => tokio::time::timeout(
                 Duration::from_secs(120),
                 first_decision_exercise(&guild, &slack, &tab, &sockets),
@@ -6553,9 +6550,9 @@ mod tests {
             Err(error) => Err(error.clone()),
         };
         close_tab(&tab.tab_id);
-        let workspace_id = workspace_id.expect("testrun tab has a workspace");
-        let discord_absent = delete_workspace_discord_channel(&guild, &workspace_id).await;
-        let slack_left = archive_workspace_slack_channels(&slack, &workspace_id).await;
+        let space_id = space_id.expect("testrun tab has a workspace");
+        let discord_absent = delete_workspace_discord_channel(&guild, &space_id).await;
+        let slack_left = archive_workspace_slack_channels(&slack, &space_id).await;
         let (decision, expired_card) = result.expect("first decision exercise succeeds");
         assert_eq!(
             discord_absent,
@@ -6727,7 +6724,7 @@ mod tests {
         let agents = std::slice::from_ref(&listed);
 
         let route = route_topology(agents, tabs, &listed.terminal_id)?;
-        let topic = format!("herdr workspace [{}]", route.workspace_id);
+        let topic = format!("herdr workspace [{}]", route.space_id);
         if !channel_with_topic_is_absent(guild, &topic).await? {
             return Err("the workspace channel existed before the startup sync".to_owned());
         }
@@ -6808,15 +6805,15 @@ mod tests {
         let cwd = cwd_dir.to_str().expect("temp cwd is valid UTF-8");
 
         let created = create_workspace(STARTUP_TOPOLOGY_LABEL, cwd);
-        let (workspace_id, result) = match created {
+        let (space_id, result) = match created {
             Ok(workspace) => {
                 let outcome = startup_topology_sync_exercise(&guild, &workspace).await;
                 (Some(workspace.id), outcome)
             }
             Err(error) => (None, Err(error)),
         };
-        if let Some(workspace_id) = &workspace_id {
-            close_workspace(workspace_id);
+        if let Some(space_id) = &space_id {
+            close_workspace(space_id);
         }
         let _ = fs::remove_dir_all(&cwd_dir);
 
@@ -6852,7 +6849,7 @@ mod tests {
 
         let route_a = route_topology(&agents, &tabs, &agent_a.terminal_id)?;
         let route_b = route_topology(&agents, &tabs, &agent_b.terminal_id)?;
-        let topic = format!("herdr workspace [{}]", route_a.workspace_id);
+        let topic = format!("herdr workspace [{}]", route_a.space_id);
         if !channel_with_topic_is_absent(guild, &topic).await? {
             return Err("the workspace channel existed before the startup sync".to_owned());
         }
@@ -6957,17 +6954,17 @@ mod tests {
             },
             Err(error) => Err((None, error)),
         };
-        let (workspace_id, result) = match created {
+        let (space_id, result) = match created {
             Ok((workspace, tab_b)) => {
-                let workspace_id = workspace.id.clone();
+                let space_id = workspace.id.clone();
                 let outcome =
                     startup_topology_prefetch_reuse_exercise(&guild, &workspace, &tab_b).await;
-                (Some(workspace_id), outcome)
+                (Some(space_id), outcome)
             }
-            Err((workspace_id, error)) => (workspace_id, Err(error)),
+            Err((space_id, error)) => (space_id, Err(error)),
         };
-        if let Some(workspace_id) = &workspace_id {
-            close_workspace(workspace_id);
+        if let Some(space_id) = &space_id {
+            close_workspace(space_id);
         }
         let _ = fs::remove_dir_all(&cwd_dir);
 
@@ -7077,7 +7074,7 @@ mod tests {
             "named zero-leftover check"
         );
 
-        let workspace_id = std::env::var("HERDR_WORKSPACE_ID")
+        let space_id = std::env::var("HERDR_WORKSPACE_ID")
             .expect("HERDR_WORKSPACE_ID is set by the real Herdr pane environment");
         let cwd_dir = std::env::temp_dir().join(format!(
             "testrun-cwd-{}-{}",
@@ -7090,7 +7087,7 @@ mod tests {
         fs::create_dir_all(&cwd_dir).expect("create startup-race test cwd");
         let cwd = cwd_dir.to_str().expect("temp cwd is valid UTF-8");
 
-        let created = create_tab(STARTUP_RACE_LABEL, &workspace_id, cwd);
+        let created = create_tab(STARTUP_RACE_LABEL, &space_id, cwd);
         let (tab_id, result) = match created {
             Ok(tab) => {
                 let outcome = startup_and_delivery_race_exercise(&guild, &tab).await;
@@ -7125,7 +7122,7 @@ mod tests {
         let tabs = std::slice::from_ref(&matching);
         let agents = std::slice::from_ref(&listed);
         let route = route_topology(agents, tabs, &listed.terminal_id)?;
-        let topic = format!("herdr workspace [{}]", route.workspace_id);
+        let topic = format!("herdr workspace [{}]", route.space_id);
         if !channel_with_topic_is_absent(guild, &topic).await? {
             return Err("the workspace channel existed before the stale fetch".to_owned());
         }
@@ -7189,7 +7186,7 @@ mod tests {
             Err(format!(
                 "expected exactly one channel and one thread for workspace {} tab {}, \
                  found {matching_channels} channels and {matching_threads} threads",
-                route.workspace_id, route.tab_id
+                route.space_id, route.tab_id
             ))
         }
     }
@@ -7230,15 +7227,15 @@ mod tests {
         let cwd = cwd_dir.to_str().expect("temp cwd is valid UTF-8");
 
         let created = create_workspace(STALE_CACHE_LABEL, cwd);
-        let (workspace_id, result) = match created {
+        let (space_id, result) = match created {
             Ok(workspace) => {
                 let outcome = startup_sweep_stale_cache_exercise(&guild, &workspace).await;
                 (Some(workspace.id), outcome)
             }
             Err(error) => (None, Err(error)),
         };
-        if let Some(workspace_id) = &workspace_id {
-            close_workspace(workspace_id);
+        if let Some(space_id) = &space_id {
+            close_workspace(space_id);
         }
         let _ = fs::remove_dir_all(&cwd_dir);
 
@@ -7290,11 +7287,11 @@ mod tests {
         agents: &[AgentSnapshot],
         tabs: &[herdr_connect_rs::HerdrTab],
     ) -> Result<(), String> {
-        let workspaces = workspace_list_result()?;
+        let workspaces = space_list_result()?;
         let live_tabs = tab_list_result()?;
         let workspace_ids: HashSet<&str> = workspaces
             .iter()
-            .map(|workspace| workspace.workspace_id.as_str())
+            .map(|workspace| workspace.space_id.as_str())
             .collect();
         let tab_ids: HashSet<&str> = live_tabs.iter().map(|tab| tab.tab_id.as_str()).collect();
         let (channels, threads) = fetch_topology_lists(guild.client.as_ref(), guild.id).await?;
@@ -7562,11 +7559,11 @@ mod tests {
                 .expect("system clock is after unix epoch")
                 .as_nanos()
         );
-        let workspace_id = format!("{CLOSED_TOPOLOGY_LABEL}-{nonce}");
+        let space_id = format!("{CLOSED_TOPOLOGY_LABEL}-{nonce}");
         let channel = guild
             .client
             .create_guild_channel(guild.id, &format!("{CLOSED_TOPOLOGY_LABEL}-{nonce}"))
-            .topic(&format!("herdr workspace [{workspace_id}]"))
+            .topic(&format!("herdr workspace [{space_id}]"))
             .await
             .map_err(|error| error.to_string())?
             .model()
@@ -7603,7 +7600,7 @@ mod tests {
         let mut closures = Vec::new();
         let mut suffixes = Vec::new();
         for (index, case) in cases.iter().enumerate() {
-            let tab_id = format!("{workspace_id}:t{index}");
+            let tab_id = format!("{space_id}:t{index}");
             let suffix = format!(" [{tab_id}]");
             match case.presence {
                 ClosureBatchPresence::Active => {
@@ -7624,7 +7621,7 @@ mod tests {
             }
             if case.closed {
                 closures.push(TopologyClosure::Tab {
-                    workspace_id: workspace_id.clone(),
+                    space_id: space_id.clone(),
                     tab_id,
                 });
             }
@@ -7684,7 +7681,7 @@ mod tests {
                 thread_name: format!("{OWNER_THREAD_MEMBER_LABEL} [{}]", workspace.tab_id),
                 channel_name: label,
                 pane_id: workspace.pane_id.clone(),
-                workspace_id: workspace.id.clone(),
+                space_id: workspace.id.clone(),
                 tab_id: workspace.tab_id.clone(),
             };
             let connection = discord_tuple(guild);
@@ -7752,7 +7749,7 @@ mod tests {
         let root_route = route_topology(&agents, &tabs, &root_agent.terminal_id)?;
         let second_route = route_topology(&agents, &tabs, &second_agent.terminal_id)?;
 
-        let topic = format!("herdr workspace [{}]", root_route.workspace_id);
+        let topic = format!("herdr workspace [{}]", root_route.space_id);
         let channel = guild_channel_with_topic(guild, &topic).await?;
         let root_suffix = format!(" [{}]", root_route.tab_id);
         let second_suffix = format!(" [{}]", second_route.tab_id);
@@ -7846,16 +7843,16 @@ mod tests {
             },
             Err(error) => Err((None, error)),
         };
-        let (workspace_id, result) = match created {
+        let (space_id, result) = match created {
             Ok((workspace, second_tab)) => {
-                let workspace_id = workspace.id.clone();
+                let space_id = workspace.id.clone();
                 let outcome = live_close_exercise(&guild, &workspace, &second_tab).await;
-                (Some(workspace_id), outcome)
+                (Some(space_id), outcome)
             }
-            Err((workspace_id, error)) => (workspace_id, Err(error)),
+            Err((space_id, error)) => (space_id, Err(error)),
         };
-        if let Some(workspace_id) = &workspace_id {
-            close_workspace(workspace_id);
+        if let Some(space_id) = &space_id {
+            close_workspace(space_id);
         }
         let _ = fs::remove_dir_all(&cwd_dir);
 
@@ -7956,7 +7953,7 @@ mod tests {
         expect_production_topology_survives(guild, &production).await?;
         let second_route = route_topology(&agents, &tabs, &second_agent.terminal_id)?;
         let root_route = route_topology(&agents, &tabs, &root_agent.terminal_id)?;
-        let topic = format!("herdr workspace [{}]", second_route.workspace_id);
+        let topic = format!("herdr workspace [{}]", second_route.space_id);
         let channel = guild_channel_with_topic(guild, &topic).await?;
         let second_suffix = format!(" [{}]", second_route.tab_id);
         let root_suffix = format!(" [{}]", root_route.tab_id);
@@ -8048,17 +8045,17 @@ mod tests {
             },
             Err(error) => Err((None, error)),
         };
-        let (workspace_id, result) = match created {
+        let (space_id, result) = match created {
             Ok((workspace, second_tab)) => {
-                let workspace_id = workspace.id.clone();
+                let space_id = workspace.id.clone();
                 let outcome =
                     bot_token_thread_delete_exercise(&guild, &workspace, &second_tab).await;
-                (Some(workspace_id), outcome)
+                (Some(space_id), outcome)
             }
-            Err((workspace_id, error)) => (workspace_id, Err(error)),
+            Err((space_id, error)) => (space_id, Err(error)),
         };
-        if let Some(workspace_id) = &workspace_id {
-            close_workspace(workspace_id);
+        if let Some(space_id) = &space_id {
+            close_workspace(space_id);
         }
         let _ = fs::remove_dir_all(&cwd_dir);
 
@@ -8169,18 +8166,18 @@ mod tests {
             },
             Err(error) => Err((None, error)),
         };
-        let (workspace_id, result) = match created {
+        let (space_id, result) = match created {
             Ok((workspace, second_tab)) => {
-                let workspace_id = workspace.id.clone();
+                let space_id = workspace.id.clone();
                 let outcome =
                     bot_token_archived_thread_delete_exercise(&guild, &workspace, &second_tab)
                         .await;
-                (Some(workspace_id), outcome)
+                (Some(space_id), outcome)
             }
-            Err((workspace_id, error)) => (workspace_id, Err(error)),
+            Err((space_id, error)) => (space_id, Err(error)),
         };
-        if let Some(workspace_id) = &workspace_id {
-            close_workspace(workspace_id);
+        if let Some(space_id) = &space_id {
+            close_workspace(space_id);
         }
         let _ = fs::remove_dir_all(&cwd_dir);
 
@@ -8210,7 +8207,7 @@ mod tests {
         sync_test_routes(connection.1.chat().as_ref(), &agents, &tabs).await?;
         expect_production_topology_survives(guild, &production).await?;
         let route = route_topology(&agents, &tabs, &agent.terminal_id)?;
-        let topic = format!("herdr workspace [{}]", route.workspace_id);
+        let topic = format!("herdr workspace [{}]", route.space_id);
         let channel = guild_channel_with_topic(guild, &topic).await?;
 
         let (gateway, notices) = start_owner_deletion_gateway(&connection).await?;
@@ -8223,9 +8220,9 @@ mod tests {
         gateway.abort();
         deleted?;
         expect_no_deletion_errors(&seen?.1)?;
-        if !herdr_connect_rs::workspace_list_result()?
+        if !herdr_connect_rs::space_list_result()?
             .iter()
-            .any(|listed| listed.workspace_id == workspace.id)
+            .any(|listed| listed.space_id == workspace.id)
         {
             return Err("a bot token channel delete closed the herdr workspace".to_owned());
         }
@@ -8267,15 +8264,15 @@ mod tests {
         fs::create_dir_all(&cwd_dir).expect("create bot-delete test cwd");
         let cwd = cwd_dir.to_str().expect("temp cwd is valid UTF-8");
 
-        let (workspace_id, result) = match create_workspace(BOT_DELETE_LABEL, cwd) {
+        let (space_id, result) = match create_workspace(BOT_DELETE_LABEL, cwd) {
             Ok(workspace) => {
                 let outcome = bot_token_channel_delete_exercise(&guild, &workspace).await;
                 (Some(workspace.id), outcome)
             }
             Err(error) => (None, Err(error)),
         };
-        if let Some(workspace_id) = &workspace_id {
-            close_workspace(workspace_id);
+        if let Some(space_id) = &space_id {
+            close_workspace(space_id);
         }
         let _ = fs::remove_dir_all(&cwd_dir);
 
@@ -8408,7 +8405,7 @@ mod tests {
                     }
                     matching_tab(&workspace.tab_id)
                         .map_err(|error| format!("the sibling tab did not survive: {error}"))?;
-                } else if workspace_list_result()?.iter().any(|listed| listed.workspace_id == workspace.id) {
+                } else if space_list_result()?.iter().any(|listed| listed.space_id == workspace.id) {
                     return Err("the owner-deleted channel left its Herdr workspace open".to_owned());
                 }
             }
@@ -8431,24 +8428,23 @@ mod tests {
     async fn owner_deletions_cleanup(
         guild: &BlockedCaptureGuild,
         label: &str,
-        workspace_id: Option<&str>,
+        space_id: Option<&str>,
     ) -> Result<(), String> {
-        let mut ids: HashSet<String> = workspace_id.into_iter().map(str::to_owned).collect();
+        let mut ids: HashSet<String> = space_id.into_iter().map(str::to_owned).collect();
         let mut errors = Vec::new();
-        match workspace_list_result() {
+        match space_list_result() {
             Ok(workspaces) => {
                 for workspace in workspaces
                     .iter()
                     .filter(|workspace| workspace.label == label)
                 {
-                    ids.insert(workspace.workspace_id.clone());
+                    ids.insert(workspace.space_id.clone());
                 }
                 for workspace in workspaces
                     .iter()
-                    .filter(|workspace| ids.contains(&workspace.workspace_id))
+                    .filter(|workspace| ids.contains(&workspace.space_id))
                 {
-                    if let Err(error) = herdr_json(&["workspace", "close", &workspace.workspace_id])
-                    {
+                    if let Err(error) = herdr_json(&["workspace", "close", &workspace.space_id]) {
                         errors.push(error);
                     }
                 }
@@ -8475,9 +8471,9 @@ mod tests {
             }
             Err(error) => errors.push(error),
         }
-        if workspace_list_result()?
+        if space_list_result()?
             .iter()
-            .any(|workspace| ids.contains(&workspace.workspace_id))
+            .any(|workspace| ids.contains(&workspace.space_id))
             || guild_channels_for_guild(guild)
                 .await?
                 .iter()
@@ -8519,15 +8515,15 @@ mod tests {
         let cwd_dir = std::env::temp_dir().join(&label);
         fs::create_dir(&cwd_dir).expect("create owner-deletion test cwd");
         let cwd = cwd_dir.to_str().expect("temp cwd is valid UTF-8");
-        let mut workspace_id = None;
+        let mut space_id = None;
         let result = async {
             let workspace = create_workspace(&label, cwd)?;
-            workspace_id = Some(workspace.id.clone());
+            space_id = Some(workspace.id.clone());
             let second_tab = create_tab(&label, &workspace.id, cwd)?;
             owner_deletions_exercise(&guild, &workspace, &second_tab).await
         }
         .await;
-        let cleanup = owner_deletions_cleanup(&guild, &label, workspace_id.as_deref()).await;
+        let cleanup = owner_deletions_cleanup(&guild, &label, space_id.as_deref()).await;
         let cwd_cleanup = fs::remove_dir_all(&cwd_dir);
         assert!(cleanup.is_ok(), "named zero-leftover check: {cleanup:?}");
         assert!(cwd_cleanup.is_ok(), "{cwd_cleanup:?}");
@@ -8560,7 +8556,7 @@ mod tests {
         sync_test_routes(connection.1.chat().as_ref(), agents, tabs).await?;
         expect_production_topology_survives(guild, &production).await?;
 
-        let topic = format!("herdr workspace [{}]", route.workspace_id);
+        let topic = format!("herdr workspace [{}]", route.space_id);
         let live_channel = guild_channel_with_topic(guild, &topic).await?;
 
         let nonce = format!(
@@ -8584,7 +8580,7 @@ mod tests {
         let live_orphan_thread = create_guild_thread(
             guild,
             live_channel.id,
-            &format!("testrun-orphan [{}:t9Z]", route.workspace_id),
+            &format!("testrun-orphan [{}:t9Z]", route.space_id),
         )
         .await?;
         let bystander_thread =
@@ -8676,16 +8672,16 @@ mod tests {
         let cwd = cwd_dir.to_str().expect("temp cwd is valid UTF-8");
 
         let created = create_workspace(STARTUP_RECONCILE_LABEL, cwd);
-        let (workspace_id, result) = match created {
+        let (space_id, result) = match created {
             Ok(workspace) => {
-                let workspace_id = workspace.id.clone();
+                let space_id = workspace.id.clone();
                 let outcome = startup_reconciliation_exercise(&guild, &workspace).await;
-                (Some(workspace_id), outcome)
+                (Some(space_id), outcome)
             }
             Err(error) => (None, Err(error)),
         };
-        if let Some(workspace_id) = &workspace_id {
-            close_workspace(workspace_id);
+        if let Some(space_id) = &space_id {
+            close_workspace(space_id);
         }
         let _ = fs::remove_dir_all(&cwd_dir);
 
@@ -8876,7 +8872,7 @@ mod tests {
         let mut state = BridgeState::<Discord>::default();
         let connection = discord_tuple(guild);
         let (route, _settled) = drive_idle_working_done(workspace, &connection, &mut state).await?;
-        let topic = format!("herdr workspace [{}]", route.workspace_id);
+        let topic = format!("herdr workspace [{}]", route.space_id);
         let thread_suffix = format!(" [{}]", route.tab_id);
 
         if !channel_with_topic_is_absent(guild, &topic).await? {
@@ -8929,16 +8925,16 @@ mod tests {
         let cwd = cwd_dir.to_str().expect("temp cwd is valid UTF-8");
 
         let created = create_workspace(NO_SESSION_LABEL, cwd);
-        let (workspace_id, result) = match created {
+        let (space_id, result) = match created {
             Ok(workspace) => {
-                let workspace_id = workspace.id.clone();
+                let space_id = workspace.id.clone();
                 let outcome = session_less_pane_exercise(&guild, &workspace).await;
-                (Some(workspace_id), outcome)
+                (Some(space_id), outcome)
             }
             Err(error) => (None, Err(error)),
         };
-        if let Some(workspace_id) = &workspace_id {
-            close_workspace(workspace_id);
+        if let Some(space_id) = &space_id {
+            close_workspace(space_id);
         }
         let _ = fs::remove_dir_all(&cwd_dir);
 
@@ -9057,17 +9053,17 @@ mod tests {
             create_tab(STARTUP_SESSION_SKIP_LABEL, &workspace.id, cwd)
                 .map(|second_tab| (workspace, second_tab))
         });
-        let (workspace_id, result) = match created {
+        let (space_id, result) = match created {
             Ok((workspace, second_tab)) => {
-                let workspace_id = workspace.id.clone();
+                let space_id = workspace.id.clone();
                 let outcome =
                     startup_topology_session_skip_exercise(&guild, &workspace, &second_tab).await;
-                (Some(workspace_id), outcome)
+                (Some(space_id), outcome)
             }
             Err(error) => (None, Err(error)),
         };
-        if let Some(workspace_id) = &workspace_id {
-            close_workspace(workspace_id);
+        if let Some(space_id) = &space_id {
+            close_workspace(space_id);
         }
         let _ = fs::remove_dir_all(&cwd_dir);
 
@@ -9121,9 +9117,9 @@ mod tests {
         let cwd = cwd_dir.to_str().expect("temp cwd is valid UTF-8");
 
         let created = create_workspace(LATE_SESSION_TOPOLOGY_LABEL, cwd);
-        let (workspace_id, result) = match created {
+        let (space_id, result) = match created {
             Ok(workspace) => {
-                let workspace_id = workspace.id.clone();
+                let space_id = workspace.id.clone();
                 let outcome = async {
                     let mut state = BridgeState::<Discord>::default();
                     let connection = discord_tuple(&guild);
@@ -9165,7 +9161,7 @@ mod tests {
 
                     let route =
                         route_topology(std::slice::from_ref(&idle), tabs, &idle.terminal_id)?;
-                    let topic = format!("herdr workspace [{}]", route.workspace_id);
+                    let topic = format!("herdr workspace [{}]", route.space_id);
                     if !channel_with_topic_is_absent(&guild, &topic).await? {
                         return Err(
                             "unknown session-less observation created the workspace channel"
@@ -9229,12 +9225,12 @@ mod tests {
                     Ok::<(), String>(())
                 }
                 .await;
-                (Some(workspace_id), outcome)
+                (Some(space_id), outcome)
             }
             Err(error) => (None, Err(error)),
         };
-        if let Some(workspace_id) = &workspace_id {
-            close_workspace(workspace_id);
+        if let Some(space_id) = &space_id {
+            close_workspace(space_id);
         }
         let _ = fs::remove_dir_all(&cwd_dir);
 
@@ -9275,7 +9271,7 @@ mod tests {
         )?;
         if !channel_with_topic_is_absent(
             guild,
-            &format!("herdr workspace [{}]", silent_route.workspace_id),
+            &format!("herdr workspace [{}]", silent_route.space_id),
         )
         .await?
         {
@@ -9304,7 +9300,7 @@ mod tests {
             claude_tabs,
             &claude_terminal,
         )?;
-        let claude_topic = format!("herdr workspace [{}]", claude_route.workspace_id);
+        let claude_topic = format!("herdr workspace [{}]", claude_route.space_id);
         let claude_suffix = format!(" [{}]", claude_route.tab_id);
 
         process_snapshot(
@@ -9428,8 +9424,8 @@ mod tests {
                 }
                 Err(error) => (vec![], Err(error)),
             };
-        for workspace_id in &workspace_ids {
-            close_workspace(workspace_id);
+        for space_id in &workspace_ids {
+            close_workspace(space_id);
         }
         let _ = fs::remove_dir_all(&silent_cwd_dir);
         let _ = clear_directory_contents(&claude_cwd_dir);

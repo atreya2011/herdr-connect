@@ -36,7 +36,7 @@ pub async fn handle_owner_message<C: Chat>(
         message,
         content,
         tab_id,
-        workspace_id,
+        space_id,
     }) = chat.owner_message(posted).await?
     else {
         return Ok(());
@@ -60,7 +60,7 @@ pub async fn handle_owner_message<C: Chat>(
             return Err(error);
         }
     };
-    let agent = match matching_agent(&tab_id, &workspace_id, &agents) {
+    let agent = match matching_agent(&tab_id, &space_id, &agents) {
         Ok(agent) => agent,
         Err(reason) => {
             chat.reply(&route, &message, &reason).await?;
@@ -97,7 +97,7 @@ pub async fn handle_owner_message<C: Chat>(
                 .send(ActivityFrame {
                     kind: ACTIVITY_KIND.to_owned(),
                     vendor: agent.agent.clone().unwrap_or_default(),
-                    workspace_id: agent.workspace_id.clone(),
+                    space_id: agent.space_id.clone(),
                     tab_id: agent.tab_id.clone(),
                     pane_id,
                     session_id: agent
@@ -162,13 +162,13 @@ pub fn should_handle_owner_message(author_id: &str, is_bot: bool, owner_id: &str
 
 fn matching_agent<'agents>(
     tab_id: &str,
-    workspace_id: &str,
+    space_id: &str,
     agents: &'agents [AgentSnapshot],
 ) -> Result<&'agents AgentSnapshot, String> {
     let matches: Vec<&AgentSnapshot> = agents
         .iter()
         .filter(|agent| agent.tab_id == tab_id)
-        .filter(|agent| agent.workspace_id == workspace_id)
+        .filter(|agent| agent.space_id == space_id)
         .collect();
     match matches.as_slice() {
         [] => Err("refused: unmapped pane".to_owned()),

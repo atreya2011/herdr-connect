@@ -123,7 +123,7 @@ where
     let guard = topology_cache.lock().await;
     let result = tokio::task::spawn_blocking(move || match close {
         Close::Tab(tab_id, _) => closer(Closed::Tab(tab_id)),
-        Close::Workspace(workspace_id) => closer(Closed::Workspace(workspace_id)),
+        Close::Workspace(space_id) => closer(Closed::Space(space_id)),
     })
     .await
     .map_err(|error| error.to_string())?;

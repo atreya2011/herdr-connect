@@ -1,6 +1,6 @@
 use crate::{
-    ChatError, ChatScope, HerdrTab, HerdrWorkspace, TopologyClosure, TopologyRoute,
-    tab_list_result, workspace_list_result,
+    ChatError, ChatScope, HerdrSpace, HerdrTab, TopologyClosure, TopologyRoute, space_list_result,
+    tab_list_result,
 };
 use slack_morphism::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -86,14 +86,14 @@ fn normalize(label: &str) -> String {
 }
 fn slack_name_parts(
     workspace: &str,
-    workspace_id: &str,
+    space_id: &str,
     tab: &str,
     tab_id: &str,
 ) -> Result<[String; 4], ChatError> {
     let (parent, short) = tab_id
         .split_once(':')
         .ok_or_else(|| error("tab id has no workspace prefix"))?;
-    if parent != workspace_id {
+    if parent != space_id {
         return Err(error("tab and workspace ids disagree"));
     }
     let (workspace, tab) = (normalize(workspace), normalize(tab));
@@ -117,21 +117,21 @@ fn slack_name_parts(
 }
 pub fn slack_channel_name(
     workspace: &str,
-    workspace_id: &str,
+    space_id: &str,
     tab: &str,
     tab_id: &str,
 ) -> Result<String, ChatError> {
-    let [workspace, parent, tab, short] = slack_name_parts(workspace, workspace_id, tab, tab_id)?;
+    let [workspace, parent, tab, short] = slack_name_parts(workspace, space_id, tab, tab_id)?;
     Ok(format!("{workspace}-{parent}-{tab}-{short}"))
 }
 fn renamed_tab_label(
     name: &str,
-    workspace: &HerdrWorkspace,
+    workspace: &HerdrSpace,
     tab: &HerdrTab,
 ) -> Result<Option<String>, ChatError> {
     let [workspace_part, parent, tab_part, short] = slack_name_parts(
         &workspace.label,
-        &workspace.workspace_id,
+        &workspace.space_id,
         &tab.label,
         &tab.tab_id,
     )?;
@@ -148,16 +148,16 @@ fn renamed_tab_label(
             .to_owned(),
     ))
 }
-fn herdr_tab(workspace: &str, tab: &str) -> Result<(HerdrWorkspace, HerdrTab), ChatError> {
-    let workspace = workspace_list_result()
+fn herdr_tab(workspace: &str, tab: &str) -> Result<(HerdrSpace, HerdrTab), ChatError> {
+    let workspace = space_list_result()
         .map_err(error)?
         .into_iter()
-        .find(|entry| entry.workspace_id == workspace)
+        .find(|entry| entry.space_id == workspace)
         .ok_or_else(|| error("Herdr workspace disappeared"))?;
     let tab = tab_list_result()
         .map_err(error)?
         .into_iter()
-        .find(|entry| entry.tab_id == tab && entry.workspace_id == workspace.workspace_id)
+        .find(|entry| entry.tab_id == tab && entry.space_id == workspace.space_id)
         .ok_or_else(|| error("Herdr tab disappeared"))?;
     Ok((workspace, tab))
 }
@@ -166,7 +166,7 @@ fn named_tab(workspace: &str, tab: &str) -> Result<(String, bool), ChatError> {
     Ok((
         slack_channel_name(
             &workspace.label,
-            &workspace.workspace_id,
+            &workspace.space_id,
             &tab.label,
             &tab.tab_id,
         )?,
@@ -373,7 +373,7 @@ impl Slack {
     }
     pub async fn sync(&self, route: &TopologyRoute, fresh: bool) -> Result<SlackRoute, ChatError> {
         if self.scope == ChatScope::TestRuns
-            && self.excluded(&route.workspace_id, &route.tab_id).await?
+            && self.excluded(&route.space_id, &route.tab_id).await?
         {
             return Err(error("Herdr route excluded from Slack scope"));
         }
@@ -385,7 +385,7 @@ impl Slack {
             self.require_route(&found).await?;
             return Ok(found);
         }
-        let (workspace, tab) = (route.workspace_id.clone(), route.tab_id.clone());
+        let (workspace, tab) = (route.space_id.clone(), route.tab_id.clone());
         let (name, test_run) = tokio::task::spawn_blocking(move || named_tab(&workspace, &tab))
             .await
             .map_err(error)??;
@@ -397,7 +397,7 @@ impl Slack {
         let session = self.state.client.open_session(&self.state.token);
         let topic = format!(
             "herdr workspace [{}] tab [{}]",
-            route.workspace_id, route.tab_id
+            route.space_id, route.tab_id
         );
         let channel = session
             .conversations_create(
@@ -501,7 +501,7 @@ impl Slack {
     }
     pub async fn refresh_names(&self) -> Result<(), ChatError> {
         let (workspaces, tabs) = tokio::task::spawn_blocking(|| {
-            Ok::<_, String>((workspace_list_result()?, tab_list_result()?))
+            Ok::<_, String>((space_list_result()?, tab_list_result()?))
         })
         .await
         .map_err(error)?
@@ -511,15 +511,13 @@ impl Slack {
             let Some((workspace, tab)) = identity(&channel) else {
                 continue;
             };
-            let Some(workspace) = workspaces
-                .iter()
-                .find(|entry| entry.workspace_id == workspace)
+            let Some(workspace) = workspaces.iter().find(|entry| entry.space_id == workspace)
             else {
                 continue;
             };
             let Some(tab) = tabs
                 .iter()
-                .find(|entry| entry.tab_id == tab && entry.workspace_id == workspace.workspace_id)
+                .find(|entry| entry.tab_id == tab && entry.space_id == workspace.space_id)
             else {
                 continue;
             };
@@ -533,7 +531,7 @@ impl Slack {
             }
             let name = match slack_channel_name(
                 &workspace.label,
-                &workspace.workspace_id,
+                &workspace.space_id,
                 &tab.label,
                 &tab.tab_id,
             ) {
@@ -699,11 +697,8 @@ impl SlackState {
     ) -> Result<(), ChatError> {
         for channel in self.channels().await? {
             if identity(&channel).is_some_and(|(workspace, tab)| match closure {
-                TopologyClosure::Tab {
-                    workspace_id,
-                    tab_id,
-                } => workspace == workspace_id && tab == tab_id,
-                TopologyClosure::Workspace { workspace_id } => workspace == workspace_id,
+                TopologyClosure::Tab { space_id, tab_id } => workspace == space_id && tab == tab_id,
+                TopologyClosure::Space { space_id } => workspace == space_id,
             }) {
                 self.archive(channel, scope, ignore_test_runs).await?;
             }
@@ -720,17 +715,17 @@ fn report_topology_failure(failure: ChatError, last: &mut Option<ChatError>) {
 #[cfg(test)]
 mod tests {
     use super::renamed_tab_label;
-    use crate::{HerdrTab, HerdrWorkspace};
+    use crate::{HerdrSpace, HerdrTab};
 
     #[test]
     fn owner_channel_names_become_tab_labels_and_bridge_names_are_ignored() {
-        let workspace = HerdrWorkspace {
-            workspace_id: "w1F7".to_owned(),
+        let workspace = HerdrSpace {
+            space_id: "w1F7".to_owned(),
             label: "testrun-slack-1794106534313".to_owned(),
         };
         let tab = HerdrTab {
             tab_id: "w1F7:t1".to_owned(),
-            workspace_id: "w1F7".to_owned(),
+            space_id: "w1F7".to_owned(),
             label: "testrun-build".to_owned(),
         };
         let cases = [

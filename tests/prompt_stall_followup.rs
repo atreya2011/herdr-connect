@@ -31,7 +31,7 @@ const CASES: &[Case] = &[
 
 #[test]
 fn stalled_prompt_submission_recovers_and_the_turn_starts() {
-    let workspace_id = std::env::var("HERDR_WORKSPACE_ID")
+    let space_id = std::env::var("HERDR_WORKSPACE_ID")
         .expect("HERDR_WORKSPACE_ID is set by the real Herdr pane environment");
     let cwd = env!("CARGO_MANIFEST_DIR");
 
@@ -42,7 +42,7 @@ fn stalled_prompt_submission_recovers_and_the_turn_starts() {
     );
 
     for case in CASES {
-        let created = create_tab(&workspace_id, cwd, case.label);
+        let created = create_tab(&space_id, cwd, case.label);
         let (tab_id, result) = match created {
             Ok(tab) => {
                 let outcome = start_agent(&tab.pane_id, case.label, case.kind, case.agent_args)
@@ -82,12 +82,12 @@ struct TestTab {
     pane_id: String,
 }
 
-fn create_tab(workspace_id: &str, cwd: &str, label: &str) -> Result<TestTab, String> {
+fn create_tab(space_id: &str, cwd: &str, label: &str) -> Result<TestTab, String> {
     let created = herdr_json(&[
         "tab",
         "create",
         "--workspace",
-        workspace_id,
+        space_id,
         "--cwd",
         cwd,
         "--label",

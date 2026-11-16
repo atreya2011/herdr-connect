@@ -30,7 +30,7 @@ mod real_guild {
     async fn exercise(guild: &Guild) -> Result<(), String> {
         let owner_id = std::env::var("DISCORD_OWNER_ID").map_err(|e| e.to_string())?;
         let route = TopologyRoute {
-            workspace_id: "testrun-ws".to_owned(),
+            space_id: "testrun-ws".to_owned(),
             tab_id: "testrun-tab".to_owned(),
             pane_id: "testrun-pane".to_owned(),
             channel_name: "testrun-ws".to_owned(),
@@ -90,7 +90,7 @@ mod real_guild {
             .await
             .map_err(|e| e.to_string())?;
         let route = TopologyRoute {
-            workspace_id: "testrun-duplicate".to_owned(),
+            space_id: "testrun-duplicate".to_owned(),
             tab_id: "testrun-tab".to_owned(),
             pane_id: "testrun-pane".to_owned(),
             channel_name: "testrun-duplicate-one".to_owned(),
@@ -138,7 +138,7 @@ mod real_guild {
     async fn stale_active_list_exercise(guild: &Guild) -> Result<(), String> {
         let owner_id = std::env::var("DISCORD_OWNER_ID").map_err(|e| e.to_string())?;
         let route = TopologyRoute {
-            workspace_id: "testrun-stale".to_owned(),
+            space_id: "testrun-stale".to_owned(),
             tab_id: "testrun-stale-tab".to_owned(),
             pane_id: "testrun-stale-pane".to_owned(),
             channel_name: "testrun-stale".to_owned(),

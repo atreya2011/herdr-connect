@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use herdr_connect_rs::{
-    Chat, ChatScope, Discord, Inbound, archived_threads, tab_list_result, workspace_list_result,
+    Chat, ChatScope, Discord, Inbound, archived_threads, space_list_result, tab_list_result,
 };
 use serde_json::Value;
 use serial_test::serial;
@@ -379,9 +379,9 @@ impl Fixture {
 
     fn close_herdr(&self) -> TestResult<()> {
         if let Some(id) = &self.workspace
-            && workspace_list_result()?
+            && space_list_result()?
                 .iter()
-                .any(|workspace| &workspace.workspace_id == id)
+                .any(|workspace| &workspace.space_id == id)
         {
             herdr(&["workspace", "close", id])?;
         }
@@ -392,9 +392,9 @@ impl Fixture {
         let before = production(&self.client, self.guild).await?;
         chat.startup_sweep(Vec::new(), || {
             Ok((
-                workspace_list_result()?
+                space_list_result()?
                     .into_iter()
-                    .map(|workspace| workspace.workspace_id)
+                    .map(|workspace| workspace.space_id)
                     .collect(),
                 tab_list_result()?
                     .into_iter()

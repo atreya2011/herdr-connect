@@ -50,7 +50,7 @@ async fn process_owner_prompt<C: Chat>(request: OwnerPromptRequest<C>) {
 pub fn close_in_herdr(closed: Closed) -> Result<(), String> {
     match closed {
         Closed::Tab(tab_id) => tab_close(&tab_id),
-        Closed::Workspace(workspace_id) => workspace_close(&workspace_id),
+        Closed::Space(space_id) => workspace_close(&space_id),
     }
     .map(drop)
 }
@@ -58,10 +58,7 @@ pub fn close_in_herdr(closed: Closed) -> Result<(), String> {
 pub fn rename_in_herdr(renamed: Renamed) -> Result<(), String> {
     match renamed {
         Renamed::Tab { tab_id, label } => tab_rename(&tab_id, &label),
-        Renamed::Workspace {
-            workspace_id,
-            label,
-        } => workspace_rename(&workspace_id, &label),
+        Renamed::Space { space_id, label } => workspace_rename(&space_id, &label),
     }
 }
 

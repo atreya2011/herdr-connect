@@ -35,8 +35,8 @@ use crate::{
     execute_terminal_prompt_webhook, expire_informational_card, fetch_owner_identity,
     fetch_topology_lists, herdr_names, is_test_run_name, owned_thread_is_test_run,
     production_topology_enabled, reconcile_topology_cache, register_archived_tab_threads,
-    resolve_terminal_prompt_webhook, should_handle_owner_message, sync_topology, tab_list_result,
-    update_activity_message, update_question_card, workspace_channel_id, workspace_list_result,
+    resolve_terminal_prompt_webhook, should_handle_owner_message, space_list_result, sync_topology,
+    tab_list_result, update_activity_message, update_question_card, workspace_channel_id,
 };
 
 pub const TERMINAL_PROMPT_WEBHOOK_NAME: &str = "herdr-connect owner";
@@ -291,7 +291,7 @@ impl Discord {
 
     async fn refresh_names(&self) -> Result<(), ChatError> {
         let (workspaces, tabs) = tokio::task::spawn_blocking(|| {
-            Ok::<_, String>((workspace_list_result()?, tab_list_result()?))
+            Ok::<_, String>((space_list_result()?, tab_list_result()?))
         })
         .await
         .map_err(chat_error)?
@@ -331,7 +331,7 @@ impl Discord {
 
     async fn check_topology_route(&self, route: &TopologyRoute) -> Result<(), ChatError> {
         if self
-            .accepts_herdr_route(&route.workspace_id, &route.tab_id)
+            .accepts_herdr_route(&route.space_id, &route.tab_id)
             .await?
         {
             Ok(())
@@ -434,14 +434,14 @@ impl Discord {
         if !self.ignore_test_runs {
             return Ok(false);
         }
-        let Some((tab_id, workspace_id)) = name
+        let Some((tab_id, space_id)) = name
             .zip(topic)
             .and_then(|(name, topic)| prompt_surface_markers(name, topic))
         else {
             return Ok(false);
         };
-        let (tab_id, workspace_id) = (tab_id.to_owned(), workspace_id.to_owned());
-        tokio::task::spawn_blocking(move || crate::route_is_test_run(&workspace_id, &tab_id))
+        let (tab_id, space_id) = (tab_id.to_owned(), space_id.to_owned());
+        tokio::task::spawn_blocking(move || crate::route_is_test_run(&space_id, &tab_id))
             .await
             .map_err(chat_error)?
             .map_err(chat_error)
@@ -461,10 +461,10 @@ impl Discord {
         let deletion = deletion.clone();
         tokio::task::spawn_blocking(move || match deletion {
             GuildDeletion::Channel(channel) => {
-                let Some(workspace_id) = crate::resolve_owner_deleted_workspace(&channel) else {
+                let Some(space_id) = crate::resolve_owner_deleted_workspace(&channel) else {
                     return Ok(false);
                 };
-                crate::route_is_test_run(&workspace_id, "")
+                crate::route_is_test_run(&space_id, "")
             }
             GuildDeletion::Thread { id } => {
                 let Some((tab_id, _)) = crate::resolve_owner_deleted_tab(id) else {
@@ -476,7 +476,7 @@ impl Discord {
                 else {
                     return Ok(false);
                 };
-                crate::route_is_test_run(&tab.workspace_id, &tab_id)
+                crate::route_is_test_run(&tab.space_id, &tab_id)
             }
         })
         .await
@@ -613,7 +613,7 @@ impl Chat for Discord {
         let guard = self.topology_cache.lock().await;
         let found = guard
             .as_ref()
-            .and_then(|(channels, _)| workspace_channel_id(channels, &route.workspace_id));
+            .and_then(|(channels, _)| workspace_channel_id(channels, &route.space_id));
         drop(guard);
         let workspace_channel = found.ok_or_else(|| {
             ChatError::from(
@@ -737,10 +737,7 @@ impl Chat for Discord {
         let mut guard = self.topology_cache.lock().await;
         let (channels, active_threads) = reconcile_topology_cache(&mut guard, fetched);
         let result = match closure {
-            TopologyClosure::Tab {
-                workspace_id,
-                tab_id,
-            } => {
+            TopologyClosure::Tab { space_id, tab_id } => {
                 let mut archived_cache: HashMap<
                     Id<ChannelMarker>,
                     Vec<twilight_model::channel::Channel>,
@@ -750,18 +747,18 @@ impl Chat for Discord {
                     channels,
                     active_threads,
                     &mut archived_cache,
-                    workspace_id,
+                    space_id,
                     tab_id,
                     self.ignore_test_runs,
                 )
                 .await
             }
-            TopologyClosure::Workspace { workspace_id } => {
+            TopologyClosure::Space { space_id } => {
                 delete_workspace_channel(
                     &self.client,
                     channels,
                     active_threads,
-                    workspace_id,
+                    space_id,
                     self.ignore_test_runs,
                 )
                 .await
@@ -1075,10 +1072,10 @@ impl Chat for Discord {
         {
             return Ok(None);
         }
-        let Some((tab_id, workspace_id)) = prompt_surface_markers(thread_name, topic) else {
+        let Some((tab_id, space_id)) = prompt_surface_markers(thread_name, topic) else {
             return Ok(None);
         };
-        if !self.accepts_herdr_route(workspace_id, tab_id).await? {
+        if !self.accepts_herdr_route(space_id, tab_id).await? {
             return Ok(None);
         }
         Ok(Some(OwnerMessage {
@@ -1086,7 +1083,7 @@ impl Chat for Discord {
             message: posted.id,
             content: posted.content,
             tab_id: tab_id.to_owned(),
-            workspace_id: workspace_id.to_owned(),
+            space_id: space_id.to_owned(),
         }))
     }
 
@@ -1232,11 +1229,11 @@ fn prompt_surface_markers<'a, 'b>(
         .rsplit_once(" [")
         .and_then(|(_, suffix)| suffix.strip_suffix(']'))
         .filter(|value| !value.trim().is_empty())?;
-    let workspace_id = topic
+    let space_id = topic
         .strip_prefix("herdr workspace [")
         .and_then(|value| value.strip_suffix(']'))
         .filter(|value| !value.trim().is_empty())?;
-    Some((tab_id, workspace_id))
+    Some((tab_id, space_id))
 }
 
 #[cfg(test)]

@@ -4,9 +4,9 @@ use twilight_model::id::Id;
 use twilight_model::id::marker::{ChannelMarker, GuildMarker, UserMarker};
 
 use crate::{
-    ChatScope, HerdrTab, HerdrWorkspace, Renamed, TEST_RUN_PREFIX, format_thread_name,
-    resolve_owner_deleted_tab, resolve_owner_deleted_workspace, tab_list_result,
-    workspace_channel_name, workspace_list_result,
+    ChatScope, HerdrSpace, HerdrTab, Renamed, TEST_RUN_PREFIX, format_thread_name,
+    resolve_owner_deleted_tab, resolve_owner_deleted_workspace, space_list_result, tab_list_result,
+    workspace_channel_name,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,7 +18,7 @@ pub enum GuildRename {
     },
     Channel {
         id: Id<ChannelMarker>,
-        workspace_id: String,
+        space_id: String,
         name: String,
     },
 }
@@ -53,10 +53,10 @@ pub fn owned_rename(channel: Channel) -> Option<GuildRename> {
             name: channel.name?,
         });
     }
-    let workspace_id = resolve_owner_deleted_workspace(&channel)?;
+    let space_id = resolve_owner_deleted_workspace(&channel)?;
     Some(GuildRename::Channel {
         id: channel.id,
-        workspace_id,
+        space_id,
         name: channel.name?,
     })
 }
@@ -64,7 +64,7 @@ pub fn owned_rename(channel: Channel) -> Option<GuildRename> {
 #[must_use]
 pub fn herdr_rename(
     rename: &GuildRename,
-    workspaces: &[HerdrWorkspace],
+    workspaces: &[HerdrSpace],
     tabs: &[HerdrTab],
 ) -> Option<(Renamed, bool)> {
     match rename {
@@ -72,7 +72,7 @@ pub fn herdr_rename(
             let tab = tabs.iter().find(|tab| &tab.tab_id == tab_id)?;
             let workspace = workspaces
                 .iter()
-                .find(|workspace| workspace.workspace_id == tab.workspace_id)?;
+                .find(|workspace| workspace.space_id == tab.space_id)?;
             if format_thread_name(&tab.label, tab_id).is_ok_and(|bridge| &bridge == name) {
                 return None;
             }
@@ -89,20 +89,18 @@ pub fn herdr_rename(
                     || tab.label.starts_with(TEST_RUN_PREFIX),
             ))
         }
-        GuildRename::Channel {
-            workspace_id, name, ..
-        } => {
+        GuildRename::Channel { space_id, name, .. } => {
             let workspace = workspaces
                 .iter()
-                .find(|workspace| &workspace.workspace_id == workspace_id)?;
-            if workspace_channel_name(workspace_id, &workspace.label)
+                .find(|workspace| &workspace.space_id == space_id)?;
+            if workspace_channel_name(space_id, &workspace.label)
                 .is_ok_and(|bridge| &bridge == name)
             {
                 return None;
             }
             Some((
-                Renamed::Workspace {
-                    workspace_id: workspace_id.clone(),
+                Renamed::Space {
+                    space_id: space_id.clone(),
                     label: name.clone(),
                 },
                 workspace.label.starts_with(TEST_RUN_PREFIX),
@@ -137,11 +135,10 @@ pub async fn handle_guild_rename<F>(
 where
     F: FnOnce(Renamed) -> Result<(), String> + Send + 'static,
 {
-    let (workspaces, tabs) = tokio::task::spawn_blocking(|| {
-        Ok::<_, String>((workspace_list_result()?, tab_list_result()?))
-    })
-    .await
-    .map_err(|error| error.to_string())??;
+    let (workspaces, tabs) =
+        tokio::task::spawn_blocking(|| Ok::<_, String>((space_list_result()?, tab_list_result()?)))
+            .await
+            .map_err(|error| error.to_string())??;
     let Some((renamed, test_run)) = herdr_rename(&rename, &workspaces, &tabs) else {
         return Ok(());
     };
@@ -176,7 +173,7 @@ mod tests {
     use twilight_model::id::Id;
 
     use super::{GuildRename, herdr_rename, owner_renamed};
-    use crate::{HerdrTab, HerdrWorkspace, Renamed};
+    use crate::{HerdrSpace, HerdrTab, Renamed};
 
     const OWNER: u64 = 100_000_000_000_000_001;
     const THREAD: u64 = 9_201;
@@ -192,7 +189,7 @@ mod tests {
     fn channel(name: &str) -> GuildRename {
         GuildRename::Channel {
             id: Id::new(9_200),
-            workspace_id: "w1F9".to_owned(),
+            space_id: "w1F9".to_owned(),
             name: name.to_owned(),
         }
     }
@@ -209,13 +206,13 @@ mod tests {
 
     #[test]
     fn owner_names_become_herdr_labels_and_bridge_names_are_ignored() {
-        let workspaces = [HerdrWorkspace {
-            workspace_id: "w1F9".to_owned(),
+        let workspaces = [HerdrSpace {
+            space_id: "w1F9".to_owned(),
             label: "testrun-owner-409426260".to_owned(),
         }];
         let tabs = [HerdrTab {
             tab_id: "w1F9:t1".to_owned(),
-            workspace_id: "w1F9".to_owned(),
+            space_id: "w1F9".to_owned(),
             label: "testrun-tab-409426260".to_owned(),
         }];
         let cases = [
@@ -238,8 +235,8 @@ mod tests {
                 "a workspace channel name",
                 channel("testrun-chan-409426260"),
                 Some((
-                    Renamed::Workspace {
-                        workspace_id: "w1F9".to_owned(),
+                    Renamed::Space {
+                        space_id: "w1F9".to_owned(),
                         label: "testrun-chan-409426260".to_owned(),
                     },
                     true,

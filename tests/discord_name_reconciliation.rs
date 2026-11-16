@@ -18,12 +18,12 @@ mod real_guild {
     use super::support::{Guild, channel, cleanup, guild};
     use herdr_connect_rs::{
         Chat, ChatScope, Discord, GuildRename, Inbound, Renamed, TopologyCache, TopologyRoute,
-        format_thread_name, tab_list_result, tab_rename, workspace_channel_name,
-        workspace_list_result, workspace_rename,
+        format_thread_name, space_list_result, tab_list_result, tab_rename, workspace_channel_name,
+        workspace_rename,
     };
 
     struct Fixture {
-        workspace_id: String,
+        space_id: String,
         tab_id: String,
         pane_id: String,
         dir: std::path::PathBuf,
@@ -65,7 +65,7 @@ mod real_guild {
                 .ok_or_else(|| format!("herdr workspace create result missing {pointer}"))
         };
         let fixture = Fixture {
-            workspace_id: text("/result/workspace/workspace_id")?,
+            space_id: text("/result/workspace/workspace_id")?,
             tab_id: text("/result/tab/tab_id")?,
             pane_id: text("/result/root_pane/pane_id")?,
             dir,
@@ -75,13 +75,12 @@ mod real_guild {
     }
 
     fn remove_fixture(fixture: &Fixture) -> Result<(), String> {
-        if !workspace_list_result()?.iter().any(|workspace| {
-            workspace.workspace_id == fixture.workspace_id
-                && workspace.label.starts_with("testrun-")
+        if !space_list_result()?.iter().any(|workspace| {
+            workspace.space_id == fixture.space_id && workspace.label.starts_with("testrun-")
         }) {
             return Err("refused to close a non-testrun workspace".to_owned());
         }
-        let closed = herdr(&["workspace", "close", &fixture.workspace_id]).map(drop);
+        let closed = herdr(&["workspace", "close", &fixture.space_id]).map(drop);
         let removed = std::fs::remove_dir_all(&fixture.dir).map_err(|error| error.to_string());
         closed.and(removed)
     }
@@ -143,10 +142,10 @@ mod real_guild {
 
     fn route(fixture: &Fixture, label: &str, tab_label: &str) -> Result<TopologyRoute, String> {
         Ok(TopologyRoute {
-            workspace_id: fixture.workspace_id.clone(),
+            space_id: fixture.space_id.clone(),
             tab_id: fixture.tab_id.clone(),
             pane_id: fixture.pane_id.clone(),
-            channel_name: workspace_channel_name(&fixture.workspace_id, label)?,
+            channel_name: workspace_channel_name(&fixture.space_id, label)?,
             thread_name: format_thread_name(tab_label, &fixture.tab_id)?,
         })
     }
@@ -255,17 +254,16 @@ mod real_guild {
 
     async fn apply_owner_rename(
         chat: &Discord,
-        workspace_id: &str,
+        space_id: &str,
         tab_id: &str,
         rename: GuildRename,
     ) -> Result<(String, String), String> {
-        let (tab, workspace) = (tab_id.to_owned(), workspace_id.to_owned());
+        let (tab, workspace) = (tab_id.to_owned(), space_id.to_owned());
         chat.handle_rename(rename, move |renamed| match renamed {
             Renamed::Tab { tab_id, label } if tab_id == tab => tab_rename(&tab_id, &label),
-            Renamed::Workspace {
-                workspace_id,
-                label,
-            } if workspace_id == workspace => workspace_rename(&workspace_id, &label),
+            Renamed::Space { space_id, label } if space_id == workspace => {
+                workspace_rename(&space_id, &label)
+            }
             other => Err(format!(
                 "refused Herdr rename outside the fixture: {other:?}"
             )),
@@ -276,9 +274,9 @@ mod real_guild {
             .into_iter()
             .find(|tab| tab.tab_id == tab_id)
             .ok_or("fixture tab disappeared")?;
-        let workspace = workspace_list_result()?
+        let workspace = space_list_result()?
             .into_iter()
-            .find(|workspace| workspace.workspace_id == workspace_id)
+            .find(|workspace| workspace.space_id == space_id)
             .ok_or("fixture workspace disappeared")?;
         Ok((workspace.label, tab.label))
     }
@@ -292,7 +290,7 @@ mod real_guild {
             "tab",
             "create",
             "--workspace",
-            &fixture.workspace_id,
+            &fixture.space_id,
             "--cwd",
             fixture.dir.to_str().ok_or("cwd is not UTF-8")?,
             "--label",
@@ -307,9 +305,9 @@ mod real_guild {
         };
         let tab_id = text("/result/tab/tab_id")?;
         Ok(TopologyRoute {
-            workspace_id: fixture.workspace_id.clone(),
+            space_id: fixture.space_id.clone(),
             pane_id: text("/result/root_pane/pane_id")?,
-            channel_name: workspace_channel_name(&fixture.workspace_id, label)?,
+            channel_name: workspace_channel_name(&fixture.space_id, label)?,
             thread_name: format_thread_name(tab_label, &tab_id)?,
             tab_id,
         })
@@ -373,7 +371,7 @@ mod real_guild {
         creator: &Discord,
         owner: &Discord,
         events: &mut UnboundedReceiver<Seen>,
-        workspace_id: &str,
+        space_id: &str,
         case: Case,
     ) -> Result<(), String> {
         rename_as_owner(
@@ -384,7 +382,7 @@ mod real_guild {
         )
         .await?;
         let rename = next_rename(events, &case.renamed_to).await?;
-        let labels = apply_owner_rename(owner, workspace_id, &case.tab_id, rename).await?;
+        let labels = apply_owner_rename(owner, space_id, &case.tab_id, rename).await?;
         println!(
             "real discord rename {}: renamed_to={} herdr_labels={labels:?}",
             case.name, case.renamed_to
@@ -399,7 +397,7 @@ mod real_guild {
             .topology_changed()
             .await
             .map_err(|error| error.to_string())?;
-        let channel_name = workspace_channel_name(workspace_id, &labels.0)?;
+        let channel_name = workspace_channel_name(space_id, &labels.0)?;
         let thread_name = format_thread_name(&labels.1, &case.tab_id)?;
         wait_for_names(guild, case.thread, &channel_name, &thread_name).await?;
         println!(
@@ -409,7 +407,7 @@ mod real_guild {
         let renamed_back = thread_name != case.renamed_to;
         if case.target == case.thread && renamed_back {
             let rename = next_rename(events, &thread_name).await?;
-            let echoed = apply_owner_rename(owner, workspace_id, &case.tab_id, rename).await?;
+            let echoed = apply_owner_rename(owner, space_id, &case.tab_id, rename).await?;
             println!("real discord rename bridge echo: herdr_labels={echoed:?}");
             if echoed != labels {
                 return Err(format!("bridge rename back changed Herdr to {echoed:?}"));
@@ -485,7 +483,7 @@ mod real_guild {
                     &creator,
                     &owner,
                     &mut events,
-                    &fixture.workspace_id,
+                    &fixture.space_id,
                     case,
                 )
                 .await?;
@@ -527,7 +525,7 @@ mod real_guild {
                     .map_err(|error| error.to_string())?;
                 let renamed_label = format!("testrun-Renamed Name {n}");
                 let renamed_tab = format!("testrun-second-{n}");
-                herdr(&["workspace", "rename", &fixture.workspace_id, &renamed_label])?;
+                herdr(&["workspace", "rename", &fixture.space_id, &renamed_label])?;
                 herdr(&["tab", "rename", &fixture.tab_id, &renamed_tab])?;
                 chat.topology_changed()
                     .await
@@ -560,7 +558,7 @@ mod real_guild {
                 guild
                     .client
                     .update_channel(stale)
-                    .topic(&format!("herdr workspace [{}]", fixture.workspace_id))
+                    .topic(&format!("herdr workspace [{}]", fixture.space_id))
                     .await
                     .map_err(|error| error.to_string())?;
                 let stale_route = TopologyRoute {
@@ -582,9 +580,9 @@ mod real_guild {
                 restarted
                     .startup_sweep(vec![Ok(route(&fixture, &label, &tab)?)], || {
                         Ok((
-                            workspace_list_result()?
+                            space_list_result()?
                                 .into_iter()
-                                .map(|workspace| workspace.workspace_id)
+                                .map(|workspace| workspace.space_id)
                                 .collect(),
                             tab_list_result()?
                                 .into_iter()

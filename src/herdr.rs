@@ -201,7 +201,8 @@ pub fn agent_read_detection(target: &str) -> Result<String, String> {
 #[derive(Debug, PartialEq, Eq, Clone, Deserialize)]
 pub struct HerdrTab {
     pub tab_id: String,
-    pub workspace_id: String,
+    #[serde(rename = "workspace_id")]
+    pub space_id: String,
     pub label: String,
 }
 
@@ -314,7 +315,8 @@ pub struct AgentSnapshot {
     pub terminal_id: String,
     pub agent_status: String,
     pub tab_id: String,
-    pub workspace_id: String,
+    #[serde(rename = "workspace_id")]
+    pub space_id: String,
     pub pane_id: String,
     pub cwd: Option<String>,
     #[serde(alias = "agent_session")]
@@ -338,12 +340,13 @@ pub fn list_agents() -> Result<Vec<AgentSnapshot>, String> {
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Deserialize)]
-pub struct HerdrWorkspace {
-    pub workspace_id: String,
+pub struct HerdrSpace {
+    #[serde(rename = "workspace_id")]
+    pub space_id: String,
     pub label: String,
 }
 
-pub fn workspace_list_result() -> Result<Vec<HerdrWorkspace>, String> {
+pub fn space_list_result() -> Result<Vec<HerdrSpace>, String> {
     let value: Value =
         serde_json::from_str(&request_rpc_result("workspace.list")?).map_err(|e| e.to_string())?;
     value
@@ -351,13 +354,13 @@ pub fn workspace_list_result() -> Result<Vec<HerdrWorkspace>, String> {
         .and_then(Value::as_array)
         .ok_or_else(|| "workspace.list response did not contain workspaces".to_owned())?
         .iter()
-        .map(|workspace| HerdrWorkspace::deserialize(workspace).map_err(|error| error.to_string()))
+        .map(|workspace| HerdrSpace::deserialize(workspace).map_err(|error| error.to_string()))
         .collect()
 }
 
-pub fn route_is_test_run(workspace_id: &str, tab_id: &str) -> Result<bool, String> {
-    if workspace_list_result()?.iter().any(|workspace| {
-        workspace.workspace_id == workspace_id && workspace.label.starts_with(TEST_RUN_PREFIX)
+pub fn route_is_test_run(space_id: &str, tab_id: &str) -> Result<bool, String> {
+    if space_list_result()?.iter().any(|workspace| {
+        workspace.space_id == space_id && workspace.label.starts_with(TEST_RUN_PREFIX)
     }) {
         return Ok(true);
     }
@@ -369,12 +372,12 @@ pub fn route_is_test_run(workspace_id: &str, tab_id: &str) -> Result<bool, Strin
 pub fn retain_mirrored(
     agents: &mut Vec<AgentSnapshot>,
     tabs: &mut Vec<HerdrTab>,
-    workspaces: &[HerdrWorkspace],
+    workspaces: &[HerdrSpace],
 ) {
     let open: HashSet<&str> = workspaces
         .iter()
         .filter(|workspace| !workspace.label.starts_with(TEST_RUN_PREFIX))
-        .map(|workspace| workspace.workspace_id.as_str())
+        .map(|workspace| workspace.space_id.as_str())
         .collect();
     let test_run_tabs: HashSet<String> = tabs
         .iter()
@@ -382,26 +385,23 @@ pub fn retain_mirrored(
         .map(|tab| tab.tab_id.clone())
         .collect();
     agents.retain(|agent| {
-        open.contains(agent.workspace_id.as_str()) && !test_run_tabs.contains(&agent.tab_id)
+        open.contains(agent.space_id.as_str()) && !test_run_tabs.contains(&agent.tab_id)
     });
-    tabs.retain(|tab| {
-        open.contains(tab.workspace_id.as_str()) && !test_run_tabs.contains(&tab.tab_id)
-    });
+    tabs.retain(|tab| open.contains(tab.space_id.as_str()) && !test_run_tabs.contains(&tab.tab_id));
 }
 
 pub fn retain_test_runs(
     agents: &mut Vec<AgentSnapshot>,
     tabs: &mut Vec<HerdrTab>,
-    workspaces: &[HerdrWorkspace],
+    workspaces: &[HerdrSpace],
 ) {
     let test_workspaces = workspaces
         .iter()
         .filter(|workspace| workspace.label.starts_with(TEST_RUN_PREFIX))
-        .map(|workspace| workspace.workspace_id.as_str())
+        .map(|workspace| workspace.space_id.as_str())
         .collect::<HashSet<_>>();
     tabs.retain(|tab| {
-        test_workspaces.contains(tab.workspace_id.as_str())
-            || tab.label.starts_with(TEST_RUN_PREFIX)
+        test_workspaces.contains(tab.space_id.as_str()) || tab.label.starts_with(TEST_RUN_PREFIX)
     });
     let test_tabs = tabs
         .iter()
@@ -413,7 +413,7 @@ pub fn retain_test_runs(
 pub fn list_mirrored() -> Result<(Vec<AgentSnapshot>, Vec<HerdrTab>), String> {
     let mut agents = list_agents()?;
     let mut tabs = tab_list_result()?;
-    retain_mirrored(&mut agents, &mut tabs, &workspace_list_result()?);
+    retain_mirrored(&mut agents, &mut tabs, &space_list_result()?);
     Ok((agents, tabs))
 }
 
@@ -668,7 +668,7 @@ mod tests {
             terminal_id: format!("{tab_id}:terminal"),
             agent_status: "idle".to_owned(),
             tab_id: tab_id.to_owned(),
-            workspace_id: "w-1".to_owned(),
+            space_id: "w-1".to_owned(),
             pane_id: format!("{tab_id}:pane"),
             cwd: Some("/tmp/work".to_owned()),
             session: session.then(|| AgentSession {
@@ -681,7 +681,7 @@ mod tests {
     fn tab(tab_id: &str, label: &str) -> HerdrTab {
         HerdrTab {
             tab_id: tab_id.to_owned(),
-            workspace_id: "w-1".to_owned(),
+            space_id: "w-1".to_owned(),
             label: label.to_owned(),
         }
     }
