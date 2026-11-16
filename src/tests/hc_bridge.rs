@@ -111,7 +111,7 @@ impl Drop for Brokers {
     }
 }
 
-fn herdr_app(command: &str, params: &Value) -> Result<Value, String> {
+pub(super) fn herdr_app(command: &str, params: &Value) -> Result<Value, String> {
     if std::env::var_os("HERDR_APP_HOME").is_none() {
         return Err(
             "HERDR_APP_HOME is unset: point it at the home of a running herdr-app window".into(),
@@ -559,7 +559,7 @@ async fn exercise_unnamed(
     close_and_observe(&mut bridge, guild, slack_chat, fixture).await
 }
 
-async fn codex_ready(terminal: &str) -> Result<(), String> {
+pub(super) async fn codex_ready(terminal: &str) -> Result<(), String> {
     let deadline = Instant::now() + STEP;
     loop {
         let screen = hc(&["read", terminal])?;

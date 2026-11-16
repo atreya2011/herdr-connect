@@ -2333,8 +2333,8 @@ mod tests {
         terminal_prompt_baseline_is_current, unique_existing_path,
     };
     use herdr_connect_rs::{
-        AgentSession, AgentSnapshot, Chat, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, VENDOR_CLAUDE,
-        VENDOR_CODEX, fetch_topology_lists, list_agents, read_claude_incremental,
+        AgentSession, AgentSnapshot, Chat, SESSION_LABEL, STATUS_DONE, STATUS_IDLE, STATUS_WORKING,
+        VENDOR_CLAUDE, VENDOR_CODEX, fetch_topology_lists, list_agents, read_claude_incremental,
         read_codex_incremental, space_list_result, submit_owner_prompt, subscribe_herdr_events,
         sync_route, tab_list_result, transition_card_nonce,
     };
@@ -3009,69 +3009,116 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn create_tab(label: &str, space_id: &str, cwd: &str) -> Result<Tab, String> {
-        create_tab_with_env(label, space_id, cwd, &passthrough_env_args())
-    }
-
-    #[cfg(unix)]
-    fn create_isolated_tab(label: &str, cwd: &str, env_args: &[String]) -> Result<Tab, String> {
-        let workspace = create_workspace_with_env(label, cwd, env_args)?;
-        if let Err(error) = herdr_json(&["tab", "rename", &workspace.tab_id, label]) {
-            close_workspace(&workspace.id);
-            return Err(error);
+    fn claude_argv(env_args: &[String], settings: Option<&str>) -> Result<Value, String> {
+        let home = std::env::var("HOME").map_err(|_| "HOME is unset".to_owned())?;
+        let mut argv = vec![json!("env")];
+        argv.extend(env_args.iter().map(|arg| json!(arg)));
+        argv.extend([
+            json!(Path::new(&home).join(".local/bin/claude")),
+            json!("--model"),
+            json!("haiku"),
+        ]);
+        if let Some(settings) = settings {
+            argv.extend([json!("--settings"), json!(settings)]);
         }
-        Ok(Tab {
-            tab_id: workspace.tab_id,
-            pane_id: workspace.pane_id,
-        })
+        Ok(Value::Array(argv))
     }
 
     #[cfg(unix)]
-    fn create_tab_with_env(
+    fn session_start_hook() -> Result<Value, String> {
+        let hook = format!(
+            "{} session --vendor claude",
+            activity_binary_path()?.display()
+        );
+        Ok(json!([{"hooks": [{"type": "command", "command": hook}]}]))
+    }
+
+    #[cfg(unix)]
+    fn session_settings() -> Result<String, String> {
+        Ok(json!({"hooks": {"SessionStart": session_start_hook()?}}).to_string())
+    }
+
+    #[cfg(unix)]
+    fn session_claude_argv() -> Result<Value, String> {
+        claude_argv(&passthrough_env_args(), Some(&session_settings()?))
+    }
+
+    #[cfg(unix)]
+    fn created_id(created: &Value, key: &str) -> Result<String, String> {
+        created
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("herdr-app returned no {key}: {created}"))
+    }
+
+    #[cfg(unix)]
+    fn create_tab(label: &str, space_id: &str, cwd: &str) -> Result<Tab, String> {
+        create_agent_tab(label, space_id, cwd, &session_claude_argv()?)
+    }
+
+    #[cfg(unix)]
+    fn create_agent_tab(
         label: &str,
         space_id: &str,
         cwd: &str,
-        env_args: &[String],
+        argv: &Value,
     ) -> Result<Tab, String> {
         if !space_list_result()?.iter().any(|workspace| {
             workspace.space_id == space_id && workspace.label.starts_with("testrun-")
         }) {
-            return create_isolated_tab(label, cwd, env_args);
+            return Err("test tabs are created only in a testrun space".to_owned());
         }
-        let mut args = vec![
-            "tab",
-            "create",
-            "--workspace",
-            space_id,
-            "--cwd",
-            cwd,
-            "--label",
-            label,
-            "--no-focus",
-        ];
-        for env_arg in env_args {
-            args.push("--env");
-            args.push(env_arg);
+        let created = hc_bridge::herdr_app(
+            "tab.new",
+            &json!({"space": space_id, "name": label, "folder": cwd, "argv": argv, "focus": false}),
+        )?;
+        Ok(Tab {
+            tab_id: created_id(&created, "tab")?,
+            pane_id: created_id(&created, "terminal")?,
+        })
+    }
+
+    #[cfg(unix)]
+    fn labeled_terminals(label: &str, id: &str) -> Result<Vec<Value>, String> {
+        hc_bridge::hc(&["ls", "--all", "--label", &format!("{label}={id}")])?
+            .get("terminals")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| "hc ls returned no terminals".to_owned())
+    }
+
+    #[cfg(unix)]
+    fn remove_finished_terminals(label: &str, id: &str) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let owned = labeled_terminals(label, id)?;
+            if owned.is_empty() {
+                return Ok(());
+            }
+            for terminal in &owned {
+                let address = terminal
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if terminal.get("state").and_then(Value::as_str) == Some("finished") {
+                    hc_bridge::hc(&["rm", address])?;
+                } else if Instant::now() > deadline {
+                    return Err(format!("hc terminal {address} did not finish"));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
         }
-        let created = herdr_json(&args)?;
-        let tab_id = created["result"]["tab"]["tab_id"]
-            .as_str()
-            .ok_or("herdr tab create result missing tab_id")?
-            .to_owned();
-        let pane_id = created["result"]["root_pane"]["pane_id"]
-            .as_str()
-            .ok_or("herdr tab create result missing pane_id")?
-            .to_owned();
-        Ok(Tab { tab_id, pane_id })
     }
 
     #[cfg(unix)]
     fn close_tab(tab_id: &str) {
-        let tabs = tab_list_result().expect("tab.list succeeds for fixture cleanup");
+        let tabs = tab_list_result().expect("the hc layout lists tabs for fixture cleanup");
         let Some(tab) = tabs.iter().find(|tab| tab.tab_id == tab_id) else {
             return;
         };
-        let workspaces = space_list_result().expect("workspace.list succeeds for fixture cleanup");
+        let workspaces =
+            space_list_result().expect("the hc layout lists spaces for fixture cleanup");
         if !workspaces.iter().any(|workspace| {
             workspace.space_id == tab.space_id && workspace.label.starts_with("testrun-")
         }) {
@@ -3083,12 +3130,11 @@ mod tests {
             .count()
             == 1
         {
-            close_workspace(&tab.space_id);
+            close_workspace(tab.space_id.as_str());
             return;
         }
-        let _ = Command::new("herdr")
-            .args(["tab", "close", tab_id])
-            .output();
+        let _ = herdr_connect_rs::tab_close(tab_id);
+        let _ = remove_finished_terminals("herdr.tab", tab_id);
     }
 
     #[cfg(unix)]
@@ -3113,33 +3159,6 @@ mod tests {
             }
         }
         Ok(())
-    }
-
-    #[cfg(unix)]
-    fn report_agent_state(pane_id: &str, state: &str) -> Result<(), String> {
-        let args = [
-            "pane",
-            "report-agent",
-            pane_id,
-            "--source",
-            "herdr:claude",
-            "--agent",
-            SUBSCRIBE_LABEL,
-            "--state",
-            state,
-        ];
-        let output = Command::new("herdr")
-            .args(args)
-            .output()
-            .map_err(|error| format!("herdr {args:?} spawn failed: {error}"))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "herdr {args:?} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ))
-        }
     }
 
     #[cfg(unix)]
@@ -3175,61 +3194,112 @@ mod tests {
 
     #[cfg(unix)]
     fn create_workspace(label: &str, cwd: &str) -> Result<Workspace, String> {
-        let workspace = create_workspace_with_env(label, cwd, &passthrough_env_args())?;
-        let output = Command::new("herdr")
-            .args(["tab", "rename", &workspace.tab_id, label])
-            .output()
-            .map_err(|error| format!("herdr tab rename spawn failed: {error}"))?;
-        if !output.status.success() {
-            close_workspace(&workspace.id);
-            return Err(format!(
-                "herdr tab rename failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        Ok(workspace)
+        create_agent_workspace(label, cwd, &session_claude_argv()?)
     }
 
     #[cfg(unix)]
-    fn create_workspace_with_env(
-        label: &str,
-        cwd: &str,
-        env_args: &[String],
-    ) -> Result<Workspace, String> {
+    fn send_and_wait(pane_id: &str, text: &str) -> Result<(), String> {
+        hc_bridge::hc(&["send", "--wait", "--timeout", "120", pane_id, text]).map(drop)
+    }
+
+    #[cfg(unix)]
+    fn create_session_less_workspace(label: &str, cwd: &str) -> Result<Workspace, String> {
+        create_agent_workspace(label, cwd, &claude_argv(&passthrough_env_args(), None)?)
+    }
+
+    #[cfg(unix)]
+    fn create_agent_workspace(label: &str, cwd: &str, argv: &Value) -> Result<Workspace, String> {
         if !label.starts_with("testrun-") {
             return Err("test workspace label must start with testrun-".to_owned());
         }
-        let mut args = vec![
-            "workspace",
-            "create",
-            "--cwd",
-            cwd,
-            "--label",
-            label,
-            "--no-focus",
-        ];
-        for env_arg in env_args {
-            args.push("--env");
-            args.push(env_arg);
-        }
-        let created = herdr_json(&args)?;
-        let space_id = created["result"]["workspace"]["workspace_id"]
-            .as_str()
-            .ok_or("herdr workspace create result missing workspace_id")?
-            .to_owned();
-        let tab_id = created["result"]["tab"]["tab_id"]
-            .as_str()
-            .ok_or("herdr workspace create result missing tab_id")?
-            .to_owned();
-        let pane_id = created["result"]["root_pane"]["pane_id"]
-            .as_str()
-            .ok_or("herdr workspace create result missing pane_id")?
-            .to_owned();
+        let created = hc_bridge::herdr_app(
+            "space.new",
+            &json!({"name": label, "folder": cwd, "tab": label, "argv": argv, "focus": false}),
+        )?;
         Ok(Workspace {
-            id: space_id,
-            tab_id,
-            pane_id,
+            id: created_id(&created, "space")?,
+            tab_id: created_id(&created, "tab")?,
+            pane_id: created_id(&created, "terminal")?,
         })
+    }
+
+    #[cfg(unix)]
+    fn agent_argv(kind: &str, env_args: &[String]) -> Result<Value, String> {
+        match kind {
+            "claude" => claude_argv(env_args, Some(&session_settings()?)),
+            "codex" => {
+                let mut argv = vec![json!("env")];
+                argv.extend(env_args.iter().map(|arg| json!(arg)));
+                argv.extend(
+                    [
+                        "codex",
+                        "--no-daemon",
+                        "-c",
+                        "check_for_update_on_startup=false",
+                        "--model",
+                        "gpt-6-luna",
+                    ]
+                    .map(|arg| json!(arg)),
+                );
+                Ok(Value::Array(argv))
+            }
+            other => Err(format!("unsupported agent kind: {other}")),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn create_space_tab(label: &str, kind: &str, cwd: &str) -> Result<Tab, String> {
+        create_space_tab_with_env(label, kind, cwd, &passthrough_env_args()).await
+    }
+
+    #[cfg(unix)]
+    async fn create_space_tab_with_env(
+        label: &str,
+        kind: &str,
+        cwd: &str,
+        env_args: &[String],
+    ) -> Result<Tab, String> {
+        create_ready_space(label, kind, cwd, &agent_argv(kind, env_args)?).await
+    }
+
+    #[cfg(unix)]
+    async fn create_ready_space(
+        label: &str,
+        kind: &str,
+        cwd: &str,
+        argv: &Value,
+    ) -> Result<Tab, String> {
+        let workspace = create_agent_workspace(label, cwd, argv)?;
+        let ready = match kind {
+            "codex" => hc_bridge::codex_ready(&workspace.pane_id)
+                .await
+                .and_then(|()| {
+                    poll_snapshot(&workspace.pane_id, Duration::from_secs(30), |snapshot| {
+                        snapshot.agent_status == STATUS_IDLE
+                    })
+                })
+                .and_then(|snapshot| {
+                    if snapshot.agent_status == STATUS_IDLE {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "hc never reported Codex in {} as idle: {snapshot:?}",
+                            workspace.pane_id
+                        ))
+                    }
+                }),
+            _ => wait_for_idle_session(&workspace.pane_id).map(drop),
+        };
+        match ready {
+            Ok(()) => Ok(Tab {
+                tab_id: workspace.tab_id,
+                pane_id: workspace.pane_id,
+            }),
+            Err(error) => {
+                close_workspace(&workspace.id);
+                Err(error)
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -3260,16 +3330,42 @@ mod tests {
         {
             return Err("refused to close a non-testrun workspace".to_owned());
         }
-        let closed = herdr_json(&["workspace", "close", &workspace.id]).map(drop);
+        let closed = herdr_connect_rs::space_close(&workspace.id)
+            .and_then(|()| remove_finished_terminals("herdr.space", &workspace.id));
         let removed = fs::remove_dir_all(cwd).map_err(|error| error.to_string());
         closed.and(removed)
     }
 
     #[cfg(unix)]
     fn close_workspace(space_id: &str) {
-        let _ = Command::new("herdr")
-            .args(["workspace", "close", space_id])
-            .output();
+        let testrun = space_list_result().is_ok_and(|spaces| {
+            spaces
+                .iter()
+                .any(|space| space.space_id == space_id && space.label.starts_with("testrun-"))
+        });
+        if testrun {
+            let _ = herdr_connect_rs::space_close(space_id);
+        }
+        let _ = remove_finished_terminals("herdr.space", space_id);
+    }
+
+    #[cfg(unix)]
+    fn wait_for_idle_session(pane_id: &str) -> Result<AgentSnapshot, String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Ok(snapshot) = snapshot_for_pane(pane_id)
+                && snapshot.session.is_some()
+                && snapshot.agent_status == "idle"
+            {
+                return Ok(snapshot);
+            }
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "terminal {pane_id} never showed an idle Claude session"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
 
     #[cfg(unix)]
@@ -3285,7 +3381,7 @@ mod tests {
         list_agents()?
             .into_iter()
             .find(|agent| agent.terminal_id == pane_id)
-            .ok_or_else(|| format!("agent.list has no entry for pane {pane_id}"))
+            .ok_or_else(|| format!("terminal.list has no entry for terminal {pane_id}"))
     }
 
     #[cfg(unix)]
@@ -3328,7 +3424,7 @@ mod tests {
         tab_list_result()?
             .into_iter()
             .find(|candidate| candidate.tab_id == tab_id)
-            .ok_or_else(|| format!("tab.list has no entry for {tab_id}"))
+            .ok_or_else(|| format!("the hc layout has no tab {tab_id}"))
     }
 
     #[cfg(unix)]
@@ -3358,35 +3454,33 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn subscribe_tab_fixture() -> Result<(Tab, PathBuf), String> {
-        let space_id = std::env::var("HERDR_WORKSPACE_ID").map_err(|_| {
-            "HERDR_WORKSPACE_ID is set by the real Herdr pane environment".to_owned()
-        })?;
-        let home = std::env::var("HOME")
-            .map(PathBuf::from)
-            .map_err(|_| "HOME is set by the real Herdr pane environment".to_owned())?;
-        let cwd_dir = claude_testrun_dir(&home);
-        clear_directory_contents(&cwd_dir)?;
-        let cwd = cwd_dir
-            .to_str()
-            .ok_or_else(|| "temp cwd is valid UTF-8".to_owned())?;
-        create_tab(SUBSCRIBE_LABEL, &space_id, cwd).map(|tab| (tab, cwd_dir))
-    }
+    const SUBSCRIBE_PROMPT: &str =
+        "Write a 300-word story about a lighthouse keeper. Use no tools.";
 
     #[cfg(unix)]
     #[tokio::test]
     #[serial]
     async fn subscribe_ack_then_status_event_doorbells_list() {
         assert_eq!(
-            remaining_tabs(SUBSCRIBE_LABEL).expect("tab.list succeeds"),
+            remaining_tabs(SUBSCRIBE_LABEL).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
-        let (tab, cwd_dir) = subscribe_tab_fixture().expect("create testrun tab");
+        let home = std::env::var("HOME")
+            .map(PathBuf::from)
+            .expect("HOME is set");
+        let cwd_dir = claude_testrun_dir(&home);
+        clear_directory_contents(&cwd_dir).expect("clear the testrun cwd");
+        let tab = create_space_tab(
+            SUBSCRIBE_LABEL,
+            "claude",
+            cwd_dir.to_str().expect("temp cwd is valid UTF-8"),
+        )
+        .await
+        .expect("create testrun tab");
         let result = async {
-            report_agent_state(&tab.pane_id, "idle")?;
             let mut sub = subscribe_herdr_events().await?;
-            report_agent_state(&tab.pane_id, "working")?;
+            hc_bridge::hc(&["send", &tab.pane_id, SUBSCRIBE_PROMPT])?;
             let event = wait_for_event(
                 &mut sub,
                 &tab.pane_id,
@@ -3402,15 +3496,16 @@ mod tests {
             assert_eq!(snapshot.agent_status, "working");
             assert!(
                 snapshot.cwd.is_some() || snapshot.session.is_some(),
-                "doorbell agent.list must carry cwd or a reported session: {snapshot:?}"
+                "doorbell terminal.list must carry cwd or a reported session: {snapshot:?}"
             );
             Ok::<(), String>(())
         }
         .await;
+        cleanup_real_claude_session_dir(&home, &tab.pane_id);
         close_tab(&tab.tab_id);
         let _ = clear_directory_contents(&cwd_dir);
-        let tabs_left =
-            remaining_tabs(SUBSCRIBE_LABEL).expect("tab.list succeeds for the zero-leftover check");
+        let tabs_left = remaining_tabs(SUBSCRIBE_LABEL)
+            .expect("the hc layout lists tabs for the zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
     }
@@ -3453,48 +3548,10 @@ mod tests {
                                               `sleep 12 && echo beta`. Then say the word gamma.";
 
     #[cfg(unix)]
-    fn start_live_capture_agent(kind: &str, agent_name: &str, pane_id: &str) -> Result<(), String> {
-        let vendor_args: &[&str] = match kind {
-            "claude" => &["--model", "haiku"],
-            "codex" => &["--no-daemon", "--model", "gpt-5.6-luna"],
-            other => return Err(format!("unsupported live-capture test kind: {other}")),
-        };
-        let bound = Duration::from_secs(10);
-        let start = Instant::now();
-        loop {
-            let mut args: Vec<&str> = vec![
-                "agent",
-                "start",
-                agent_name,
-                "--kind",
-                kind,
-                "--pane",
-                pane_id,
-                "--timeout",
-                "60000",
-            ];
-            if !vendor_args.is_empty() {
-                args.push("--");
-                args.extend_from_slice(vendor_args);
-            }
-            match herdr_json(&args) {
-                Ok(_) => return Ok(()),
-                Err(error) if is_agent_pane_busy(&error) && start.elapsed() < bound => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    fn live_capture_tab_fixture(kind: &str) -> Result<(Tab, PathBuf), String> {
-        let space_id = std::env::var("HERDR_WORKSPACE_ID").map_err(|_| {
-            "HERDR_WORKSPACE_ID is set by the real Herdr pane environment".to_owned()
-        })?;
+    async fn live_capture_tab_fixture(kind: &str) -> Result<(Tab, PathBuf), String> {
         let home = std::env::var("HOME")
             .map(PathBuf::from)
-            .map_err(|_| "HOME is set by the real Herdr pane environment".to_owned())?;
+            .map_err(|_| "HOME is unset".to_owned())?;
         let label = format!("{LIVE_CAPTURE_LABEL}-{kind}");
         let cwd_dir = match kind {
             "codex" => codex_testrun_dir(&home),
@@ -3504,7 +3561,7 @@ mod tests {
         let cwd = cwd_dir
             .to_str()
             .ok_or_else(|| "temp cwd is valid UTF-8".to_owned())?;
-        let tab = create_tab(&label, &space_id, cwd)?;
+        let tab = create_space_tab(&label, kind, cwd).await?;
         Ok((tab, cwd_dir))
     }
 
@@ -3569,10 +3626,8 @@ mod tests {
     async fn live_capture_exercise(
         guild: &BlockedCaptureGuild,
         tab: &Tab,
-        agent_name: &str,
         kind: &str,
     ) -> Result<(), String> {
-        start_live_capture_agent(kind, agent_name, &tab.pane_id)?;
         let idle = snapshot_for_pane(&tab.pane_id)?;
         let terminal = idle.terminal_id.clone();
 
@@ -3698,7 +3753,7 @@ mod tests {
         );
         let label = format!("{LIVE_CAPTURE_LABEL}-{kind}");
         assert_eq!(
-            remaining_tabs(&label).expect("tab.list succeeds"),
+            remaining_tabs(&label).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
@@ -3706,16 +3761,12 @@ mod tests {
         let home = std::env::var("HOME")
             .map(PathBuf::from)
             .expect("HOME is set by the real Herdr pane environment");
-        let created = live_capture_tab_fixture(kind);
+        let created = live_capture_tab_fixture(kind).await;
         let (tab_id, cwd_dir, result, session_cleanup) = match created {
             Ok((tab, cwd_dir)) => {
-                let agent_name = format!(
-                    "live-{kind}-{}",
-                    agent_name_nonce().expect("system clock is after unix epoch")
-                );
                 let outcome = tokio::time::timeout(
                     Duration::from_secs(180),
-                    live_capture_exercise(&guild, &tab, &agent_name, kind),
+                    live_capture_exercise(&guild, &tab, kind),
                 )
                 .await
                 .unwrap_or_else(|_| Err(format!("{kind} live-capture exercise timed out")));
@@ -3762,7 +3813,7 @@ mod tests {
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left =
-            remaining_tabs(&label).expect("tab.list succeeds for the zero-leftover check");
+            remaining_tabs(&label).expect("the hc layout lists tabs for the zero-leftover check");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
         assert!(session_cleanup.is_ok(), "{session_cleanup:?}");
@@ -3831,7 +3882,6 @@ mod tests {
         tab: &Tab,
         agent_name: &str,
     ) -> Result<(), String> {
-        start_live_capture_agent("claude", agent_name, &tab.pane_id)?;
         let idle = snapshot_for_pane(&tab.pane_id)?;
         let terminal = idle.terminal_id.clone();
         let matching = matching_tab(&tab.tab_id)?;
@@ -3946,7 +3996,7 @@ mod tests {
         );
         let label = format!("{LIVE_CAPTURE_LABEL}-claude");
         assert_eq!(
-            remaining_tabs(&label).expect("tab.list succeeds"),
+            remaining_tabs(&label).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
@@ -3954,7 +4004,7 @@ mod tests {
         let home = std::env::var("HOME")
             .map(PathBuf::from)
             .expect("HOME is set by the real Herdr pane environment");
-        let created = live_capture_tab_fixture("claude");
+        let created = live_capture_tab_fixture("claude").await;
         let (tab_id, cwd_dir, result) = match created {
             Ok((tab, cwd_dir)) => {
                 let agent_name = format!(
@@ -3987,7 +4037,7 @@ mod tests {
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left =
-            remaining_tabs(&label).expect("tab.list succeeds for the zero-leftover check");
+            remaining_tabs(&label).expect("the hc layout lists tabs for the zero-leftover check");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
@@ -4003,7 +4053,6 @@ mod tests {
     #[derive(Clone, Copy)]
     struct TerminalPromptFixture<'a> {
         tab: &'a Tab,
-        agent_name: &'a str,
         vendor: &'static str,
         connection: &'a super::ChatConnection<Discord>,
         tabs: &'a [herdr_connect_rs::HerdrTab],
@@ -4038,7 +4087,6 @@ mod tests {
     ) -> Result<(), String> {
         let TerminalPromptFixture {
             tab,
-            agent_name,
             vendor,
             connection,
             tabs,
@@ -4047,11 +4095,9 @@ mod tests {
         let mut sub = subscribe_herdr_events().await?;
         let submit_task: tokio::task::JoinHandle<Result<(), String>> = match submission {
             TerminalPromptSubmission::Terminal => {
-                let agent_name = agent_name.to_owned();
+                let pane_id = tab.pane_id.clone();
                 let prompt = prompt.to_owned();
-                tokio::task::spawn_blocking(move || {
-                    prompt_claude_agent_and_wait(&agent_name, &prompt)
-                })
+                tokio::task::spawn_blocking(move || send_and_wait(&pane_id, &prompt))
             }
             TerminalPromptSubmission::Discord => {
                 let pane_id = tab.pane_id.clone();
@@ -4357,10 +4403,8 @@ mod tests {
     async fn terminal_origin_prompt_exercise(
         guild: &BlockedCaptureGuild,
         tab: &Tab,
-        agent_name: &str,
         vendor: &'static str,
     ) -> Result<(), String> {
-        start_live_capture_agent(vendor, agent_name, &tab.pane_id)?;
         let idle = snapshot_for_pane(&tab.pane_id)?;
         let terminal = idle.terminal_id.clone();
         let matching = matching_tab(&tab.tab_id)?;
@@ -4388,7 +4432,6 @@ mod tests {
         let nonce = agent_name_nonce()?;
         let fixture = TerminalPromptFixture {
             tab,
-            agent_name,
             vendor,
             connection: &connection,
             tabs,
@@ -4475,7 +4518,6 @@ mod tests {
     ) -> Result<(), String> {
         let TerminalPromptFixture {
             tab,
-            agent_name,
             vendor,
             connection,
             tabs,
@@ -4488,20 +4530,11 @@ mod tests {
             format!("Reply with exactly: terminal-origin-{vendor}-mid-turn-{nonce}");
         let mut sub = subscribe_herdr_events().await?;
         let pane_id = tab.pane_id.clone();
-        let name = agent_name.to_owned();
         let typed = mid_turn_prompt.clone();
         let typing_task = tokio::task::spawn_blocking(move || {
-            herdr_json(&["agent", "prompt", &name, LIVE_CAPTURE_FORCE_PROMPT])?;
-            herdr_json(&[
-                "pane",
-                "wait-output",
-                &pane_id,
-                "--match",
-                "Running…",
-                "--timeout",
-                "30000",
-            ])?;
-            herdr_json(&["agent", "prompt", &name, &typed]).map(drop)
+            hc_bridge::hc(&["send", &pane_id, LIVE_CAPTURE_FORCE_PROMPT])?;
+            wait_for_screen_text(&pane_id, "Running…", Duration::from_secs(30))?;
+            hc_bridge::hc(&["send", &pane_id, &typed]).map(drop)
         });
         wait_for_event(
             &mut sub,
@@ -4562,6 +4595,25 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn wait_for_screen_text(pane_id: &str, needle: &str, bound: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + bound;
+        loop {
+            let screen = hc_bridge::hc(&["read", pane_id])?;
+            if screen
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains(needle))
+            {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("terminal {pane_id} never showed {needle:?}"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[cfg(unix)]
     async fn run_terminal_origin_prompt_test(vendor: &'static str) {
         let Some(guild) = blocked_capture_guild() else {
             eprintln!("skipped: Discord real-guild environment is not configured");
@@ -4574,22 +4626,17 @@ mod tests {
         );
         let label = format!("{LIVE_CAPTURE_LABEL}-{vendor}");
         assert_eq!(
-            remaining_tabs(&label).expect("tab.list succeeds"),
+            remaining_tabs(&label).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
         let home = std::env::var("HOME")
             .map(PathBuf::from)
             .expect("HOME is set by the real Herdr pane environment");
-        let created = live_capture_tab_fixture(vendor);
+        let created = live_capture_tab_fixture(vendor).await;
         let (tab_id, cwd_dir, result, session_cleanup) = match created {
             Ok((tab, cwd_dir)) => {
-                let agent_name = format!(
-                    "toc-{}",
-                    agent_name_nonce().expect("system clock is after unix epoch")
-                );
-                let outcome =
-                    terminal_origin_prompt_exercise(&guild, &tab, &agent_name, vendor).await;
+                let outcome = terminal_origin_prompt_exercise(&guild, &tab, vendor).await;
                 let session_cleanup = match snapshot_for_pane(&tab.pane_id) {
                     Ok(snapshot) => snapshot.session.as_ref().map_or(Ok(()), |session| {
                         resolve_session_path(&home, &snapshot, session)
@@ -4598,7 +4645,7 @@ mod tests {
                                 fs::remove_file(path).map_err(|error| error.to_string())
                             })
                     }),
-                    Err(error) if error.contains("agent.list has no entry") => Ok(()),
+                    Err(error) if error.contains("terminal.list has no entry") => Ok(()),
                     Err(error) => Err(error),
                 };
                 (Some(tab.tab_id), Some(cwd_dir), outcome, session_cleanup)
@@ -4612,7 +4659,7 @@ mod tests {
             let _ = clear_directory_contents(&cwd_dir);
         }
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
-        let tabs_left = remaining_tabs(&label).expect("tab.list succeeds");
+        let tabs_left = remaining_tabs(&label).expect("the hc layout lists tabs");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
         assert!(session_cleanup.is_ok(), "{session_cleanup:?}");
@@ -4643,20 +4690,21 @@ mod tests {
         "Run the shell command `echo activity-check`. Then say the word done.";
 
     #[cfg(unix)]
-    fn activity_tab_fixture() -> Result<(Tab, PathBuf), String> {
-        let space_id = std::env::var("HERDR_WORKSPACE_ID").map_err(|_| {
-            "HERDR_WORKSPACE_ID is set by the real Herdr pane environment".to_owned()
-        })?;
+    async fn activity_tab_fixture(settings_path: &Path) -> Result<(Tab, PathBuf), String> {
         let home = std::env::var("HOME")
             .map(PathBuf::from)
-            .map_err(|_| "HOME is set by the real Herdr pane environment".to_owned())?;
+            .map_err(|_| "HOME is unset".to_owned())?;
         let label = format!("{ACTIVITY_LABEL}-claude");
         let cwd_dir = claude_testrun_dir(&home);
         clear_directory_contents(&cwd_dir)?;
         let cwd = cwd_dir
             .to_str()
             .ok_or_else(|| "temp cwd is valid UTF-8".to_owned())?;
-        let tab = create_tab(&label, &space_id, cwd)?;
+        let settings = settings_path
+            .to_str()
+            .ok_or_else(|| "settings path is valid UTF-8".to_owned())?;
+        let argv = claude_argv(&passthrough_env_args(), Some(settings))?;
+        let tab = create_ready_space(&label, "claude", cwd, &argv).await?;
         Ok((tab, cwd_dir))
     }
 
@@ -4699,7 +4747,8 @@ mod tests {
                             {"type": "command", "command": command, "async": true}
                         ]
                     }
-                ]
+                ],
+                "SessionStart": session_start_hook()?
             }
         });
         let path = std::env::temp_dir().join(format!(
@@ -4716,53 +4765,6 @@ mod tests {
         )
         .map_err(|error| error.to_string())?;
         Ok(path)
-    }
-
-    #[cfg(unix)]
-    fn start_claude_haiku_agent_with_settings(
-        name: &str,
-        pane_id: &str,
-        settings_path: &Path,
-    ) -> Result<(), String> {
-        herdr_json(&[
-            "pane",
-            "wait-output",
-            pane_id,
-            "--match",
-            "╰─",
-            "--timeout",
-            "15000",
-        ])?;
-        let settings_arg = settings_path
-            .to_str()
-            .ok_or_else(|| "settings path is valid UTF-8".to_owned())?;
-        let bound = Duration::from_secs(10);
-        let start = Instant::now();
-        loop {
-            let args = [
-                "agent",
-                "start",
-                name,
-                "--kind",
-                "claude",
-                "--pane",
-                pane_id,
-                "--timeout",
-                "60000",
-                "--",
-                "--model",
-                "haiku",
-                "--settings",
-                settings_arg,
-            ];
-            match herdr_json(&args) {
-                Ok(_) => return Ok(()),
-                Err(error) if is_agent_pane_busy(&error) && start.elapsed() < bound => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(error) => return Err(error),
-            }
-        }
     }
 
     #[cfg(unix)]
@@ -4912,9 +4914,7 @@ mod tests {
     async fn activity_hook_exercise(
         guild: &BlockedCaptureGuild,
         tab: &Tab,
-        agent_name: &str,
         broker_socket: &Path,
-        settings_path: &Path,
     ) -> Result<(), String> {
         let shared_cache: herdr_connect_rs::TopologyCache = Arc::new(tokio::sync::Mutex::new(None));
         let connection = discord_tuple_with_cache(guild, Arc::clone(&shared_cache));
@@ -4936,7 +4936,6 @@ mod tests {
             return Err("test broker did not create its socket".to_owned());
         }
 
-        start_claude_haiku_agent_with_settings(agent_name, &tab.pane_id, settings_path)?;
         let idle = snapshot_for_pane(&tab.pane_id)?;
         let terminal = idle.terminal_id.clone();
         let matching = matching_tab(&tab.tab_id)?;
@@ -5014,7 +5013,7 @@ mod tests {
         );
         let label = format!("{ACTIVITY_LABEL}-claude");
         assert_eq!(
-            remaining_tabs(&label).expect("tab.list succeeds"),
+            remaining_tabs(&label).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
@@ -5032,22 +5031,12 @@ mod tests {
         ));
         let settings_path = write_activity_settings(&broker_socket)
             .expect("write activity settings for the exercise");
-        let created = activity_tab_fixture();
+        let created = activity_tab_fixture(&settings_path).await;
         let (tab_id, cwd_dir, result) = match created {
             Ok((tab, cwd_dir)) => {
-                let agent_name = format!(
-                    "activity-claude-{}",
-                    agent_name_nonce().expect("system clock is after unix epoch")
-                );
                 let outcome = tokio::time::timeout(
                     Duration::from_secs(300),
-                    activity_hook_exercise(
-                        &guild,
-                        &tab,
-                        &agent_name,
-                        &broker_socket,
-                        &settings_path,
-                    ),
+                    activity_hook_exercise(&guild, &tab, &broker_socket),
                 )
                 .await
                 .unwrap_or_else(|_| Err("activity hook exercise timed out".to_owned()));
@@ -5067,7 +5056,7 @@ mod tests {
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left =
-            remaining_tabs(&label).expect("tab.list succeeds for the zero-leftover check");
+            remaining_tabs(&label).expect("the hc layout lists tabs for the zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -5212,7 +5201,7 @@ mod tests {
 
     #[cfg(unix)]
     impl CodexTestHome {
-        fn create(home: &Path, cwd: &Path) -> Result<Self, String> {
+        fn create(cwd: &Path) -> Result<Self, String> {
             let root = std::env::temp_dir().join(format!(
                 "hcr-codex-{}-{}",
                 std::process::id(),
@@ -5229,35 +5218,24 @@ mod tests {
                 home_changed: false,
             };
             fs::create_dir_all(&codex_home).map_err(|error| error.to_string())?;
-            created.write_files(home, cwd)?;
+            created.write_files(cwd)?;
             Ok(created)
         }
 
-        fn write_files(&self, home: &Path, cwd: &Path) -> Result<(), String> {
+        fn write_files(&self, cwd: &Path) -> Result<(), String> {
             let binary = activity_binary_path()?;
             let binary = binary.to_str().ok_or("hook binary path is valid UTF-8")?;
             let socket = self.socket.to_str().ok_or("socket path is valid UTF-8")?;
-            let state_script = home.join(".codex/herdr-agent-state.sh");
-            let state_script = state_script
-                .to_str()
-                .ok_or("state script path is valid UTF-8")?;
             let hooks_path = self.codex_home.join("hooks.json");
             let hooks_path_str = hooks_path.to_str().ok_or("hooks path is valid UTF-8")?;
             let cwd = cwd.to_str().ok_or("cwd is valid UTF-8")?;
             let events = [
                 (
-                    "SessionStart",
-                    "session_start",
-                    None,
-                    format!("bash '{state_script}' session"),
-                    10_u64,
-                ),
-                (
                     "PreToolUse",
                     "pre_tool_use",
                     Some(""),
                     format!("{binary:?} activity --vendor codex --socket {socket:?}"),
-                    5,
+                    5_u64,
                 ),
                 (
                     "PermissionRequest",
@@ -5355,22 +5333,19 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn codex_activity_tab_fixture(
+    async fn codex_activity_tab_fixture(
         label: &str,
         test_home: &CodexTestHome,
     ) -> Result<(Tab, PathBuf), String> {
-        let space_id = std::env::var("HERDR_WORKSPACE_ID").map_err(|_| {
-            "HERDR_WORKSPACE_ID is set by the real Herdr pane environment".to_owned()
-        })?;
         let home = std::env::var("HOME")
             .map(PathBuf::from)
-            .map_err(|_| "HOME is set by the real Herdr pane environment".to_owned())?;
+            .map_err(|_| "HOME is unset".to_owned())?;
         let cwd_dir = codex_testrun_dir(&home);
         clear_directory_contents(&cwd_dir)?;
         let cwd = cwd_dir
             .to_str()
             .ok_or_else(|| "temp cwd is valid UTF-8".to_owned())?;
-        let tab = create_tab_with_env(label, &space_id, cwd, &test_home.env_args()?)?;
+        let tab = create_space_tab_with_env(label, "codex", cwd, &test_home.env_args()?).await?;
         Ok((tab, cwd_dir))
     }
 
@@ -5405,7 +5380,6 @@ mod tests {
     async fn codex_activity_hook_exercise(
         guild: &BlockedCaptureGuild,
         tab: &Tab,
-        agent_name: &str,
         broker_socket: &Path,
     ) -> Result<(), String> {
         let shared_cache: herdr_connect_rs::TopologyCache = Arc::new(tokio::sync::Mutex::new(None));
@@ -5439,7 +5413,6 @@ mod tests {
             }
         }
 
-        start_live_capture_agent("codex", agent_name, &tab.pane_id)?;
         let idle = snapshot_for_pane(&tab.pane_id)?;
         let terminal = idle.terminal_id.clone();
         let matching = matching_tab(&tab.tab_id)?;
@@ -5518,27 +5491,23 @@ mod tests {
         );
         let label = format!("{ACTIVITY_LABEL}-codex");
         assert_eq!(
-            remaining_tabs(&label).expect("tab.list succeeds"),
+            remaining_tabs(&label).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
         let home = std::env::var("HOME")
             .map(PathBuf::from)
             .expect("HOME is set by the real Herdr pane environment");
-        let mut test_home = CodexTestHome::create(&home, &codex_testrun_dir(&home))
+        let mut test_home = CodexTestHome::create(&codex_testrun_dir(&home))
             .expect("temporary CODEX_HOME is created");
         let broker_socket = test_home.socket.clone();
-        let created = codex_activity_tab_fixture(&label, &test_home);
+        let created = codex_activity_tab_fixture(&label, &test_home).await;
         let (tab_id, cwd_dir, result) = match created {
             Ok((tab, cwd_dir)) => {
-                let agent_name = format!(
-                    "activity-codex-{}",
-                    agent_name_nonce().expect("system clock is after unix epoch")
-                );
                 test_home.point_home_at_root();
                 let outcome = tokio::time::timeout(
                     Duration::from_secs(300),
-                    codex_activity_hook_exercise(&guild, &tab, &agent_name, &broker_socket),
+                    codex_activity_hook_exercise(&guild, &tab, &broker_socket),
                 )
                 .await
                 .unwrap_or_else(|_| Err("codex activity hook exercise timed out".to_owned()));
@@ -5558,7 +5527,7 @@ mod tests {
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left =
-            remaining_tabs(&label).expect("tab.list succeeds for the zero-leftover check");
+            remaining_tabs(&label).expect("the hc layout lists tabs for the zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -5572,27 +5541,29 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn report_agent_session(pane_id: &str, session_id: &str) -> Result<(), String> {
-        let args = [
-            "pane",
-            "report-agent-session",
-            pane_id,
-            "--source",
-            "herdr:claude",
-            "--agent",
-            "claude",
-            "--agent-session-id",
-            session_id,
-        ];
-        let output = Command::new("herdr")
-            .args(args)
-            .output()
-            .map_err(|error| format!("herdr {args:?} spawn failed: {error}"))?;
+    fn report_session(pane_id: &str, session_id: &str) -> Result<(), String> {
+        let mut child = Command::new(activity_binary_path()?)
+            .args(["session", "--vendor", "claude"])
+            .env(herdr_connect_rs::ENV_HC_TERMINAL_ID, pane_id)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("session hook spawn failed: {error}"))?;
+        child
+            .stdin
+            .take()
+            .ok_or("session hook has no stdin")?
+            .write_all(json!({"session_id": session_id}).to_string().as_bytes())
+            .map_err(|error| format!("session hook stdin write failed: {error}"))?;
+        let output = child
+            .wait_with_output()
+            .map_err(|error| format!("session hook wait failed: {error}"))?;
         if output.status.success() {
             Ok(())
         } else {
             Err(format!(
-                "herdr {args:?} failed: {}",
+                "session hook failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             ))
         }
@@ -5615,75 +5586,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn report_idle_with_session(pane_id: &str) -> Result<(), String> {
-        report_agent_state(pane_id, "idle")?;
-        report_agent_session(pane_id, &generate_claude_session_id()?)
-    }
-
-    #[cfg(unix)]
-    fn start_claude_haiku_agent(name: &str, pane_id: &str) -> Result<(), String> {
-        herdr_json(&[
-            "pane",
-            "wait-output",
-            pane_id,
-            "--match",
-            "╰─",
-            "--timeout",
-            "15000",
-        ])?;
-        let bound = Duration::from_secs(10);
-        let start = Instant::now();
-        loop {
-            let args = [
-                "agent",
-                "start",
-                name,
-                "--kind",
-                "claude",
-                "--pane",
-                pane_id,
-                "--timeout",
-                "60000",
-                "--",
-                "--model",
-                "haiku",
-            ];
-            match herdr_json(&args) {
-                Ok(_) => return Ok(()),
-                Err(error) if is_agent_pane_busy(&error) && start.elapsed() < bound => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    fn is_agent_pane_busy(error: &str) -> bool {
-        error.contains("\"code\":\"agent_pane_busy\"")
-    }
-
-    #[cfg(unix)]
     fn agent_name_nonce() -> Result<String, String> {
         Ok(SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|error| error.to_string())?
             .as_millis()
             .to_string())
-    }
-
-    #[cfg(unix)]
-    fn prompt_claude_agent_and_wait(name: &str, text: &str) -> Result<(), String> {
-        herdr_json(&[
-            "agent",
-            "prompt",
-            name,
-            text,
-            "--wait",
-            "--timeout",
-            "60000",
-        ])
-        .map(|_| ())
     }
 
     #[cfg(unix)]
@@ -5709,7 +5617,7 @@ mod tests {
         guild: &BlockedCaptureGuild,
         workspace: &Workspace,
     ) -> Result<(), String> {
-        report_idle_with_session(&workspace.pane_id)?;
+        wait_for_idle_session(&workspace.pane_id)?;
         let listed = snapshot_for_pane(&workspace.pane_id)?;
         let matching = matching_tab(&workspace.tab_id)?;
         let tabs = std::slice::from_ref(&matching);
@@ -5775,12 +5683,12 @@ mod tests {
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_tabs(STARTUP_TOPOLOGY_LABEL).expect("tab.list succeeds"),
+            remaining_tabs(STARTUP_TOPOLOGY_LABEL).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_workspaces(STARTUP_TOPOLOGY_LABEL).expect("workspace.list succeeds"),
+            remaining_workspaces(STARTUP_TOPOLOGY_LABEL).expect("the hc layout lists spaces"),
             0,
             "named zero-leftover check"
         );
@@ -5811,9 +5719,9 @@ mod tests {
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left = remaining_tabs(STARTUP_TOPOLOGY_LABEL)
-            .expect("tab.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(STARTUP_TOPOLOGY_LABEL)
-            .expect("workspace.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists spaces for the zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -5829,8 +5737,8 @@ mod tests {
         workspace: &Workspace,
         tab_b: &Tab,
     ) -> Result<(), String> {
-        report_idle_with_session(&workspace.pane_id)?;
-        report_idle_with_session(&tab_b.pane_id)?;
+        wait_for_idle_session(&workspace.pane_id)?;
+        wait_for_idle_session(&tab_b.pane_id)?;
         let agent_a = snapshot_for_pane(&workspace.pane_id)?;
         let agent_b = snapshot_for_pane(&tab_b.pane_id)?;
         let tabs = [
@@ -5918,12 +5826,12 @@ mod tests {
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_tabs(PREFETCH_REUSE_LABEL).expect("tab.list succeeds"),
+            remaining_tabs(PREFETCH_REUSE_LABEL).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_workspaces(PREFETCH_REUSE_LABEL).expect("workspace.list succeeds"),
+            remaining_workspaces(PREFETCH_REUSE_LABEL).expect("the hc layout lists spaces"),
             0,
             "named zero-leftover check"
         );
@@ -5962,9 +5870,9 @@ mod tests {
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left = remaining_tabs(PREFETCH_REUSE_LABEL)
-            .expect("tab.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(PREFETCH_REUSE_LABEL)
-            .expect("workspace.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists spaces for the zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -5997,7 +5905,7 @@ mod tests {
         guild: &BlockedCaptureGuild,
         tab: &Tab,
     ) -> Result<(), String> {
-        report_idle_with_session(&tab.pane_id)?;
+        wait_for_idle_session(&tab.pane_id)?;
         let listed = snapshot_for_pane(&tab.pane_id)?;
         let matching = matching_tab(&tab.tab_id)?;
         let tabs = std::slice::from_ref(&matching);
@@ -6065,13 +5973,11 @@ mod tests {
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_tabs(STARTUP_RACE_LABEL).expect("tab.list succeeds"),
+            remaining_tabs(STARTUP_RACE_LABEL).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
 
-        let space_id = std::env::var("HERDR_WORKSPACE_ID")
-            .expect("HERDR_WORKSPACE_ID is set by the real Herdr pane environment");
         let cwd_dir = std::env::temp_dir().join(format!(
             "testrun-cwd-{}-{}",
             std::process::id(),
@@ -6083,7 +5989,7 @@ mod tests {
         fs::create_dir_all(&cwd_dir).expect("create startup-race test cwd");
         let cwd = cwd_dir.to_str().expect("temp cwd is valid UTF-8");
 
-        let created = create_tab(STARTUP_RACE_LABEL, &space_id, cwd);
+        let created = create_space_tab(STARTUP_RACE_LABEL, "claude", cwd).await;
         let (tab_id, result) = match created {
             Ok(tab) => {
                 let outcome = startup_and_delivery_race_exercise(&guild, &tab).await;
@@ -6098,7 +6004,7 @@ mod tests {
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left = remaining_tabs(STARTUP_RACE_LABEL)
-            .expect("tab.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists tabs for the zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -6112,7 +6018,7 @@ mod tests {
         guild: &BlockedCaptureGuild,
         workspace: &Workspace,
     ) -> Result<(), String> {
-        report_idle_with_session(&workspace.pane_id)?;
+        wait_for_idle_session(&workspace.pane_id)?;
         let listed = snapshot_for_pane(&workspace.pane_id)?;
         let matching = matching_tab(&workspace.tab_id)?;
         let tabs = std::slice::from_ref(&matching);
@@ -6201,12 +6107,12 @@ mod tests {
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_tabs(STALE_CACHE_LABEL).expect("tab.list succeeds"),
+            remaining_tabs(STALE_CACHE_LABEL).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_workspaces(STALE_CACHE_LABEL).expect("workspace.list succeeds"),
+            remaining_workspaces(STALE_CACHE_LABEL).expect("the hc layout lists spaces"),
             0,
             "named zero-leftover check"
         );
@@ -6237,9 +6143,9 @@ mod tests {
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left = remaining_tabs(STALE_CACHE_LABEL)
-            .expect("tab.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(STALE_CACHE_LABEL)
-            .expect("workspace.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists spaces for the zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -6790,8 +6696,8 @@ mod tests {
         workspace: &Workspace,
         second_tab: &Tab,
     ) -> Result<(), String> {
-        report_idle_with_session(&workspace.pane_id)?;
-        report_idle_with_session(&second_tab.pane_id)?;
+        wait_for_idle_session(&workspace.pane_id)?;
+        wait_for_idle_session(&second_tab.pane_id)?;
         let root_agent = snapshot_for_pane(&workspace.pane_id)?;
         let second_agent = snapshot_for_pane(&second_tab.pane_id)?;
         let tabs = [
@@ -6870,12 +6776,12 @@ mod tests {
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_tabs(BOT_DELETE_LABEL).expect("tab.list succeeds"),
+            remaining_tabs(BOT_DELETE_LABEL).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_workspaces(BOT_DELETE_LABEL).expect("workspace.list succeeds"),
+            remaining_workspaces(BOT_DELETE_LABEL).expect("the hc layout lists spaces"),
             0,
             "named zero-leftover check"
         );
@@ -6914,9 +6820,9 @@ mod tests {
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left = remaining_tabs(BOT_DELETE_LABEL)
-            .expect("tab.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(BOT_DELETE_LABEL)
-            .expect("workspace.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists spaces for the zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -6929,8 +6835,8 @@ mod tests {
         workspace: &Workspace,
         second_tab: &Tab,
     ) -> Result<(), String> {
-        report_idle_with_session(&workspace.pane_id)?;
-        report_idle_with_session(&second_tab.pane_id)?;
+        wait_for_idle_session(&workspace.pane_id)?;
+        wait_for_idle_session(&second_tab.pane_id)?;
         let agents = [
             snapshot_for_pane(&workspace.pane_id)?,
             snapshot_for_pane(&second_tab.pane_id)?,
@@ -6991,12 +6897,12 @@ mod tests {
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_tabs(BOT_DELETE_LABEL).expect("tab.list succeeds"),
+            remaining_tabs(BOT_DELETE_LABEL).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_workspaces(BOT_DELETE_LABEL).expect("workspace.list succeeds"),
+            remaining_workspaces(BOT_DELETE_LABEL).expect("the hc layout lists spaces"),
             0,
             "named zero-leftover check"
         );
@@ -7036,9 +6942,9 @@ mod tests {
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left = remaining_tabs(BOT_DELETE_LABEL)
-            .expect("tab.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(BOT_DELETE_LABEL)
-            .expect("workspace.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists spaces for the zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -7050,7 +6956,7 @@ mod tests {
         guild: &BlockedCaptureGuild,
         workspace: &Workspace,
     ) -> Result<(), String> {
-        report_idle_with_session(&workspace.pane_id)?;
+        wait_for_idle_session(&workspace.pane_id)?;
         let agent = snapshot_for_pane(&workspace.pane_id)?;
         let tabs = [matching_tab(&workspace.tab_id)?];
         let agents = [agent.clone()];
@@ -7096,12 +7002,12 @@ mod tests {
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_tabs(BOT_DELETE_LABEL).expect("tab.list succeeds"),
+            remaining_tabs(BOT_DELETE_LABEL).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_workspaces(BOT_DELETE_LABEL).expect("workspace.list succeeds"),
+            remaining_workspaces(BOT_DELETE_LABEL).expect("the hc layout lists spaces"),
             0,
             "named zero-leftover check"
         );
@@ -7131,9 +7037,9 @@ mod tests {
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left = remaining_tabs(BOT_DELETE_LABEL)
-            .expect("tab.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(BOT_DELETE_LABEL)
-            .expect("workspace.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists spaces for the zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -7208,8 +7114,8 @@ mod tests {
     ) -> Result<(), String> {
         use twilight_model::guild::audit_log::AuditLogEventType;
 
-        report_idle_with_session(&workspace.pane_id)?;
-        report_idle_with_session(&second_tab.pane_id)?;
+        wait_for_idle_session(&workspace.pane_id)?;
+        wait_for_idle_session(&second_tab.pane_id)?;
         let agents = [
             snapshot_for_pane(&workspace.pane_id)?,
             snapshot_for_pane(&second_tab.pane_id)?,
@@ -7297,12 +7203,17 @@ mod tests {
                     .iter()
                     .filter(|workspace| ids.contains(workspace.space_id.as_str()))
                 {
-                    if let Err(error) = herdr_json(&["workspace", "close", &workspace.space_id]) {
+                    if let Err(error) = herdr_connect_rs::space_close(&workspace.space_id) {
                         errors.push(error);
                     }
                 }
             }
             Err(error) => errors.push(error),
+        }
+        for id in &ids {
+            if let Err(error) = remove_finished_terminals("herdr.space", id) {
+                errors.push(error);
+            }
         }
         let topics: HashSet<_> = ids
             .iter()
@@ -7362,7 +7273,7 @@ mod tests {
                 .as_nanos()
         );
         assert_eq!(
-            remaining_workspaces(&label).expect("workspace.list succeeds"),
+            remaining_workspaces(&label).expect("the hc layout lists spaces"),
             0
         );
         let cwd_dir = std::env::temp_dir().join(&label);
@@ -7397,7 +7308,7 @@ mod tests {
         guild: &BlockedCaptureGuild,
         workspace: &Workspace,
     ) -> Result<(), String> {
-        report_idle_with_session(&workspace.pane_id)?;
+        wait_for_idle_session(&workspace.pane_id)?;
         let listed = snapshot_for_pane(&workspace.pane_id)?;
         let matching = matching_tab(&workspace.tab_id)?;
         let tabs = std::slice::from_ref(&matching);
@@ -7503,12 +7414,12 @@ mod tests {
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_tabs(STARTUP_RECONCILE_LABEL).expect("tab.list succeeds"),
+            remaining_tabs(STARTUP_RECONCILE_LABEL).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_workspaces(STARTUP_RECONCILE_LABEL).expect("workspace.list succeeds"),
+            remaining_workspaces(STARTUP_RECONCILE_LABEL).expect("the hc layout lists spaces"),
             0,
             "named zero-leftover check"
         );
@@ -7540,9 +7451,9 @@ mod tests {
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left = remaining_tabs(STARTUP_RECONCILE_LABEL)
-            .expect("tab.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(STARTUP_RECONCILE_LABEL)
-            .expect("workspace.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists spaces for the zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -7664,15 +7575,19 @@ mod tests {
     const NO_SESSION_LABEL: &str = "testrun-no-session";
 
     #[cfg(unix)]
+    const SESSION_LESS_PROMPT: &str =
+        "Write the numbers from 1 to 200 separated by spaces. Use no tools.";
+
+    #[cfg(unix)]
     async fn drive_working_then_settled(
         workspace: &Workspace,
         tabs: &[herdr_connect_rs::HerdrTab],
         connection: &super::ChatConnection<Discord>,
         state: &mut BridgeState<Discord>,
     ) -> Result<AgentSnapshot, String> {
-        report_agent_state(&workspace.pane_id, "working")?;
+        hc_bridge::hc(&["send", &workspace.pane_id, SESSION_LESS_PROMPT])?;
         let working =
-            wait_for_status(&workspace.pane_id, &["working"], Duration::from_secs(10)).await?;
+            wait_for_status(&workspace.pane_id, &["working"], Duration::from_secs(30)).await?;
         process_snapshot(
             &working,
             std::slice::from_ref(&working),
@@ -7682,11 +7597,10 @@ mod tests {
         )
         .await;
 
-        report_agent_state(&workspace.pane_id, "idle")?;
         let settled = wait_for_status(
             &workspace.pane_id,
             &["done", "idle"],
-            Duration::from_secs(10),
+            Duration::from_secs(120),
         )
         .await?;
         process_snapshot(
@@ -7706,8 +7620,7 @@ mod tests {
         connection: &super::ChatConnection<Discord>,
         state: &mut BridgeState<Discord>,
     ) -> Result<(TopologyRoute, AgentSnapshot), String> {
-        report_agent_state(&workspace.pane_id, "idle")?;
-        let idle = wait_for_status(&workspace.pane_id, &["idle"], Duration::from_secs(10)).await?;
+        let idle = wait_for_status(&workspace.pane_id, &["idle"], Duration::from_secs(60)).await?;
         let matching = matching_tab(&workspace.tab_id)?;
         let tabs = std::slice::from_ref(&matching);
         let route = route_topology(std::slice::from_ref(&idle), tabs, &idle.terminal_id)?;
@@ -7756,12 +7669,12 @@ mod tests {
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_tabs(NO_SESSION_LABEL).expect("tab.list succeeds"),
+            remaining_tabs(NO_SESSION_LABEL).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_workspaces(NO_SESSION_LABEL).expect("workspace.list succeeds"),
+            remaining_workspaces(NO_SESSION_LABEL).expect("the hc layout lists spaces"),
             0,
             "named zero-leftover check"
         );
@@ -7777,7 +7690,7 @@ mod tests {
         fs::create_dir_all(&cwd_dir).expect("create no-session test cwd");
         let cwd = cwd_dir.to_str().expect("temp cwd is valid UTF-8");
 
-        let created = create_workspace(NO_SESSION_LABEL, cwd);
+        let created = create_session_less_workspace(NO_SESSION_LABEL, cwd);
         let (space_id, result) = match created {
             Ok(workspace) => {
                 let space_id = workspace.id.clone();
@@ -7793,9 +7706,9 @@ mod tests {
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left = remaining_tabs(NO_SESSION_LABEL)
-            .expect("tab.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(NO_SESSION_LABEL)
-            .expect("workspace.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists spaces for the zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -7811,20 +7724,22 @@ mod tests {
         workspace: &Workspace,
         second_tab: &Tab,
     ) -> Result<(), String> {
-        report_agent_state(&workspace.pane_id, "idle")?;
-        let no_session_agent = snapshot_for_pane(&workspace.pane_id)?;
+        let no_session_agent =
+            wait_for_status(&workspace.pane_id, &["idle"], Duration::from_secs(60)).await?;
 
-        report_agent_state(&second_tab.pane_id, "idle")?;
-        let session_id = generate_claude_session_id()?;
-        report_agent_session(&second_tab.pane_id, &session_id)?;
-        let session_agent = snapshot_for_pane(&second_tab.pane_id)?;
+        let session_agent = wait_for_idle_session(&second_tab.pane_id)?;
+        let session_id = hc_bridge::hc(&["get", &second_tab.pane_id])?
+            .pointer(&format!("/labels/{SESSION_LABEL}"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("terminal {} has no session label", second_tab.pane_id))?;
         let expected_session = AgentSession {
             agent: "claude".to_owned(),
-            value: session_id.clone(),
+            value: session_id,
         };
         if session_agent.session.as_ref() != Some(&expected_session) {
             return Err(format!(
-                "expected session {expected_session:?} on pane {}, agent.list reported {session_agent:?}",
+                "expected session {expected_session:?} on terminal {}, terminal.list reported {session_agent:?}",
                 second_tab.pane_id
             ));
         }
@@ -7881,12 +7796,12 @@ mod tests {
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_tabs(STARTUP_SESSION_SKIP_LABEL).expect("tab.list succeeds"),
+            remaining_tabs(STARTUP_SESSION_SKIP_LABEL).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_workspaces(STARTUP_SESSION_SKIP_LABEL).expect("workspace.list succeeds"),
+            remaining_workspaces(STARTUP_SESSION_SKIP_LABEL).expect("the hc layout lists spaces"),
             0,
             "named zero-leftover check"
         );
@@ -7902,10 +7817,11 @@ mod tests {
         fs::create_dir_all(&cwd_dir).expect("create startup-session-skip test cwd");
         let cwd = cwd_dir.to_str().expect("temp cwd is valid UTF-8");
 
-        let created = create_workspace(STARTUP_SESSION_SKIP_LABEL, cwd).and_then(|workspace| {
-            create_tab(STARTUP_SESSION_SKIP_LABEL, &workspace.id, cwd)
-                .map(|second_tab| (workspace, second_tab))
-        });
+        let created =
+            create_session_less_workspace(STARTUP_SESSION_SKIP_LABEL, cwd).and_then(|workspace| {
+                create_tab(STARTUP_SESSION_SKIP_LABEL, &workspace.id, cwd)
+                    .map(|second_tab| (workspace, second_tab))
+            });
         let (space_id, result) = match created {
             Ok((workspace, second_tab)) => {
                 let space_id = workspace.id.clone();
@@ -7922,9 +7838,9 @@ mod tests {
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left = remaining_tabs(STARTUP_SESSION_SKIP_LABEL)
-            .expect("tab.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(STARTUP_SESSION_SKIP_LABEL)
-            .expect("workspace.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists spaces for the zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -7937,7 +7853,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial]
-    async fn late_session_idle_retry_syncs_topology_once_after_unknown_observation() {
+    async fn late_session_idle_retry_syncs_topology_once_after_a_session_less_observation() {
         let Some(guild) = blocked_capture_guild() else {
             eprintln!("skipped: Discord real-guild environment is not configured");
             return;
@@ -7948,12 +7864,12 @@ mod tests {
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_tabs(LATE_SESSION_TOPOLOGY_LABEL).expect("tab.list succeeds"),
+            remaining_tabs(LATE_SESSION_TOPOLOGY_LABEL).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_workspaces(LATE_SESSION_TOPOLOGY_LABEL).expect("workspace.list succeeds"),
+            remaining_workspaces(LATE_SESSION_TOPOLOGY_LABEL).expect("the hc layout lists spaces"),
             0,
             "named zero-leftover check"
         );
@@ -7969,34 +7885,36 @@ mod tests {
         fs::create_dir_all(&cwd_dir).expect("create late-session-topology test cwd");
         let cwd = cwd_dir.to_str().expect("temp cwd is valid UTF-8");
 
-        let created = create_workspace(LATE_SESSION_TOPOLOGY_LABEL, cwd);
+        let created = create_session_less_workspace(LATE_SESSION_TOPOLOGY_LABEL, cwd);
         let (space_id, result) = match created {
             Ok(workspace) => {
                 let space_id = workspace.id.clone();
                 let outcome = async {
                     let mut state = BridgeState::<Discord>::default();
                     let connection = discord_tuple(&guild);
-                    report_agent_state(&workspace.pane_id, "unknown")?;
-                    let unknown =
-                        wait_for_status(&workspace.pane_id, &["unknown"], Duration::from_secs(10))
-                            .await?;
-                    if unknown.session.is_some() {
-                        return Err("unknown snapshot unexpectedly carried a session".to_owned());
+                    let session_less = wait_for_status(
+                        &workspace.pane_id,
+                        &[STATUS_IDLE],
+                        Duration::from_secs(60),
+                    )
+                    .await?;
+                    if session_less.session.is_some() {
+                        return Err(
+                            "session-less snapshot unexpectedly carried a session".to_owned()
+                        );
                     }
                     let matching = matching_tab(&workspace.tab_id)?;
                     let tabs = std::slice::from_ref(&matching);
                     process_snapshot(
-                        &unknown,
-                        std::slice::from_ref(&unknown),
+                        &session_less,
+                        std::slice::from_ref(&session_less),
                         tabs,
                         &connection,
                         &mut state,
                     )
                     .await;
 
-                    report_agent_state(&workspace.pane_id, "idle")?;
-                    let session_id = generate_claude_session_id()?;
-                    report_agent_session(&workspace.pane_id, &session_id)?;
+                    report_session(&workspace.pane_id, &generate_claude_session_id()?)?;
                     let idle = wait_for_status(
                         &workspace.pane_id,
                         &[STATUS_IDLE, STATUS_DONE],
@@ -8017,8 +7935,7 @@ mod tests {
                     let topic = format!("herdr workspace [{}]", route.space_id);
                     if !channel_with_topic_is_absent(&guild, &topic).await? {
                         return Err(
-                            "unknown session-less observation created the workspace channel"
-                                .to_owned(),
+                            "the session-less observation created the workspace channel".to_owned()
                         );
                     }
                     process_snapshot(
@@ -8089,9 +8006,9 @@ mod tests {
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left = remaining_tabs(LATE_SESSION_TOPOLOGY_LABEL)
-            .expect("tab.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(LATE_SESSION_TOPOLOGY_LABEL)
-            .expect("workspace.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists spaces for the zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -8106,7 +8023,6 @@ mod tests {
         guild: &BlockedCaptureGuild,
         silent_workspace: &Workspace,
         claude_workspace: &Workspace,
-        agent_name: &str,
     ) -> Result<(), String> {
         let (live_tx, mut live_events) = tokio::sync::mpsc::unbounded_channel();
         let mut state = BridgeState {
@@ -8131,17 +8047,16 @@ mod tests {
             return Err("session-less pane's workspace channel was created".to_owned());
         }
 
-        start_claude_haiku_agent(agent_name, &claude_workspace.pane_id)?;
-        let with_session = snapshot_for_pane(&claude_workspace.pane_id)?;
+        let with_session = wait_for_idle_session(&claude_workspace.pane_id)?;
         let session = with_session.session.as_ref().ok_or_else(|| {
             format!(
-                "pane {} has no reported session after agent start",
+                "terminal {} has no reported session after Claude started",
                 claude_workspace.pane_id
             )
         })?;
         if session.agent != "claude" {
             return Err(format!(
-                "expected a claude session on pane {}, agent.list reported {session:?}",
+                "expected a claude session on terminal {}, terminal.list reported {session:?}",
                 claude_workspace.pane_id
             ));
         }
@@ -8165,7 +8080,10 @@ mod tests {
         )
         .await;
 
-        prompt_claude_agent_and_wait(agent_name, "Reply with exactly the word ready.")?;
+        send_and_wait(
+            &claude_workspace.pane_id,
+            "Reply with exactly the word ready.",
+        )?;
         let settled = snapshot_for_pane(&claude_workspace.pane_id)?;
         process_snapshot(
             &settled,
@@ -8223,12 +8141,12 @@ mod tests {
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_tabs(SESSION_REPORTED_LATER_LABEL).expect("tab.list succeeds"),
+            remaining_tabs(SESSION_REPORTED_LATER_LABEL).expect("the hc layout lists tabs"),
             0,
             "named zero-leftover check"
         );
         assert_eq!(
-            remaining_workspaces(SESSION_REPORTED_LATER_LABEL).expect("workspace.list succeeds"),
+            remaining_workspaces(SESSION_REPORTED_LATER_LABEL).expect("the hc layout lists spaces"),
             0,
             "named zero-leftover check"
         );
@@ -8251,22 +8169,17 @@ mod tests {
         let claude_cwd = claude_cwd_dir.to_str().expect("temp cwd is valid UTF-8");
 
         let (workspace_ids, result) =
-            match create_workspace(SESSION_REPORTED_LATER_LABEL, silent_cwd) {
+            match create_session_less_workspace(SESSION_REPORTED_LATER_LABEL, silent_cwd) {
                 Ok(silent_workspace) => {
                     match create_workspace(SESSION_REPORTED_LATER_LABEL, claude_cwd) {
                         Ok(claude_workspace) => {
                             let workspace_ids =
                                 vec![silent_workspace.id.clone(), claude_workspace.id.clone()];
-                            let agent_name = format!(
-                                "testrun-late-{}",
-                                agent_name_nonce().expect("system clock is after unix epoch")
-                            );
                             let outcome =
                             session_less_pane_stays_silent_while_session_pane_is_mirrored_exercise(
                                 &guild,
                                 &silent_workspace,
                                 &claude_workspace,
-                                &agent_name,
                             )
                             .await;
                             cleanup_real_claude_session_dir(&home, &claude_workspace.pane_id);
@@ -8285,9 +8198,9 @@ mod tests {
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left = remaining_tabs(SESSION_REPORTED_LATER_LABEL)
-            .expect("tab.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(SESSION_REPORTED_LATER_LABEL)
-            .expect("workspace.list succeeds for the zero-leftover check");
+            .expect("the hc layout lists spaces for the zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
