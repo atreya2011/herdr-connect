@@ -49,13 +49,13 @@ pub async fn handle_owner_message<C: Chat>(
     let agents = match tokio::task::spawn_blocking(list_agents).await {
         Ok(Ok(agents)) => agents,
         Ok(Err(error)) => {
-            let response = agent_list_failure_reply(&error);
+            let response = terminal_list_failure_reply(&error);
             chat.reply(&route, &message, &response).await?;
-            return Err(format!("agent.list failed: {error}"));
+            return Err(format!("terminal.list failed: {error}"));
         }
         Err(error) => {
-            let error = format!("herdr agent.list task failed: {error}");
-            let response = agent_list_failure_reply(&error);
+            let error = format!("hc terminal.list task failed: {error}");
+            let response = terminal_list_failure_reply(&error);
             chat.reply(&route, &message, &response).await?;
             return Err(error);
         }
@@ -305,8 +305,8 @@ async fn keep_typing_while_working<C: Chat>(chat: Arc<C>, route: C::Route, pane_
 async fn pane_still_working(pane_id: &str) -> Result<bool, String> {
     let agents = tokio::task::spawn_blocking(list_agents)
         .await
-        .map_err(|error| format!("herdr agent.list task failed: {error}"))?
-        .map_err(|error| format!("agent.list failed: {error}"))?;
+        .map_err(|error| format!("hc terminal.list task failed: {error}"))?
+        .map_err(|error| format!("terminal.list failed: {error}"))?;
     Ok(pane_status_is_working(&agents, pane_id))
 }
 
@@ -317,8 +317,8 @@ fn pane_status_is_working(agents: &[AgentSnapshot], pane_id: &str) -> bool {
         .any(|agent| agent.terminal_id == pane_id && agent.agent_status.trim() == STATUS_WORKING)
 }
 
-fn agent_list_failure_reply(error: &str) -> String {
-    format!("refused: agent.list failed: {error}")
+fn terminal_list_failure_reply(error: &str) -> String {
+    format!("refused: terminal.list failed: {error}")
 }
 
 #[cfg(test)]
@@ -326,8 +326,8 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        OWNER_PROMPT_SUPPRESSIONS, Sent, agent_list_failure_reply, has_prompt_content,
-        retain_present_panes, stall_recovery_applies, take_owner_prompt_suppression,
+        OWNER_PROMPT_SUPPRESSIONS, Sent, has_prompt_content, retain_present_panes,
+        stall_recovery_applies, take_owner_prompt_suppression, terminal_list_failure_reply,
     };
 
     #[test]
@@ -339,13 +339,13 @@ mod tests {
     }
 
     #[test]
-    fn agent_list_failure_is_refused_in_a_qualifying_thread() {
+    fn terminal_list_failure_is_refused_in_a_qualifying_thread() {
         let cases = [(
-            "herdr RPC connect failed: no socket",
-            "refused: agent.list failed: herdr RPC connect failed: no socket",
+            "connect to missing.sock failed: No such file or directory (os error 2)",
+            "refused: terminal.list failed: connect to missing.sock failed: No such file or directory (os error 2)",
         )];
         for (error, expected) in cases {
-            assert_eq!(agent_list_failure_reply(error), expected);
+            assert_eq!(terminal_list_failure_reply(error), expected);
         }
     }
 
