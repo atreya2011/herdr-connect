@@ -18,6 +18,10 @@ _Avoid_: Pane thread, agent thread
 The public Slack channel representing one mirrored Herdr tab and its agent conversation. Its topic stores the workspace and tab IDs, and its name combines their labels and IDs. Messages and cards go directly in this channel; no bot thread-parent message is created. Discord uses a tab thread instead.
 _Avoid_: Workspace channel, tab thread
 
+**Generated tab name**:
+The readable `word-word-word` label the bridge gives a Herdr tab that still has its auto-assigned number once an agent in it reports a session. It is derived from the tab ID, so the same tab always gets the same name, and owner-given labels are never replaced.
+_Avoid_: Random name, default name
+
 **Owner**:
 The single person authorized to prompt agents and resolve permission requests, identified by `DISCORD_OWNER_ID` on Discord and `SLACK_OWNER_ID` on Slack.
 _Avoid_: Admin, operator, allowed user
