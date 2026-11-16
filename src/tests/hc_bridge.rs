@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use herdr_connect_rs::{
-    Chat, Discord, HerdrSubscription, PermissionResponder, Slack, layout, list_agents,
-    subscribe_herdr_events,
+    Chat, Discord, HerdrSubscription, PermissionResponder, Slack, format_thread_name,
+    generated_tab_name, layout, list_agents, slack_channel_name, subscribe_herdr_events,
 };
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -29,7 +29,14 @@ const RENAMED_SPACE: &str = "testrun-hc-bridged";
 const CODEX_SPACE: &str = "testrun-hc-codex";
 const CODEX_TAB: &str = "testrun-hc-codex";
 pub(super) const INPUT_SPACE: &str = "testrun-hc-input";
-const SPACES: [&str; 4] = [SPACE, RENAMED_SPACE, CODEX_SPACE, INPUT_SPACE];
+const UNNAMED_SPACE: &str = "testrun-hc-unnamed";
+const SPACES: [&str; 5] = [
+    SPACE,
+    RENAMED_SPACE,
+    CODEX_SPACE,
+    INPUT_SPACE,
+    UNNAMED_SPACE,
+];
 const PROMPT: &str = "Reply with exactly the single word alpha and nothing else.";
 const STEP: Duration = Duration::from_secs(180);
 
@@ -438,6 +445,48 @@ async fn close_and_observe(
         .await
 }
 
+async fn generated_names_shown(
+    guild: &BlockedCaptureGuild,
+    slack_chat: &Slack,
+    fixture: &Fixture,
+    expected: &(String, String, String),
+) -> Result<bool, String> {
+    let (name, thread_name, channel_name) = expected;
+    let labeled = layout()?
+        .tabs
+        .iter()
+        .any(|tab| tab.tab_id == fixture.tab.as_str() && tab.label == *name);
+    let thread = discord_thread(guild, fixture)
+        .await?
+        .and_then(|thread| thread.name);
+    let channel = slack_channel(slack_chat, fixture)
+        .await?
+        .and_then(|channel| channel.name);
+    Ok(labeled && thread.as_ref() == Some(thread_name) && channel.as_ref() == Some(channel_name))
+}
+
+async fn exercise_unnamed(
+    guild: &BlockedCaptureGuild,
+    slack_chat: &Arc<Slack>,
+    fixture: &Fixture,
+) -> Result<(), String> {
+    let name = generated_tab_name(&fixture.tab);
+    let expected = (
+        name.clone(),
+        format_thread_name(&name, &fixture.tab)?,
+        slack_channel_name(UNNAMED_SPACE, &fixture.space, &name, &fixture.tab)
+            .map_err(String::from)?,
+    );
+    let mut bridge = Bridge::start(guild, slack_chat).await?;
+    bridge
+        .pump(
+            &format!("generated name {name} on the Herdr tab, Discord thread and Slack channel"),
+            || generated_names_shown(guild, slack_chat, fixture, &expected),
+        )
+        .await?;
+    close_and_observe(&mut bridge, guild, slack_chat, fixture).await
+}
+
 async fn codex_ready(terminal: &str) -> Result<(), String> {
     let deadline = Instant::now() + STEP;
     loop {
@@ -603,5 +652,18 @@ async fn hc_codex_session_is_found_from_its_rollout_and_mirrored_after_the_first
         ]),
     )?;
     let result = exercise_codex(&guild, &slack_chat, &fixture).await;
+    clean_up(&guild, &slack_chat, &fixture, result).await
+}
+
+#[tokio::test]
+#[serial]
+async fn unnamed_hc_tab_with_a_claude_session_gets_a_generated_name_in_herdr_discord_and_slack()
+-> Result<(), String> {
+    let (guild, slack_chat) = chats_without_leftovers().await?;
+    let home = std::env::var("HOME").map_err(|_| "HOME is unset".to_owned())?;
+    let cwd = claude_testrun_dir(Path::new(&home));
+    std::fs::create_dir_all(&cwd).map_err(|error| error.to_string())?;
+    let fixture = start_claude(UNNAMED_SPACE, "", &cwd)?;
+    let result = exercise_unnamed(&guild, &slack_chat, &fixture).await;
     clean_up(&guild, &slack_chat, &fixture, result).await
 }
