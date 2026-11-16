@@ -55,7 +55,7 @@ The vendor session identity of an agent terminal. For Claude, it is the `herdr-c
 _Avoid_: Terminal session, inferred session
 
 **Owner prompt**:
-Text authored by the owner in a Discord tab thread or Slack tab channel for semantic submission to its mapped agent through hc `terminal.send`. Submitted the same way to an idle, done, or working agent; the agent queues one sent mid-turn.
+Text authored by the owner in a Discord tab thread or Slack tab channel for semantic submission to its mapped agent through hc `terminal.send`. Submitted the same way to an idle, done, or working agent. Claude can queue a mid-turn prompt; Codex can incorporate it into the current turn. A failed submission receives a refusal reply.
 _Avoid_: Key injection, terminal input
 
 **Terminal prompt**:
