@@ -3100,7 +3100,9 @@ mod tests {
                 let address = terminal
                     .get("address")
                     .and_then(Value::as_str)
-                    .unwrap_or_default();
+                    .ok_or_else(|| {
+                        format!("hc ls listed a terminal without an address: {terminal}")
+                    })?;
                 if terminal.get("state").and_then(Value::as_str) == Some("finished") {
                     hc_bridge::hc(&["rm", address])?;
                 } else if Instant::now() > deadline {
@@ -3112,17 +3114,17 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn close_tab(tab_id: &str) {
-        let tabs = tab_list_result().expect("the hc layout lists tabs for fixture cleanup");
+    fn close_tab(tab_id: &str) -> Result<(), String> {
+        let tabs = tab_list_result()?;
         let Some(tab) = tabs.iter().find(|tab| tab.tab_id == tab_id) else {
-            return;
+            return remove_finished_terminals("herdr.tab", tab_id);
         };
-        let workspaces =
-            space_list_result().expect("the hc layout lists spaces for fixture cleanup");
-        if !workspaces.iter().any(|workspace| {
+        if !space_list_result()?.iter().any(|workspace| {
             workspace.space_id == tab.space_id && workspace.label.starts_with("testrun-")
         }) {
-            return;
+            return Err(format!(
+                "refused to close tab {tab_id} outside a testrun space"
+            ));
         }
         if tabs
             .iter()
@@ -3130,11 +3132,11 @@ mod tests {
             .count()
             == 1
         {
-            close_workspace(tab.space_id.as_str());
-            return;
+            return close_workspace(tab.space_id.as_str());
         }
-        let _ = herdr_connect_rs::tab_close(tab_id);
-        let _ = remove_finished_terminals("herdr.tab", tab_id);
+        let closed = herdr_connect_rs::tab_close(tab_id);
+        let removed = remove_finished_terminals("herdr.tab", tab_id);
+        closed.and(removed)
     }
 
     #[cfg(unix)]
@@ -3159,6 +3161,13 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn leftover_terminals(label: &str, id: Option<&str>) -> Result<usize, String> {
+        id.map_or(Ok(0), |id| {
+            labeled_terminals(label, id).map(|owned| owned.len())
+        })
     }
 
     #[cfg(unix)]
@@ -3279,10 +3288,10 @@ mod tests {
                 tab_id: workspace.tab_id,
                 pane_id: workspace.pane_id,
             }),
-            Err(error) => {
-                close_workspace(&workspace.id);
-                Err(error)
-            }
+            Err(error) => Err(match close_workspace(&workspace.id) {
+                Ok(()) => error,
+                Err(cleanup) => format!("{error}; cleanup failed: {cleanup}"),
+            }),
         }
     }
 
@@ -3321,16 +3330,19 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn close_workspace(space_id: &str) {
-        let testrun = space_list_result().is_ok_and(|spaces| {
-            spaces
-                .iter()
-                .any(|space| space.space_id == space_id && space.label.starts_with("testrun-"))
-        });
-        if testrun {
-            let _ = herdr_connect_rs::space_close(space_id);
-        }
-        let _ = remove_finished_terminals("herdr.space", space_id);
+    fn close_workspace(space_id: &str) -> Result<(), String> {
+        let closed = match space_list_result()?
+            .iter()
+            .find(|space| space.space_id == space_id)
+        {
+            Some(space) if space.label.starts_with("testrun-") => {
+                herdr_connect_rs::space_close(space_id)
+            }
+            Some(_) => return Err(format!("refused to close non-testrun space {space_id}")),
+            None => Ok(()),
+        };
+        let removed = remove_finished_terminals("herdr.space", space_id);
+        closed.and(removed)
     }
 
     #[cfg(unix)]
@@ -3486,10 +3498,14 @@ mod tests {
         }
         .await;
         cleanup_real_claude_session_dir(&home, &tab.pane_id);
-        close_tab(&tab.tab_id);
+        let closed = close_tab(&tab.tab_id);
         let _ = clear_directory_contents(&cwd_dir);
         let tabs_left = remaining_tabs(SUBSCRIBE_LABEL)
             .expect("the hc layout lists tabs for the zero-leftover check");
+        let terminals_left = leftover_terminals("herdr.tab", Some(&tab.tab_id))
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
     }
@@ -3788,9 +3804,7 @@ mod tests {
             }
             Err(error) => (None, None, Err(error), Ok(())),
         };
-        if let Some(tab_id) = &tab_id {
-            close_tab(tab_id);
-        }
+        let closed = tab_id.as_deref().map_or(Ok(()), close_tab);
         if let Some(cwd_dir) = cwd_dir {
             let _ = clear_directory_contents(&cwd_dir);
         }
@@ -3798,6 +3812,10 @@ mod tests {
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left =
             remaining_tabs(&label).expect("the hc layout lists tabs for the zero-leftover check");
+        let terminals_left = leftover_terminals("herdr.tab", tab_id.as_deref())
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
         assert!(session_cleanup.is_ok(), "{session_cleanup:?}");
@@ -4012,9 +4030,7 @@ mod tests {
             }
             Err(error) => (None, None, Err(error)),
         };
-        if let Some(tab_id) = &tab_id {
-            close_tab(tab_id);
-        }
+        let closed = tab_id.as_deref().map_or(Ok(()), close_tab);
         if let Some(cwd_dir) = cwd_dir {
             let _ = clear_directory_contents(&cwd_dir);
         }
@@ -4022,6 +4038,10 @@ mod tests {
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left =
             remaining_tabs(&label).expect("the hc layout lists tabs for the zero-leftover check");
+        let terminals_left = leftover_terminals("herdr.tab", tab_id.as_deref())
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
@@ -4636,14 +4656,16 @@ mod tests {
             }
             Err(error) => (None, None, Err(error), Ok(())),
         };
-        if let Some(tab_id) = &tab_id {
-            close_tab(tab_id);
-        }
+        let closed = tab_id.as_deref().map_or(Ok(()), close_tab);
         if let Some(cwd_dir) = cwd_dir {
             let _ = clear_directory_contents(&cwd_dir);
         }
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left = remaining_tabs(&label).expect("the hc layout lists tabs");
+        let terminals_left = leftover_terminals("herdr.tab", tab_id.as_deref())
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
         assert!(session_cleanup.is_ok(), "{session_cleanup:?}");
@@ -5029,9 +5051,7 @@ mod tests {
             }
             Err(error) => (None, None, Err(error)),
         };
-        if let Some(tab_id) = &tab_id {
-            close_tab(tab_id);
-        }
+        let closed = tab_id.as_deref().map_or(Ok(()), close_tab);
         if let Some(cwd_dir) = cwd_dir {
             let _ = clear_directory_contents(&cwd_dir);
         }
@@ -5041,6 +5061,10 @@ mod tests {
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left =
             remaining_tabs(&label).expect("the hc layout lists tabs for the zero-leftover check");
+        let terminals_left = leftover_terminals("herdr.tab", tab_id.as_deref())
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -5500,9 +5524,7 @@ mod tests {
             }
             Err(error) => (None, None, Err(error)),
         };
-        if let Some(tab_id) = &tab_id {
-            close_tab(tab_id);
-        }
+        let closed = tab_id.as_deref().map_or(Ok(()), close_tab);
         if let Some(cwd_dir) = cwd_dir {
             let _ = clear_directory_contents(&cwd_dir);
         }
@@ -5512,6 +5534,10 @@ mod tests {
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left =
             remaining_tabs(&label).expect("the hc layout lists tabs for the zero-leftover check");
+        let terminals_left = leftover_terminals("herdr.tab", tab_id.as_deref())
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -5696,9 +5722,7 @@ mod tests {
             }
             Err(error) => (None, Err(error)),
         };
-        if let Some(space_id) = &space_id {
-            close_workspace(space_id);
-        }
+        let closed = space_id.as_deref().map_or(Ok(()), close_workspace);
         let _ = fs::remove_dir_all(&cwd_dir);
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
@@ -5706,6 +5730,10 @@ mod tests {
             .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(STARTUP_TOPOLOGY_LABEL)
             .expect("the hc layout lists spaces for the zero-leftover check");
+        let terminals_left = leftover_terminals("herdr.space", space_id.as_deref())
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -5847,9 +5875,7 @@ mod tests {
             }
             Err((space_id, error)) => (space_id, Err(error)),
         };
-        if let Some(space_id) = &space_id {
-            close_workspace(space_id);
-        }
+        let closed = space_id.as_deref().map_or(Ok(()), close_workspace);
         let _ = fs::remove_dir_all(&cwd_dir);
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
@@ -5857,6 +5883,10 @@ mod tests {
             .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(PREFETCH_REUSE_LABEL)
             .expect("the hc layout lists spaces for the zero-leftover check");
+        let terminals_left = leftover_terminals("herdr.space", space_id.as_deref())
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -5981,14 +6011,16 @@ mod tests {
             }
             Err(error) => (None, Err(error)),
         };
-        if let Some(tab_id) = &tab_id {
-            close_tab(tab_id);
-        }
+        let closed = tab_id.as_deref().map_or(Ok(()), close_tab);
         let _ = fs::remove_dir_all(&cwd_dir);
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         let tabs_left = remaining_tabs(STARTUP_RACE_LABEL)
             .expect("the hc layout lists tabs for the zero-leftover check");
+        let terminals_left = leftover_terminals("herdr.tab", tab_id.as_deref())
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -6120,9 +6152,7 @@ mod tests {
             }
             Err(error) => (None, Err(error)),
         };
-        if let Some(space_id) = &space_id {
-            close_workspace(space_id);
-        }
+        let closed = space_id.as_deref().map_or(Ok(()), close_workspace);
         let _ = fs::remove_dir_all(&cwd_dir);
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
@@ -6130,6 +6160,10 @@ mod tests {
             .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(STALE_CACHE_LABEL)
             .expect("the hc layout lists spaces for the zero-leftover check");
+        let terminals_left = leftover_terminals("herdr.space", space_id.as_deref())
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -6797,9 +6831,7 @@ mod tests {
             }
             Err((space_id, error)) => (space_id, Err(error)),
         };
-        if let Some(space_id) = &space_id {
-            close_workspace(space_id);
-        }
+        let closed = space_id.as_deref().map_or(Ok(()), close_workspace);
         let _ = fs::remove_dir_all(&cwd_dir);
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
@@ -6807,6 +6839,10 @@ mod tests {
             .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(BOT_DELETE_LABEL)
             .expect("the hc layout lists spaces for the zero-leftover check");
+        let terminals_left = leftover_terminals("herdr.space", space_id.as_deref())
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -6919,9 +6955,7 @@ mod tests {
             }
             Err((space_id, error)) => (space_id, Err(error)),
         };
-        if let Some(space_id) = &space_id {
-            close_workspace(space_id);
-        }
+        let closed = space_id.as_deref().map_or(Ok(()), close_workspace);
         let _ = fs::remove_dir_all(&cwd_dir);
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
@@ -6929,6 +6963,10 @@ mod tests {
             .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(BOT_DELETE_LABEL)
             .expect("the hc layout lists spaces for the zero-leftover check");
+        let terminals_left = leftover_terminals("herdr.space", space_id.as_deref())
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -7014,9 +7052,7 @@ mod tests {
             }
             Err(error) => (None, Err(error)),
         };
-        if let Some(space_id) = &space_id {
-            close_workspace(space_id);
-        }
+        let closed = space_id.as_deref().map_or(Ok(()), close_workspace);
         let _ = fs::remove_dir_all(&cwd_dir);
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
@@ -7024,6 +7060,10 @@ mod tests {
             .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(BOT_DELETE_LABEL)
             .expect("the hc layout lists spaces for the zero-leftover check");
+        let terminals_left = leftover_terminals("herdr.space", space_id.as_deref())
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -7219,9 +7259,14 @@ mod tests {
             }
             Err(error) => errors.push(error),
         }
-        if space_list_result()?
-            .iter()
-            .any(|workspace| ids.contains(workspace.space_id.as_str()))
+        let mut terminals_left = 0;
+        for id in &ids {
+            terminals_left += leftover_terminals("herdr.space", Some(id))?;
+        }
+        if terminals_left > 0
+            || space_list_result()?
+                .iter()
+                .any(|workspace| ids.contains(workspace.space_id.as_str()))
             || guild_channels_for_guild(guild)
                 .await?
                 .iter()
@@ -7428,9 +7473,7 @@ mod tests {
             }
             Err(error) => (None, Err(error)),
         };
-        if let Some(space_id) = &space_id {
-            close_workspace(space_id);
-        }
+        let closed = space_id.as_deref().map_or(Ok(()), close_workspace);
         let _ = fs::remove_dir_all(&cwd_dir);
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
@@ -7438,6 +7481,10 @@ mod tests {
             .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(STARTUP_RECONCILE_LABEL)
             .expect("the hc layout lists spaces for the zero-leftover check");
+        let terminals_left = leftover_terminals("herdr.space", space_id.as_deref())
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -7683,9 +7730,7 @@ mod tests {
             }
             Err(error) => (None, Err(error)),
         };
-        if let Some(space_id) = &space_id {
-            close_workspace(space_id);
-        }
+        let closed = space_id.as_deref().map_or(Ok(()), close_workspace);
         let _ = fs::remove_dir_all(&cwd_dir);
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
@@ -7693,6 +7738,10 @@ mod tests {
             .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(NO_SESSION_LABEL)
             .expect("the hc layout lists spaces for the zero-leftover check");
+        let terminals_left = leftover_terminals("herdr.space", space_id.as_deref())
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -7815,9 +7864,7 @@ mod tests {
             }
             Err(error) => (None, Err(error)),
         };
-        if let Some(space_id) = &space_id {
-            close_workspace(space_id);
-        }
+        let closed = space_id.as_deref().map_or(Ok(()), close_workspace);
         let _ = fs::remove_dir_all(&cwd_dir);
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
@@ -7825,6 +7872,10 @@ mod tests {
             .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(STARTUP_SESSION_SKIP_LABEL)
             .expect("the hc layout lists spaces for the zero-leftover check");
+        let terminals_left = leftover_terminals("herdr.space", space_id.as_deref())
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -7983,9 +8034,7 @@ mod tests {
             }
             Err(error) => (None, Err(error)),
         };
-        if let Some(space_id) = &space_id {
-            close_workspace(space_id);
-        }
+        let closed = space_id.as_deref().map_or(Ok(()), close_workspace);
         let _ = fs::remove_dir_all(&cwd_dir);
 
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
@@ -7993,6 +8042,10 @@ mod tests {
             .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(LATE_SESSION_TOPOLOGY_LABEL)
             .expect("the hc layout lists spaces for the zero-leftover check");
+        let terminals_left = leftover_terminals("herdr.space", space_id.as_deref())
+            .expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
@@ -8174,8 +8227,10 @@ mod tests {
                 }
                 Err(error) => (vec![], Err(error)),
             };
+        let mut closed = Ok(());
         for space_id in &workspace_ids {
-            close_workspace(space_id);
+            let result = close_workspace(space_id);
+            closed = closed.and(result);
         }
         let _ = fs::remove_dir_all(&silent_cwd_dir);
         let _ = clear_directory_contents(&claude_cwd_dir);
@@ -8185,6 +8240,14 @@ mod tests {
             .expect("the hc layout lists tabs for the zero-leftover check");
         let workspaces_left = remaining_workspaces(SESSION_REPORTED_LATER_LABEL)
             .expect("the hc layout lists spaces for the zero-leftover check");
+        let terminals_left: Result<usize, String> = workspace_ids
+            .iter()
+            .map(|space_id| leftover_terminals("herdr.space", Some(space_id)))
+            .sum();
+        let terminals_left =
+            terminals_left.expect("hc lists terminals for the zero-leftover check");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(terminals_left, 0, "named zero-leftover check");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
         assert_eq!(tabs_left, 0, "named zero-leftover check");
