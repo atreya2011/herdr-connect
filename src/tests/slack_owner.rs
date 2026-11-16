@@ -17,8 +17,10 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::{
-    Follower, Workspace, activity_binary_path, herdr_json, matching_tab, passthrough_env_args,
-    read_new_terminal_prompts, resolve_session_path, snapshot_for_pane, transcript_question_answer,
+    Follower, Workspace, activity_binary_path, create_agent_workspace, hc_bridge, matching_tab,
+    passthrough_env_args, read_new_terminal_prompts, remove_finished_terminals,
+    resolve_session_path, send_and_wait, session_start_hook, snapshot_for_pane,
+    transcript_question_answer, wait_for_idle_session,
 };
 use crate::{
     BridgeState, ChatConnection, handle_activity_event, handle_live_event, process_snapshot,
@@ -140,6 +142,7 @@ fn hook_settings(directory: &Path) -> Result<PathBuf, String> {
     let settings = json!({
         "permissions": {"allow": ["Bash(python3 -c *)", "Bash(sleep *)", "Bash(echo *)"], "ask": ["Bash(touch *)"]},
         "hooks": {
+            "SessionStart": session_start_hook()?,
             "PermissionRequest": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command, "timeout": 1200}]}],
             "PreToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": activity, "async": true}]}],
             "Stop": [{"hooks": [{"type": "command", "command": activity, "async": true}]}]
@@ -155,53 +158,35 @@ fn hook_settings(directory: &Path) -> Result<PathBuf, String> {
 }
 
 impl Owned {
-    fn create_workspace(&mut self) -> Result<(), String> {
+    fn create_workspace(&mut self, settings: &Path) -> Result<(), String> {
         let cwd = self
             .directory
             .to_str()
             .ok_or("test directory is not UTF-8")?;
-        let broker = format!("HERDR_CLAUDE_BROKER_SOCKET={cwd}/broker.sock");
-        let mut args = vec![
-            "workspace",
-            "create",
-            "--label",
-            &self.label,
-            "--cwd",
-            cwd,
-            "--no-focus",
-            "--env",
-            &broker,
+        let home = std::env::var("HOME").map_err(|_| "HOME is unset".to_owned())?;
+        let mut argv = vec![
+            json!("env"),
+            json!(format!("HERDR_CLAUDE_BROKER_SOCKET={cwd}/broker.sock")),
         ];
-        let inherited = passthrough_env_args();
-        for value in &inherited {
-            args.extend(["--env", value]);
-        }
-        let created = herdr_json(&args)?;
-        let field = |pointer| {
-            created
-                .pointer(pointer)
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| format!("Herdr creation missing {pointer}"))
-        };
-        self.workspace = Some(Workspace {
-            id: field("/result/workspace/workspace_id")?,
-            tab_id: field("/result/tab/tab_id")?,
-            pane_id: field("/result/root_pane/pane_id")?,
-        });
-        let workspace = self.workspace.as_ref().ok_or("test workspace missing")?;
-        herdr_json(&["tab", "rename", &workspace.tab_id, &self.label])?;
-        herdr_json(&[
-            "tab",
-            "create",
-            "--workspace",
-            &workspace.id,
-            "--label",
-            "testrun-survivor",
-            "--cwd",
-            cwd,
-            "--no-focus",
-        ])?;
+        argv.extend(passthrough_env_args().into_iter().map(Value::from));
+        argv.extend([
+            json!(Path::new(&home).join(".local/bin/claude")),
+            json!("--permission-mode"),
+            json!("manual"),
+            json!("--tools"),
+            json!("Bash,AskUserQuestion,Agent"),
+            json!("--settings"),
+            json!(settings),
+            json!("--append-system-prompt"),
+            json!("You are a real testrun Slack acceptance agent. Follow only the test prompts. Run only their exact commands in this temporary directory. Never inspect secrets or touch other workspaces, tabs, channels, or production data. Never add Co-Authored-By or tool attribution lines. Never commit or push. After a denied command, do not retry or choose another tool. Answer question tools exactly as requested."),
+        ]);
+        let workspace = create_agent_workspace(&self.label, cwd, &Value::Array(argv))?;
+        let space = workspace.id.clone();
+        self.workspace = Some(workspace);
+        hc_bridge::herdr_app(
+            "tab.new",
+            &json!({"space": space, "name": "testrun-survivor", "folder": cwd, "focus": false}),
+        )?;
         Ok(())
     }
 
@@ -227,13 +212,15 @@ impl Owned {
         })
         .await
         .map_err(|_| "test broker readiness timed out".to_owned())??;
-        self.create_workspace()?;
+        self.create_workspace(&settings)?;
         let workspace = self.workspace.as_ref().ok_or("test workspace missing")?;
         let pane = workspace.pane_id.clone();
-        let name = format!("slack-owner-{}", std::process::id());
-        tokio::task::spawn_blocking(move || start_agent(&name, &pane, &settings))
-            .await
-            .map_err(|error| error.to_string())??;
+        tokio::task::spawn_blocking(move || {
+            wait_for_idle_session(&pane)?;
+            send_and_wait(&pane, "Reply with exactly READY and use no tools.")
+        })
+        .await
+        .map_err(|error| error.to_string())??;
         let snapshot = snapshot_for_pane(&workspace.pane_id)?;
         if snapshot.session.is_none() {
             return Err("real Claude agent did not report a session".into());
@@ -337,7 +324,9 @@ impl Owned {
                     .as_ref()
                     .is_some_and(|fixture| fixture.id == workspace.space_id.as_str())
         }) {
-            if let Err(error) = space_close(&workspace.space_id) {
+            if let Err(error) = space_close(&workspace.space_id)
+                .and_then(|()| remove_finished_terminals("herdr.space", &workspace.space_id))
+            {
                 errors.push(error);
             }
         }
@@ -423,25 +412,6 @@ impl Owned {
     }
 }
 
-fn start_agent(name: &str, pane: &str, settings: &Path) -> Result<(), String> {
-    herdr_json(&[
-        "pane",
-        "wait-output",
-        pane,
-        "--match",
-        "╰─",
-        "--timeout",
-        "15000",
-    ])?;
-    let settings = settings.to_str().ok_or("settings path is not UTF-8")?;
-    herdr_json(&[
-        "agent", "start", name, "--kind", "claude", "--pane", pane, "--timeout", "60000", "--",
-        "--permission-mode", "manual", "--tools", "Bash,AskUserQuestion,Agent", "--settings", settings,
-        "--append-system-prompt", "You are a real testrun Slack acceptance agent. Follow only the test prompts. Run only their exact commands in this temporary directory. Never inspect secrets or touch other workspaces, tabs, channels, or production data. Never add Co-Authored-By or tool attribution lines. Never commit or push. After a denied command, do not retry or choose another tool. Answer question tools exactly as requested.",
-        "Reply with exactly READY and use no tools.",
-    ]).map(drop)
-}
-
 impl Driver {
     async fn restart_resume(&mut self) -> Result<(), String> {
         self.ready().await?;
@@ -456,19 +426,9 @@ impl Driver {
         self.state = BridgeState::default();
         let prompt = "Reply with exactly RESTART RESUME OK and use no tools.";
         let pane = self.pane.clone();
-        tokio::task::spawn_blocking(move || {
-            herdr_json(&[
-                "agent",
-                "prompt",
-                &pane,
-                prompt,
-                "--wait",
-                "--timeout",
-                "120000",
-            ])
-        })
-        .await
-        .map_err(|error| error.to_string())??;
+        tokio::task::spawn_blocking(move || send_and_wait(&pane, prompt))
+            .await
+            .map_err(|error| error.to_string())??;
         let before = self
             .connection
             .0
@@ -1329,7 +1289,7 @@ impl Driver {
     }
 
     fn prompt(&self, prompt: &str) -> Result<(), String> {
-        herdr_json(&["agent", "prompt", &self.pane, prompt]).map(drop)
+        hc_bridge::hc(&["send", &self.pane, prompt]).map(drop)
     }
 
     async fn questions(&mut self, channel_url: &str) -> Result<(), String> {
@@ -1380,11 +1340,12 @@ impl Driver {
 
     async fn ready(&mut self) -> Result<String, String> {
         let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        while !self.settled()? {
+        while self.turn_ends == 0 || !self.settled()? {
             tokio::time::timeout_at(ready_deadline, Box::pin(self.pump()))
                 .await
                 .map_err(|_| "real agent bootstrap did not settle".to_owned())??;
         }
+        self.turn_ends = 0;
         self.refresh().await?;
         Ok(format!(
             "https://app.slack.com/client/{}/{}",

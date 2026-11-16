@@ -3162,22 +3162,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn herdr_json(args: &[&str]) -> Result<Value, String> {
-        let output = Command::new("herdr")
-            .args(args)
-            .output()
-            .map_err(|error| format!("herdr {args:?} spawn failed: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "herdr {args:?} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        serde_json::from_slice(&output.stdout)
-            .map_err(|error| format!("herdr {args:?} produced non-JSON stdout: {error}"))
-    }
-
-    #[cfg(unix)]
     fn remaining_tabs(label: &str) -> Result<usize, String> {
         Ok(tab_list_result()?
             .into_iter()
