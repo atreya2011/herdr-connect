@@ -79,6 +79,7 @@ struct BridgeState<C: Chat> {
     terminal_prompt_positions: HashMap<String, (PathBuf, Follower, Follower)>,
     awaiting_first_log: HashMap<String, String>,
     seen_without_session: HashMap<String, SystemTime>,
+    session_less_terminals: HashSet<String>,
     ignore_test_runs: bool,
     mirrored_topology: MirroredTopology,
     saved_positions: Option<LogPositions>,
@@ -100,6 +101,7 @@ impl<C: Chat> Default for BridgeState<C> {
             terminal_prompt_positions: HashMap::new(),
             awaiting_first_log: HashMap::new(),
             seen_without_session: HashMap::new(),
+            session_less_terminals: HashSet::new(),
             ignore_test_runs: false,
             mirrored_topology: MirroredTopology::default(),
             saved_positions: None,
@@ -392,15 +394,15 @@ async fn maybe_sync_fresh_session_topology<C: Chat>(
     discord: &ChatConnection<C>,
     state: &mut BridgeState<C>,
 ) {
-    let previous_status = state
-        .previous
-        .get(snapshot.terminal_id.as_str())
-        .map(String::as_str);
-    if snapshot.session.is_none()
-        || previous_status.is_some_and(|previous| {
-            previous != "unknown"
-                || !matches!(snapshot.agent_status.as_str(), STATUS_IDLE | STATUS_DONE)
-        })
+    let terminal = snapshot.terminal_id.as_str();
+    if snapshot.session.is_none() {
+        state.session_less_terminals.insert(terminal.to_owned());
+        return;
+    }
+    let was_session_less = state.session_less_terminals.remove(terminal);
+    if state.previous.contains_key(terminal)
+        && !(was_session_less
+            && matches!(snapshot.agent_status.as_str(), STATUS_IDLE | STATUS_DONE))
     {
         return;
     }
@@ -1445,6 +1447,9 @@ fn prune_departed_state<C: Chat>(
     state
         .seen_without_session
         .retain(|terminal, _| current_terminals.contains(terminal));
+    state
+        .session_less_terminals
+        .retain(|terminal| current_terminals.contains(terminal));
     state
         .rename_errors_reported
         .retain(|tab_id| current_tabs.contains(tab_id));
