@@ -383,11 +383,14 @@ fn codex_session_in(fd_dir: &Path) -> Result<Option<String>, String> {
         }
         let file = std::fs::File::open(&target)
             .map_err(|error| format!("open {}: {error}", target.display()))?;
-        let mut first = String::new();
+        let mut first = Vec::new();
         BufReader::new(file)
-            .read_line(&mut first)
+            .read_until(b'\n', &mut first)
             .map_err(|error| format!("read {}: {error}", target.display()))?;
-        let meta: Value = serde_json::from_str(&first)
+        if !first.ends_with(b"\n") {
+            return Ok(None);
+        }
+        let meta: Value = serde_json::from_slice(&first)
             .map_err(|error| format!("{} has no session_meta line: {error}", target.display()))?;
         if meta.get("type").and_then(Value::as_str) != Some("session_meta") {
             return Err(format!(
@@ -1055,13 +1058,27 @@ mod tests {
         let sessions = root.join("sessions/2026/11/16");
         std::fs::create_dir_all(&sessions).unwrap();
         let rollout = sessions.join("rollout-2026-11-16T00-00-00-abc.jsonl");
-        std::fs::write(
-            &rollout,
-            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"019a-session\"}}\n{\"type\":\"event\"}\n",
-        )
-        .unwrap();
+        let metadata = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"019a-session\",\"base_instructions\":{\"text\":\"Don’t\"}}}\n{\"type\":\"event\"}\n".as_bytes();
+        let utf8_cut = metadata.iter().position(|byte| !byte.is_ascii()).unwrap() + 1;
+        let first_newline = metadata.iter().position(|byte| *byte == b'\n').unwrap();
+        let cases = [
+            ("empty", 0, None),
+            ("partial_ascii", 17, None),
+            ("partial_utf8", utf8_cut, None),
+            ("unterminated", first_newline, None),
+            ("complete", metadata.len(), Some("019a-session")),
+        ];
+        std::fs::write(&rollout, []).unwrap();
         let open = std::fs::File::open(&rollout).unwrap();
-        let found = codex_session_in(std::path::Path::new("/proc/self/fd"));
+        let mut found = Vec::new();
+        for (name, end, expected) in cases {
+            std::fs::write(&rollout, &metadata[..end]).unwrap();
+            found.push((
+                name,
+                codex_session_in(std::path::Path::new("/proc/self/fd")),
+                expected.map(str::to_owned),
+            ));
+        }
         drop(open);
         let broken = sessions.join("rollout-2026-11-16T00-00-01-def.jsonl");
         std::fs::write(&broken, "{\"type\":\"event\"}\n").unwrap();
@@ -1071,7 +1088,9 @@ mod tests {
         let gone = codex_session_in(std::path::Path::new("/proc/0/fd"));
         std::fs::remove_dir_all(&root).unwrap();
 
-        assert_eq!(found, Ok(Some("019a-session".to_owned())));
+        for (name, result, expected) in found {
+            assert_eq!(result, Ok(expected), "{name}");
+        }
         assert_eq!(
             refused,
             Err(format!(
