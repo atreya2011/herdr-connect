@@ -37,7 +37,8 @@ const ERROR_KEY: &str = "error";
 const ERROR_MESSAGE_KEY: &str = "message";
 const RPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_READ_TIMEOUT: Duration = Duration::from_secs(75);
-const INTERRUPT_STILL_WORKING: &str = "still_working";
+const INTERRUPT_WATCH: Duration = Duration::from_secs(10);
+const INTERRUPT_STOPPED: &str = "stopped";
 
 static RPC_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -676,12 +677,29 @@ pub fn stop_agent(terminal_id: &str) -> Result<(), String> {
     }) {
         return Ok(());
     }
-    let outcome = hc_call("terminal.interrupt", &json!({"terminal": terminal_id}))?;
-    match outcome.get("outcome").and_then(Value::as_str) {
-        Some(INTERRUPT_STILL_WORKING) => {
-            Err(format!("{terminal_id} is still working after the stop key"))
-        }
-        _ => Ok(()),
+    interrupt(terminal_id)
+}
+
+#[derive(Deserialize)]
+struct Interrupted {
+    outcome: String,
+}
+
+fn interrupt(terminal_id: &str) -> Result<(), String> {
+    let result = hc_call_within(
+        "terminal.interrupt",
+        &json!({"terminal": terminal_id, "timeout": INTERRUPT_WATCH.as_secs_f64()}),
+        INTERRUPT_WATCH + RPC_READ_TIMEOUT,
+    )?;
+    let interrupted: Interrupted = serde_json::from_value(result)
+        .map_err(|error| format!("hc terminal.interrupt result: {error}"))?;
+    if interrupted.outcome == INTERRUPT_STOPPED {
+        Ok(())
+    } else {
+        Err(format!(
+            "hc terminal.interrupt on {terminal_id} reported {}",
+            interrupted.outcome
+        ))
     }
 }
 
@@ -806,16 +824,19 @@ fn rename_failure_to_report(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
     use tokio::io::AsyncWriteExt;
 
     use super::{
-        AgentSession, AgentSnapshot, HerdrSpace, HerdrSubscription, HerdrTab, Layout, NAME_WORDS,
-        agents_in, codex_session_in, generated_tab_name, parse_layout, rename_failure_to_report,
-        rings_doorbell, tabs_needing_names,
+        AgentSession, AgentSnapshot, HerdrSpace, HerdrSubscription, HerdrTab, INTERRUPT_WATCH,
+        Layout, NAME_WORDS, agents_in, codex_session_in, generated_tab_name, interrupt,
+        parse_layout, rename_failure_to_report, rings_doorbell, tabs_needing_names,
     };
+
+    const INTERRUPT_TERMINAL: &str = "testrun-interrupt";
 
     fn frame(kind: &str) -> Value {
         json!({"jsonrpc": "2.0", "method": "event", "params": {"type": kind, "seq": 1, "terminal": "t9", "data": {}}})
@@ -1177,5 +1198,64 @@ mod tests {
                 "{tab_id}"
             );
         }
+    }
+
+    fn hc_cli(args: &[&str]) -> Result<Value, String> {
+        let output = Command::new("hc")
+            .args(args)
+            .output()
+            .map_err(|error| format!("hc {}: {error}", args.join(" ")))?;
+        if !output.status.success() {
+            return Err(format!(
+                "hc {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        serde_json::from_slice(&output.stdout)
+            .map_err(|error| format!("hc {} printed no JSON: {error}", args.join(" ")))
+    }
+
+    #[test]
+    fn interrupt_waits_out_the_watch_window_and_reports_an_outcome_other_than_stopped() {
+        let started = hc_cli(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--name",
+            INTERRUPT_TERMINAL,
+            "trap '' INT; sleep 60",
+        ])
+        .expect("hc starts a testrun terminal that ignores ctrl+c");
+        let address = started
+            .get("address")
+            .and_then(Value::as_str)
+            .expect("hc run prints the terminal address")
+            .to_owned();
+        let begun = Instant::now();
+        let interrupted = interrupt(&address);
+        let watched = begun.elapsed();
+        let killed = hc_cli(&["kill", "--json", &address]);
+        let removed = hc_cli(&["rm", "--json", &address]);
+        let left = hc_cli(&["ls", "--all", "--json"]).map(|listed| {
+            listed["terminals"]
+                .as_array()
+                .is_some_and(|terminals| terminals.iter().any(|t| t["address"] == address))
+        });
+        assert_eq!(
+            interrupted,
+            Err(format!(
+                "hc terminal.interrupt on {address} reported unknown"
+            ))
+        );
+        assert!(watched >= INTERRUPT_WATCH, "{watched:?}");
+        killed.expect("hc kills the testrun terminal");
+        removed.expect("hc removes the testrun terminal");
+        assert_eq!(
+            left,
+            Ok(false),
+            "named zero-leftover check: the testrun-interrupt hc terminal"
+        );
     }
 }
