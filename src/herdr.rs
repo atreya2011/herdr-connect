@@ -109,7 +109,109 @@ herdr_id!(SpaceId);
 herdr_id!(TabId);
 herdr_id!(TerminalId);
 
-fn herdr_socket_path() -> Result<PathBuf, String> {
+fn next_rpc_id() -> String {
+    format!(
+        "herdr-connect:{}:{}",
+        std::process::id(),
+        RPC_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1
+    )
+}
+
+fn hc_socket_path() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("HC_SOCKET").filter(|path| !path.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| Path::new(&dir).join("herdr-core/default.sock"))
+        .ok_or_else(|| "XDG_RUNTIME_DIR is not configured and HC_SOCKET is unset".to_owned())
+}
+
+fn rpc_error(method: &str, error: &Value) -> String {
+    format!(
+        "hc {method} failed: {}: {}",
+        error
+            .pointer("/data/kind")
+            .and_then(Value::as_str)
+            .map_or_else(
+                || error
+                    .get(ERROR_CODE_KEY)
+                    .unwrap_or(&Value::Null)
+                    .to_string(),
+                str::to_owned
+            ),
+        error
+            .get(ERROR_MESSAGE_KEY)
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error")
+    )
+}
+
+fn connect_blocking(path: &Path, timeout: Duration) -> Result<UnixStream, String> {
+    let address = SocketAddr::from_pathname(path).map_err(|e| e.to_string())?;
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(UnixStream::connect_addr(&address));
+    });
+    receiver
+        .recv_timeout(timeout)
+        .map_err(|_| format!("connect to {} timed out", path.display()))?
+        .map_err(|e| format!("connect to {} failed: {e}", path.display()))
+}
+
+fn read_response(method: &str, id: &str, stream: impl std::io::Read) -> Result<Value, String> {
+    let mut line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    let response: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    if let Some(error) = response.get(ERROR_KEY) {
+        return Err(rpc_error(method, error));
+    }
+    let returned_id = response
+        .get(RPC_ID_KEY)
+        .and_then(Value::as_str)
+        .unwrap_or("<missing>");
+    if returned_id != id {
+        return Err(format!(
+            "{method} returned response id {returned_id} for request {id}"
+        ));
+    }
+    response
+        .get("result")
+        .cloned()
+        .ok_or_else(|| format!("{method} response has neither result nor error"))
+}
+
+pub fn hc_call(method: &str, params: &Value) -> Result<Value, String> {
+    let path = hc_socket_path()?;
+    let id = next_rpc_id();
+    let request = json!({"jsonrpc": "2.0", RPC_ID_KEY: id, "method": method, "params": params});
+    let mut stream =
+        connect_blocking(&path, Duration::from_secs(4)).map_err(|e| format!("hc {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(4)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+    writeln!(stream, "{request}").map_err(|e| e.to_string())?;
+    read_response(method, &id, stream).map_err(|error| {
+        if error.starts_with("hc ") {
+            error
+        } else {
+            format!("hc {method} failed: {error}")
+        }
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Deserialize)]
+pub struct AgentSession {
+    pub agent: String,
+    pub value: String,
+}
+
+fn legacy_socket_path() -> Result<PathBuf, String> {
     std::env::var_os("HERDR_SOCKET_PATH").map_or_else(
         || {
             std::env::var_os(ENV_HOME)
@@ -119,20 +221,6 @@ fn herdr_socket_path() -> Result<PathBuf, String> {
         },
         |path| Ok(PathBuf::from(path)),
     )
-}
-
-fn next_rpc_id() -> String {
-    format!(
-        "herdr-connect:{}:{}",
-        std::process::id(),
-        RPC_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1
-    )
-}
-
-#[derive(Debug, PartialEq, Eq, Clone, Deserialize)]
-pub struct AgentSession {
-    pub agent: String,
-    pub value: String,
 }
 
 pub fn request_rpc_result(method: &str) -> Result<String, String> {
@@ -148,56 +236,46 @@ fn request_rpc_result_with_params_and_timeout(
     params: &Value,
     read_timeout: Duration,
 ) -> Result<String, String> {
-    let path = herdr_socket_path()?;
+    let path = legacy_socket_path()?;
     let id = next_rpc_id();
-    let request = serde_json::json!({RPC_ID_KEY: id, "method": method, "params": params});
-    let result = (|| -> Result<Value, String> {
-        let address = SocketAddr::from_pathname(&path).map_err(|e| e.to_string())?;
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(UnixStream::connect_addr(&address));
-        });
-        let mut stream = receiver
-            .recv_timeout(Duration::from_secs(4))
-            .map_err(|_| "herdr RPC connect timed out".to_owned())?
-            .map_err(|e| format!("herdr RPC connect failed: {e}"))?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(4)))
-            .map_err(|e| e.to_string())?;
-        stream
-            .set_read_timeout(Some(read_timeout))
-            .map_err(|e| e.to_string())?;
-        writeln!(stream, "{request}").map_err(|e| e.to_string())?;
-        let mut line = String::new();
-        BufReader::new(stream)
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?;
-        let response: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-        if let Some(error) = response.get(ERROR_KEY) {
-            return Err(format!(
-                "herdr {method} failed: {} {}",
-                error.get(ERROR_CODE_KEY).unwrap_or(&Value::Null),
-                error
-                    .get(ERROR_MESSAGE_KEY)
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown error")
-            ));
-        }
-        let returned_id = response
-            .get(RPC_ID_KEY)
-            .and_then(Value::as_str)
-            .unwrap_or("<missing>");
-        if returned_id != id {
-            return Err(format!(
-                "herdr returned response id {returned_id} for request {id}"
-            ));
-        }
-        response
-            .get("result")
-            .cloned()
-            .ok_or_else(|| format!("herdr {method} response has neither result nor error"))
-    })();
-    result.map(|value| value.to_string())
+    let request = json!({RPC_ID_KEY: id, "method": method, "params": params});
+    let mut stream = connect_blocking(&path, Duration::from_secs(4))
+        .map_err(|error| format!("herdr RPC {error}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(4)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(read_timeout))
+        .map_err(|e| e.to_string())?;
+    writeln!(stream, "{request}").map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    let response: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    if let Some(error) = response.get(ERROR_KEY) {
+        return Err(format!(
+            "herdr {method} failed: {} {}",
+            error.get(ERROR_CODE_KEY).unwrap_or(&Value::Null),
+            error
+                .get(ERROR_MESSAGE_KEY)
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error")
+        ));
+    }
+    let returned_id = response
+        .get(RPC_ID_KEY)
+        .and_then(Value::as_str)
+        .unwrap_or("<missing>");
+    if returned_id != id {
+        return Err(format!(
+            "herdr returned response id {returned_id} for request {id}"
+        ));
+    }
+    response
+        .get("result")
+        .map(Value::to_string)
+        .ok_or_else(|| format!("herdr {method} response has neither result nor error"))
 }
 
 pub const PROMPT_ACKNOWLEDGED_UNCONFIRMED: &str = "prompt submitted; Herdr state unconfirmed";
@@ -514,7 +592,7 @@ pub struct HerdrSubscription {
 }
 
 pub async fn subscribe_herdr_events(subscriptions: &[Value]) -> Result<HerdrSubscription, String> {
-    let path = herdr_socket_path()?;
+    let path = legacy_socket_path()?;
     let id = next_rpc_id();
     let request = json!({
         RPC_ID_KEY: id,
