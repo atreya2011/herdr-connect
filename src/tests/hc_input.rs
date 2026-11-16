@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use herdr_connect_rs::{
     ActivityFrame, Discord, PermissionResponder, Slack, SlackRoute, handle_owner_message, hc_call,
-    stop_agent, submit_owner_prompt,
+    list_agents, stop_agent, submit_owner_prompt,
 };
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -17,7 +17,10 @@ use super::hc_bridge::{
     Bridge, Fixture, INPUT_SPACE, chats_without_leftovers, clean_up, close_fixture, discord_thread,
     leftover_spaces, leftover_terminal, slack_channel, start_claude,
 };
-use super::{BlockedCaptureGuild, claude_testrun_dir, thread_messages};
+use super::{
+    BlockedCaptureGuild, QUESTION_FORCE_PROMPT, card_message_ids, claude_testrun_dir,
+    click_component, synthetic_component_interaction, thread_messages, transcript_question_answer,
+};
 
 const INPUT_TAB: &str = "testrun-hc-input";
 const ACCEPTED_REPLY: &str = "accepted: prompt submitted; Herdr state may be unconfirmed";
@@ -388,4 +391,309 @@ async fn long_owner_prompt_to_an_idle_hc_terminal_starts_its_turn() -> Result<()
     let fixture = start_claude(INPUT_SPACE, INPUT_TAB, &claude_cwd()?)?;
     let result = exercise_long_prompt(&fixture).await;
     hc_only_clean_up(&fixture, result).await
+}
+
+enum QuestionAction {
+    Button(usize),
+    Select(&'static [&'static str]),
+    Text(&'static str),
+    TwoQuestions(&'static QuestionAction),
+    TerminalThenButton,
+}
+
+struct QuestionOutcome {
+    card: Option<String>,
+    answered: Vec<Option<String>>,
+    messages: Vec<String>,
+}
+
+async fn click(
+    guild: &BlockedCaptureGuild,
+    responder: &Arc<PermissionResponder<Discord>>,
+    thread: Id<ChannelMarker>,
+    custom_id: String,
+    values: &[&str],
+) -> Result<(), String> {
+    let channel = guild
+        .client
+        .channel(thread)
+        .await
+        .map_err(|error| error.to_string())?
+        .model()
+        .await
+        .map_err(|error| error.to_string())?;
+    let interaction =
+        synthetic_component_interaction(guild.id, &guild.owner_id, &channel, &custom_id, values)?;
+    click_component(responder, interaction).await
+}
+
+async fn answer(
+    guild: &BlockedCaptureGuild,
+    responder: &Arc<PermissionResponder<Discord>>,
+    thread: Id<ChannelMarker>,
+    token: &str,
+    action: &QuestionAction,
+    terminal: &str,
+) -> Result<(), String> {
+    match action {
+        QuestionAction::Button(index) => {
+            click(
+                guild,
+                responder,
+                thread,
+                format!("herdrask:{token}:{index}"),
+                &[],
+            )
+            .await
+        }
+        QuestionAction::Select(values) => {
+            click(
+                guild,
+                responder,
+                thread,
+                format!("herdrask-multi:{token}"),
+                values,
+            )
+            .await
+        }
+        QuestionAction::Text(text) => discord_owner_post(guild, responder, thread, text).await,
+        QuestionAction::TwoQuestions(second) => {
+            let card_before = card_message_ids(guild, thread).await?;
+            click(guild, responder, thread, format!("herdrask:{token}:1"), &[]).await?;
+            let second_token = responder
+                .pending_question_token(&thread)
+                .filter(|next| next != token)
+                .ok_or("the card never moved to the second question")?;
+            if card_message_ids(guild, thread).await? != card_before {
+                return Err("the second question was not edited into the same card".to_owned());
+            }
+            Box::pin(answer(
+                guild,
+                responder,
+                thread,
+                &second_token,
+                second,
+                terminal,
+            ))
+            .await
+        }
+        QuestionAction::TerminalThenButton => {
+            hc_call(
+                "terminal.keys",
+                &json!({"terminal": terminal, "keys": ["1"]}),
+            )?;
+            wait_state(
+                terminal,
+                "the question answered in the terminal",
+                Duration::from_secs(30),
+                |status, _| status != "blocked",
+            )
+            .await?;
+            click(guild, responder, thread, format!("herdrask:{token}:1"), &[]).await
+        }
+    }
+}
+
+async fn exercise_question(
+    guild: &BlockedCaptureGuild,
+    slack: &Arc<Slack>,
+    fixture: &Fixture,
+    prompt: &str,
+    questions: &[&str],
+    action: &QuestionAction,
+) -> Result<QuestionOutcome, String> {
+    let mut bridge = Bridge::start(guild, slack).await?;
+    let (thread, _) = mirrored_routes(&mut bridge, guild, slack, fixture).await?;
+    wait_state(
+        &fixture.terminal,
+        "Claude idle before the question prompt",
+        Duration::from_secs(60),
+        |status, _| status == "idle",
+    )
+    .await?;
+    let terminal = fixture.terminal.clone();
+    let prompt = prompt.to_owned();
+    tokio::task::spawn_blocking(move || submit_owner_prompt(&terminal, &prompt))
+        .await
+        .map_err(|error| error.to_string())??;
+    let responder = Arc::clone(&bridge.discord.connection.1);
+    let carded = bridge
+        .pump("the question card in the Discord thread", || async {
+            Ok(responder.pending_question_token(&thread).is_some())
+        })
+        .await;
+    if let Err(error) = carded {
+        return Err(format!(
+            "{error}; terminal {:?} {:?}; Discord {:?}",
+            terminal_state(&fixture.terminal)?,
+            hc_call("terminal.get", &json!({"terminal": fixture.terminal}))?.get("status"),
+            discord_texts(guild, thread).await?
+        ));
+    }
+    let token = responder
+        .pending_question_token(&thread)
+        .ok_or("the question card token vanished")?;
+    assert_eq!(terminal_state(&fixture.terminal)?.0, "blocked");
+    answer(guild, &responder, thread, &token, action, &fixture.terminal).await?;
+    bridge
+        .pump("the question card resolved after the answer", || async {
+            Ok(discord_texts(guild, thread)
+                .await?
+                .iter()
+                .any(|text| text.starts_with("resolved:"))
+                && matches!(
+                    terminal_state(&fixture.terminal)?.0.as_str(),
+                    "idle" | "done"
+                ))
+        })
+        .await?;
+    let snapshot = list_agents()?
+        .into_iter()
+        .find(|agent| agent.terminal_id == fixture.terminal)
+        .ok_or("the answered terminal has no agent")?;
+    let home = home()?;
+    let answered = questions
+        .iter()
+        .map(|question| transcript_question_answer(&home, &snapshot, question))
+        .collect::<Result<_, _>>()?;
+    let messages = discord_texts(guild, thread).await?;
+    Ok(QuestionOutcome {
+        card: messages
+            .iter()
+            .find(|text| text.starts_with("resolved:"))
+            .cloned(),
+        answered,
+        messages,
+    })
+}
+
+async fn run_question(
+    prompt: &str,
+    questions: &[&str],
+    action: QuestionAction,
+) -> Result<QuestionOutcome, String> {
+    let (guild, slack) = chats_without_leftovers().await?;
+    let fixture = start_claude(INPUT_SPACE, INPUT_TAB, &claude_cwd()?)?;
+    let outcome = Box::pin(exercise_question(
+        &guild, &slack, &fixture, prompt, questions, &action,
+    ))
+    .await;
+    let (result, outcome) = match outcome {
+        Ok(outcome) => (Ok(()), Some(outcome)),
+        Err(error) => (Err(error), None),
+    };
+    clean_up(&guild, &slack, &fixture, result).await?;
+    outcome.ok_or_else(|| "the question exercise returned no outcome".to_owned())
+}
+
+#[tokio::test]
+#[serial]
+async fn hc_question_card_tap_types_the_option_into_the_open_dialog() -> Result<(), String> {
+    let outcome = run_question(
+        super::WRAPPED_QUESTION_FORCE_PROMPT,
+        &[super::WRAPPED_QUESTION],
+        QuestionAction::Button(1),
+    )
+    .await?;
+    assert_eq!(outcome.answered, [Some("Do not run".to_owned())]);
+    assert_eq!(outcome.card.as_deref(), Some("resolved: pane left blocked"));
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn hc_question_card_answered_in_the_terminal_is_retired_without_typing() -> Result<(), String>
+{
+    let outcome = run_question(
+        QUESTION_FORCE_PROMPT,
+        &["Which color?"],
+        QuestionAction::TerminalThenButton,
+    )
+    .await?;
+    assert_eq!(outcome.answered, [Some("Red".to_owned())]);
+    assert_eq!(
+        outcome.card.as_deref(),
+        Some("resolved: answered in the terminal")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn hc_multi_select_question_card_submits_every_picked_option() -> Result<(), String> {
+    let outcome = run_question(
+        super::MULTI_QUESTION_FORCE_PROMPT,
+        &["Which toppings?"],
+        QuestionAction::Select(&["0", "2"]),
+    )
+    .await?;
+    assert_eq!(outcome.answered, [Some("Cheese, Mushrooms".to_owned())]);
+    assert_eq!(outcome.card.as_deref(), Some("resolved: pane left blocked"));
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn hc_question_card_free_text_reply_is_typed_into_the_dialog() -> Result<(), String> {
+    let outcome = run_question(
+        QUESTION_FORCE_PROMPT,
+        &["Which color?"],
+        QuestionAction::Text("purple"),
+    )
+    .await?;
+    assert!(
+        outcome.answered[0]
+            .as_deref()
+            .is_some_and(|answer| answer.contains("purple")),
+        "transcript answer was {:?}",
+        outcome.answered
+    );
+    assert!(
+        outcome
+            .messages
+            .iter()
+            .any(|content| content == "accepted: answer typed into the dialog"),
+        "thread has {:?}",
+        outcome.messages
+    );
+    assert_eq!(outcome.card.as_deref(), Some("resolved: pane left blocked"));
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn hc_two_single_select_question_call_is_answered_from_discord_and_submitted()
+-> Result<(), String> {
+    let outcome = run_question(
+        super::TWO_SINGLE_QUESTION_FORCE_PROMPT,
+        &["Which color?", "Which size?"],
+        QuestionAction::TwoQuestions(&QuestionAction::Button(1)),
+    )
+    .await?;
+    assert_eq!(
+        outcome.answered,
+        [Some("Blue".to_owned()), Some("Large".to_owned())]
+    );
+    assert_eq!(outcome.card.as_deref(), Some("resolved: pane left blocked"));
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn hc_two_question_call_is_answered_from_discord_on_one_card() -> Result<(), String> {
+    let outcome = run_question(
+        super::TWO_QUESTION_FORCE_PROMPT,
+        &["Which color?", "Which toppings?"],
+        QuestionAction::TwoQuestions(&QuestionAction::Select(&["0", "2"])),
+    )
+    .await?;
+    assert_eq!(
+        outcome.answered,
+        [
+            Some("Blue".to_owned()),
+            Some("Cheese, Mushrooms".to_owned())
+        ]
+    );
+    assert_eq!(outcome.card.as_deref(), Some("resolved: pane left blocked"));
+    Ok(())
 }
