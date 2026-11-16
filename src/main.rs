@@ -24,12 +24,12 @@ use herdr_connect_rs::{
     Transition, TransitionMessage, agent_read_detection, create_transition_messages,
     dialog_shows_question, drive_gateway, fetch_startup_owner_identity,
     forget_departed_owner_prompt_suppressions, format_detection_question, hook_timeout,
-    is_postable_transition, label_terminal, list_agents, list_mirrored, live_message_nonce,
-    load_discord_config, name_unlabeled_tabs, read_claude_incremental,
-    read_claude_prompts_incremental, read_codex_incremental, read_codex_prompts_incremental,
-    read_cursor_incremental, read_cursor_prompts_incremental, retain_mirrored, retain_test_runs,
-    route_topology, split_live_message, status_subscriptions, subscribe_herdr_events,
-    tab_list_result, take_owner_prompt_suppression, topology, transition_card_nonce,
+    is_postable_transition, label_terminal, live_message_nonce, load_discord_config,
+    name_unlabeled_tabs, read_claude_incremental, read_claude_prompts_incremental,
+    read_codex_incremental, read_codex_prompts_incremental, read_cursor_incremental,
+    read_cursor_prompts_incremental, retain_mirrored, retain_test_runs, route_topology,
+    split_live_message, subscribe_herdr_events, take_owner_prompt_suppression, topology,
+    transition_card_nonce,
 };
 use herdr_connect_rs::{
     Decision, ENV_HERDR_PANE_ID, HookSession, Interaction, PermissionResponder, PermissionVendor,
@@ -1894,25 +1894,6 @@ fn abort_broker(broker: &mut Option<BrokerTask>) {
     }
 }
 
-fn pane_ids_from_agents(agents: &[AgentSnapshot]) -> Vec<String> {
-    let mut ids: Vec<String> = agents
-        .iter()
-        .map(|agent| agent.terminal_id.to_string())
-        .collect();
-    ids.sort();
-    ids.dedup();
-    ids
-}
-
-fn reconcile_pane_ids(current: &mut Vec<String>, from_snapshot: Vec<String>) -> bool {
-    if *current == from_snapshot {
-        false
-    } else {
-        *current = from_snapshot;
-        true
-    }
-}
-
 #[derive(Debug)]
 struct BridgeInterrupt;
 
@@ -1938,27 +1919,10 @@ fn unwrap_or_shutdown<T>(
 }
 
 struct BridgeRuntime<C: Chat> {
-    lifecycle: HerdrSubscription,
-    pane_ids: Vec<String>,
-    status: Option<HerdrSubscription>,
+    events: HerdrSubscription,
     state: BridgeState<C>,
     live_events: tokio::sync::mpsc::UnboundedReceiver<String>,
     activity_events: tokio::sync::mpsc::UnboundedReceiver<ActivityFrame>,
-}
-
-async fn doorbell_unless_shutdown<C: Chat>(
-    discord: &ChatConnection<C>,
-    state: &mut BridgeState<C>,
-    pane_ids: &mut Vec<String>,
-    status: &mut Option<HerdrSubscription>,
-    stop: &mut tokio::signal::unix::Signal,
-    broker: &mut Option<BrokerTask>,
-) -> bool {
-    unwrap_or_shutdown(
-        doorbell_snapshot(discord, state, pane_ids, status, stop).await,
-        broker,
-    )
-    .is_some()
 }
 
 async fn bridge_event_loop<C: Chat>(
@@ -1970,15 +1934,17 @@ async fn bridge_event_loop<C: Chat>(
 ) -> Result<(), Box<dyn std::error::Error>> {
     loop {
         tokio::select! {
-            result = runtime.lifecycle.next_event() => {
-                if !handle_lifecycle_select_result(result, discord, stop, broker, runtime).await {
-                    break;
+            result = runtime.events.next_doorbell() => {
+                if let Err(error) = result {
+                    bridge_eprintln!("hc event stream error: {error}");
+                    let Some(events) =
+                        unwrap_or_shutdown(subscribe_herdr_events_with_backoff(stop).await, broker)
+                    else {
+                        break;
+                    };
+                    runtime.events = events;
                 }
-            }
-            result = next_status_event(&mut runtime.status) => {
-                if !handle_status_select_result(result, discord, stop, broker, runtime).await {
-                    break;
-                }
+                doorbell_snapshot(discord, &mut runtime.state).await;
             }
             Some(terminal) = runtime.live_events.recv() => {
                 handle_live_event(discord, &terminal, &mut runtime.state).await;
@@ -2009,14 +1975,6 @@ fn spawn_archived_thread_registration<C: Chat>(discord: &ChatConnection<C>) {
             );
         }
     });
-}
-
-fn list_topology(ignore_test_runs: bool) -> Result<(Vec<AgentSnapshot>, Vec<HerdrTab>), String> {
-    if ignore_test_runs {
-        list_mirrored()
-    } else {
-        list_agents().and_then(|agents| tab_list_result().map(|tabs| (agents, tabs)))
-    }
 }
 
 fn scope_topology(
@@ -2065,144 +2023,15 @@ fn spawn_startup_topology_sweep<C: Chat>(
     }
 }
 
-async fn handle_lifecycle_subscribe_error<C: Chat>(
-    error: String,
-    discord: &ChatConnection<C>,
-    stop: &mut tokio::signal::unix::Signal,
-    broker: &mut Option<BrokerTask>,
-    runtime: &mut BridgeRuntime<C>,
-) -> bool {
-    bridge_eprintln!("herdr lifecycle subscribe error: {error}");
-    let Some(next_lifecycle) = unwrap_or_shutdown(
-        subscribe_herdr_events_with_backoff(&discord.0.lifecycle_subscriptions(), stop).await,
-        broker,
-    ) else {
-        return false;
-    };
-    runtime.lifecycle = next_lifecycle;
-    doorbell_unless_shutdown(
-        discord,
-        &mut runtime.state,
-        &mut runtime.pane_ids,
-        &mut runtime.status,
-        stop,
-        broker,
-    )
-    .await
-}
-
-async fn handle_lifecycle_select_result<C: Chat>(
-    result: Result<serde_json::Value, String>,
-    discord: &ChatConnection<C>,
-    stop: &mut tokio::signal::unix::Signal,
-    broker: &mut Option<BrokerTask>,
-    runtime: &mut BridgeRuntime<C>,
-) -> bool {
-    match result {
-        Ok(_event) => {
-            doorbell_unless_shutdown(
-                discord,
-                &mut runtime.state,
-                &mut runtime.pane_ids,
-                &mut runtime.status,
-                stop,
-                broker,
-            )
-            .await
-        }
-        Err(error) => handle_lifecycle_subscribe_error(error, discord, stop, broker, runtime).await,
-    }
-}
-
-async fn handle_status_select_result<C: Chat>(
-    result: Result<serde_json::Value, String>,
-    discord: &ChatConnection<C>,
-    stop: &mut tokio::signal::unix::Signal,
-    broker: &mut Option<BrokerTask>,
-    runtime: &mut BridgeRuntime<C>,
-) -> bool {
-    match result {
-        Ok(_event) => {
-            doorbell_unless_shutdown(
-                discord,
-                &mut runtime.state,
-                &mut runtime.pane_ids,
-                &mut runtime.status,
-                stop,
-                broker,
-            )
-            .await
-        }
-        Err(error) => {
-            bridge_eprintln!("herdr status subscribe error: {error}");
-            let Some(next_status) = unwrap_or_shutdown(
-                subscribe_status_with_backoff(
-                    &mut runtime.pane_ids,
-                    stop,
-                    runtime.state.ignore_test_runs,
-                )
-                .await,
-                broker,
-            ) else {
-                return false;
-            };
-            runtime.status = next_status;
-            doorbell_unless_shutdown(
-                discord,
-                &mut runtime.state,
-                &mut runtime.pane_ids,
-                &mut runtime.status,
-                stop,
-                broker,
-            )
-            .await
-        }
-    }
-}
-
 async fn subscribe_herdr_events_with_backoff(
-    subscriptions: &[serde_json::Value],
     stop: &mut tokio::signal::unix::Signal,
 ) -> Result<HerdrSubscription, BridgeInterrupt> {
     let mut delay = SUBSCRIBE_RETRY_INITIAL;
     loop {
-        match subscribe_herdr_events(subscriptions).await {
+        match subscribe_herdr_events().await {
             Ok(subscription) => return Ok(subscription),
             Err(error) => {
-                bridge_eprintln!("herdr subscribe error: {error}; retrying in {delay:?}");
-                tokio::select! {
-                    () = tokio::time::sleep(delay) => {
-                        delay = delay.saturating_mul(2).min(SUBSCRIBE_RETRY_MAX);
-                    }
-                    _ = tokio::signal::ctrl_c() => return Err(BridgeInterrupt),
-                    _ = stop.recv() => return Err(BridgeInterrupt),
-                }
-            }
-        }
-    }
-}
-
-async fn subscribe_status_with_backoff(
-    pane_ids: &mut Vec<String>,
-    stop: &mut tokio::signal::unix::Signal,
-    ignore_test_runs: bool,
-) -> Result<Option<HerdrSubscription>, BridgeInterrupt> {
-    let mut delay = SUBSCRIBE_RETRY_INITIAL;
-    loop {
-        let outcome: Result<Option<HerdrSubscription>, String> = async {
-            let (agents, _) = list_topology(ignore_test_runs)?;
-            reconcile_pane_ids(pane_ids, pane_ids_from_agents(&agents));
-            if pane_ids.is_empty() {
-                return Ok(None);
-            }
-            let subscription = subscribe_herdr_events(&status_subscriptions(pane_ids)).await?;
-            Ok(Some(subscription))
-        }
-        .await;
-        match outcome {
-            Ok(result) => return Ok(result),
-            Err(error) => {
-                bridge_eprintln!("herdr status subscribe error: {error}; retrying in {delay:?}");
+                bridge_eprintln!("hc subscribe error: {error}; retrying in {delay:?}");
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {
                         delay = delay.saturating_mul(2).min(SUBSCRIBE_RETRY_MAX);
@@ -2282,7 +2111,7 @@ impl MirroredTopology {
 async fn apply_herdr_snapshot<C: Chat>(
     discord: &ChatConnection<C>,
     state: &mut BridgeState<C>,
-) -> Result<Vec<String>, String> {
+) -> Result<(), String> {
     let (all_agents, layout) = topology()?;
     let (agents, spaces, mut tabs) = scope_topology(
         all_agents.clone(),
@@ -2343,34 +2172,12 @@ async fn apply_herdr_snapshot<C: Chat>(
     for snapshot in &agents {
         process_scoped_snapshot(snapshot, &agents, &tabs, discord, state).await;
     }
-    Ok(pane_ids_from_agents(&agents))
-}
-
-async fn doorbell_snapshot<C: Chat>(
-    discord: &ChatConnection<C>,
-    state: &mut BridgeState<C>,
-    pane_ids: &mut Vec<String>,
-    status: &mut Option<HerdrSubscription>,
-    stop: &mut tokio::signal::unix::Signal,
-) -> Result<(), BridgeInterrupt> {
-    match apply_herdr_snapshot(discord, state).await {
-        Ok(from_snapshot) => {
-            if reconcile_pane_ids(pane_ids, from_snapshot) {
-                *status =
-                    subscribe_status_with_backoff(pane_ids, stop, state.ignore_test_runs).await?;
-            }
-        }
-        Err(error) => bridge_eprintln!("herdr snapshot error: {error}"),
-    }
     Ok(())
 }
 
-async fn next_status_event(
-    status: &mut Option<HerdrSubscription>,
-) -> Result<serde_json::Value, String> {
-    match status.as_mut() {
-        Some(stream) => stream.next_event().await,
-        None => std::future::pending().await,
+async fn doorbell_snapshot<C: Chat>(discord: &ChatConnection<C>, state: &mut BridgeState<C>) {
+    if let Err(error) = apply_herdr_snapshot(discord, state).await {
+        bridge_eprintln!("herdr snapshot error: {error}");
     }
 }
 
@@ -2448,40 +2255,19 @@ async fn run_connected_bridge<C: Chat>(
         ..BridgeState::default()
     };
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let Some(lifecycle) = unwrap_or_shutdown(
-        subscribe_herdr_events_with_backoff(&connection.0.lifecycle_subscriptions(), &mut stop)
-            .await,
-        &mut broker,
-    ) else {
-        return Ok(());
-    };
-    let mut pane_ids = Vec::new();
-    let Some(status) = unwrap_or_shutdown(
-        subscribe_status_with_backoff(&mut pane_ids, &mut stop, true).await,
+    let Some(events) = unwrap_or_shutdown(
+        subscribe_herdr_events_with_backoff(&mut stop).await,
         &mut broker,
     ) else {
         return Ok(());
     };
     let mut runtime = BridgeRuntime {
-        lifecycle,
-        pane_ids,
-        status,
+        events,
         state,
         live_events,
         activity_events,
     };
-    if !doorbell_unless_shutdown(
-        &connection,
-        &mut runtime.state,
-        &mut runtime.pane_ids,
-        &mut runtime.status,
-        &mut stop,
-        &mut broker,
-    )
-    .await
-    {
-        return Ok(());
-    }
+    doorbell_snapshot(&connection, &mut runtime.state).await;
     save_log_positions(&mut runtime.state)?;
     spawn_archived_thread_registration(&connection);
     spawn_startup_topology_sweep(
@@ -2524,17 +2310,17 @@ mod tests {
     use super::{
         BridgeState, Client, Discord, Follower, PermissionResponder, SessionPathError,
         TopologyClosure, TopologyRoute, capture_for_with_search_root, fetch_startup_owner_identity,
-        handle_live_event, list_agents, live_log_path, maybe_establish_terminal_prompt_baseline,
+        handle_live_event, live_log_path, maybe_establish_terminal_prompt_baseline,
         next_state_change_sequence, process_snapshot, prune_departed_state,
         read_new_terminal_prompts, resolve_session_path, route_topology, sync_startup_topology,
-        tab_list_result, terminal_prompt_baseline_is_current, unique_existing_path,
+        terminal_prompt_baseline_is_current, unique_existing_path,
     };
     use herdr_connect_rs::{
         AgentSession, AgentSnapshot, Chat, ENV_HERDR_PANE_ID, STATUS_DONE, STATUS_IDLE,
         STATUS_WORKING, VENDOR_CLAUDE, VENDOR_CODEX, VENDOR_CURSOR, fetch_topology_lists,
-        lifecycle_subscriptions, read_claude_incremental, read_codex_incremental,
-        read_cursor_incremental, space_list_result, status_subscriptions, submit_owner_prompt,
-        subscribe_herdr_events, sync_route, transition_card_nonce,
+        list_agents, read_claude_incremental, read_codex_incremental, read_cursor_incremental,
+        space_list_result, submit_owner_prompt, subscribe_herdr_events, sync_route,
+        tab_list_result, transition_card_nonce,
     };
 
     #[test]
@@ -3492,43 +3278,33 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn event_pane_id_at<'a>(event: &'a Value, pointer: &str) -> Option<&'a str> {
-        event.pointer(pointer).and_then(Value::as_str)
-    }
+    const STATUS_STATE_POINTER: &str = "/data/status/state";
 
     #[cfg(unix)]
     async fn wait_for_event(
         sub: &mut herdr_connect_rs::HerdrSubscription,
-        event_name: &str,
-        pane_id: &str,
-        pane_id_pointer: &str,
+        terminal: &str,
         agent_status: Option<&str>,
         bound: Duration,
     ) -> Result<Value, String> {
         let deadline = Instant::now() + bound;
+        let timed_out =
+            || format!("timed out waiting for status terminal={terminal} state={agent_status:?}");
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(format!(
-                    "timed out waiting for {event_name} pane={pane_id} status={agent_status:?}"
-                ));
+                return Err(timed_out());
             }
             let event = tokio::time::timeout(remaining, sub.next_event())
                 .await
-                .map_err(|_| {
-                    format!(
-                        "timed out waiting for {event_name} pane={pane_id} status={agent_status:?}"
-                    )
-                })??;
-            let got = event.get("event").and_then(Value::as_str).unwrap_or("");
-            if got != event_name {
-                continue;
-            }
-            if event_pane_id_at(&event, pane_id_pointer) != Some(pane_id) {
+                .map_err(|_| timed_out())??;
+            if event.get("type").and_then(Value::as_str) != Some("status")
+                || event.get("terminal").and_then(Value::as_str) != Some(terminal)
+            {
                 continue;
             }
             if let Some(status) = agent_status
-                && event.pointer("/data/agent_status").and_then(Value::as_str) != Some(status)
+                && event.pointer(STATUS_STATE_POINTER).and_then(Value::as_str) != Some(status)
             {
                 continue;
             }
@@ -3598,15 +3374,11 @@ mod tests {
         let (tab, cwd_dir) = subscribe_tab_fixture().expect("create testrun tab");
         let result = async {
             report_agent_state(&tab.pane_id, "idle")?;
-            let mut sub =
-                subscribe_herdr_events(&status_subscriptions(std::slice::from_ref(&tab.pane_id)))
-                    .await?;
+            let mut sub = subscribe_herdr_events().await?;
             report_agent_state(&tab.pane_id, "working")?;
             let event = wait_for_event(
                 &mut sub,
-                "pane.agent_status_changed",
                 &tab.pane_id,
-                "/data/pane_id",
                 Some("working"),
                 Duration::from_secs(10),
             )
@@ -3813,15 +3585,11 @@ mod tests {
             &guild.owner_id,
         )
         .await?;
-
-        let subs = status_subscriptions(std::slice::from_ref(&tab.pane_id));
-        let mut sub = subscribe_herdr_events(&subs).await?;
+        let mut sub = subscribe_herdr_events().await?;
         submit_owner_prompt(&tab.pane_id, LIVE_CAPTURE_FORCE_PROMPT)?;
         wait_for_event(
             &mut sub,
-            "pane.agent_status_changed",
             &tab.pane_id,
-            "/data/pane_id",
             Some("working"),
             Duration::from_secs(15),
         )
@@ -3856,13 +3624,12 @@ mod tests {
                         alpha_before_settle = has_alpha(&thread_messages(guild, thread).await?);
                     }
                 }
-                event = wait_for_event(
-                    &mut sub, "pane.agent_status_changed", &tab.pane_id, "/data/pane_id", None,
+                event = wait_for_event(&mut sub, &tab.pane_id, None,
                     Duration::from_secs(30),
                 ) => {
                     let event = event?;
                     if matches!(
-                        event.pointer("/data/agent_status").and_then(Value::as_str),
+                        event.pointer(STATUS_STATE_POINTER).and_then(Value::as_str),
                         Some("done" | "idle")
                     ) {
                         break poll_snapshot(&tab.pane_id, Duration::from_secs(2), |_| true)?;
@@ -4079,15 +3846,11 @@ mod tests {
             &guild.owner_id,
         )
         .await?;
-
-        let subs = status_subscriptions(std::slice::from_ref(&tab.pane_id));
-        let mut sub = subscribe_herdr_events(&subs).await?;
+        let mut sub = subscribe_herdr_events().await?;
         submit_owner_prompt(&tab.pane_id, LIVE_CAPTURE_FORCE_PROMPT)?;
         wait_for_event(
             &mut sub,
-            "pane.agent_status_changed",
             &tab.pane_id,
-            "/data/pane_id",
             Some("working"),
             Duration::from_secs(15),
         )
@@ -4116,13 +3879,12 @@ mod tests {
                 Some(terminal_id) = live_events.recv() => {
                     handle_live_event(&connection, &terminal_id, &mut state).await;
                 }
-                event = wait_for_event(
-                    &mut sub, "pane.agent_status_changed", &tab.pane_id, "/data/pane_id", None,
+                event = wait_for_event(&mut sub, &tab.pane_id, None,
                     Duration::from_secs(30),
                 ) => {
                     let event = event?;
                     if matches!(
-                        event.pointer("/data/agent_status").and_then(Value::as_str),
+                        event.pointer(STATUS_STATE_POINTER).and_then(Value::as_str),
                         Some("done" | "idle")
                     ) {
                         break poll_snapshot(&tab.pane_id, Duration::from_secs(2), |_| true)?;
@@ -4276,8 +4038,7 @@ mod tests {
             tabs,
             terminal,
         } = *fixture;
-        let subs = status_subscriptions(std::slice::from_ref(&tab.pane_id));
-        let mut sub = subscribe_herdr_events(&subs).await?;
+        let mut sub = subscribe_herdr_events().await?;
         let submit_task: tokio::task::JoinHandle<Result<(), String>> = match submission {
             TerminalPromptSubmission::Terminal => {
                 let agent_name = agent_name.to_owned();
@@ -4296,9 +4057,7 @@ mod tests {
         };
         wait_for_event(
             &mut sub,
-            "pane.agent_status_changed",
             &tab.pane_id,
-            "/data/pane_id",
             Some(STATUS_WORKING),
             Duration::from_secs(15),
         )
@@ -4327,17 +4086,12 @@ mod tests {
                 Some(event_terminal) = live_events.recv() => {
                     handle_live_event(connection, &event_terminal, state).await;
                 }
-                event = wait_for_event(
-                    &mut sub,
-                    "pane.agent_status_changed",
-                    &tab.pane_id,
-                    "/data/pane_id",
-                    None,
+                event = wait_for_event(&mut sub, &tab.pane_id, None,
                     Duration::from_secs(30),
                 ) => {
                     let event = event?;
                     if matches!(
-                        event.pointer("/data/agent_status").and_then(Value::as_str),
+                        event.pointer(STATUS_STATE_POINTER).and_then(Value::as_str),
                         Some(STATUS_DONE | STATUS_IDLE)
                     ) {
                         break;
@@ -4377,8 +4131,7 @@ mod tests {
             terminal,
             ..
         } = *fixture;
-        let subs = status_subscriptions(std::slice::from_ref(&tab.pane_id));
-        let mut sub = subscribe_herdr_events(&subs).await?;
+        let mut sub = subscribe_herdr_events().await?;
         let first_pane = tab.pane_id.clone();
         let first_prompt = long_prompt.to_owned();
         let first_task = tokio::task::spawn_blocking(move || {
@@ -4386,9 +4139,7 @@ mod tests {
         });
         wait_for_event(
             &mut sub,
-            "pane.agent_status_changed",
             &tab.pane_id,
-            "/data/pane_id",
             Some(STATUS_WORKING),
             Duration::from_secs(15),
         )
@@ -4422,17 +4173,12 @@ mod tests {
                 Some(event_terminal) = live_events.recv() => {
                     handle_live_event(connection, &event_terminal, state).await;
                 }
-                event = wait_for_event(
-                    &mut sub,
-                    "pane.agent_status_changed",
-                    &tab.pane_id,
-                    "/data/pane_id",
-                    None,
+                event = wait_for_event(&mut sub, &tab.pane_id, None,
                     Duration::from_secs(90),
                 ) => {
                     let event = event?;
                     if matches!(
-                        event.pointer("/data/agent_status").and_then(Value::as_str),
+                        event.pointer(STATUS_STATE_POINTER).and_then(Value::as_str),
                         Some(STATUS_DONE | STATUS_IDLE)
                     ) {
                         let settled = poll_snapshot(&tab.pane_id, Duration::from_secs(2), |_| true)?;
@@ -4734,8 +4480,7 @@ mod tests {
         }
         let mid_turn_prompt =
             format!("Reply with exactly: terminal-origin-{vendor}-mid-turn-{nonce}");
-        let subs = status_subscriptions(std::slice::from_ref(&tab.pane_id));
-        let mut sub = subscribe_herdr_events(&subs).await?;
+        let mut sub = subscribe_herdr_events().await?;
         let pane_id = tab.pane_id.clone();
         let name = agent_name.to_owned();
         let typed = mid_turn_prompt.clone();
@@ -4754,9 +4499,7 @@ mod tests {
         });
         wait_for_event(
             &mut sub,
-            "pane.agent_status_changed",
             &tab.pane_id,
-            "/data/pane_id",
             Some(STATUS_WORKING),
             Duration::from_secs(15),
         )
@@ -4775,16 +4518,11 @@ mod tests {
                 Some(event_terminal) = live_events.recv() => {
                     handle_live_event(connection, &event_terminal, state).await;
                 }
-                event = wait_for_event(
-                    &mut sub,
-                    "pane.agent_status_changed",
-                    &tab.pane_id,
-                    "/data/pane_id",
-                    None,
+                event = wait_for_event(&mut sub, &tab.pane_id, None,
                     Duration::from_secs(90),
                 ) => {
                     if typing_task.is_finished() && matches!(
-                        event?.pointer("/data/agent_status").and_then(Value::as_str),
+                        event?.pointer(STATUS_STATE_POINTER).and_then(Value::as_str),
                         Some(STATUS_DONE | STATUS_IDLE)
                     ) {
                         break;
@@ -5044,15 +4782,7 @@ mod tests {
     ) -> Result<AgentSnapshot, String> {
         let started = Instant::now();
         submit_owner_prompt(pane_id, prompt)?;
-        wait_for_event(
-            sub,
-            "pane.agent_status_changed",
-            pane_id,
-            "/data/pane_id",
-            Some("working"),
-            Duration::from_secs(15),
-        )
-        .await?;
+        wait_for_event(sub, pane_id, Some("working"), Duration::from_secs(15)).await?;
         let working = poll_snapshot(pane_id, Duration::from_secs(10), |s| s.session.is_some())?;
         own(&working, tabs, connection, state).await;
 
@@ -5062,13 +4792,12 @@ mod tests {
                     frames.push(activity_frame_line(started, &frame, state));
                     super::handle_activity_event(connection, frame, state).await;
                 }
-                event = wait_for_event(
-                    sub, "pane.agent_status_changed", pane_id, "/data/pane_id", None,
+                event = wait_for_event(sub, pane_id, None,
                     Duration::from_secs(30),
                 ) => {
                     let event = event?;
                     if matches!(
-                        event.pointer("/data/agent_status").and_then(Value::as_str),
+                        event.pointer(STATUS_STATE_POINTER).and_then(Value::as_str),
                         Some("done" | "idle")
                     ) {
                         break poll_snapshot(pane_id, Duration::from_secs(2), |_| true)?;
@@ -5225,9 +4954,7 @@ mod tests {
             &guild.owner_id,
         )
         .await?;
-
-        let subs = status_subscriptions(std::slice::from_ref(&tab.pane_id));
-        let mut sub = subscribe_herdr_events(&subs).await?;
+        let mut sub = subscribe_herdr_events().await?;
 
         drive_one_activity_turn(
             &tab.pane_id,
@@ -6133,9 +5860,7 @@ mod tests {
         own(&idle, tabs, &connection, &mut state).await;
         let route = route_topology(agents, tabs, &terminal)?;
         let thread = connection.0.sync_route(&route).await?;
-
-        let subs = status_subscriptions(std::slice::from_ref(&tab.pane_id));
-        let mut sub = subscribe_herdr_events(&subs).await?;
+        let mut sub = subscribe_herdr_events().await?;
 
         drive_one_activity_turn(
             &tab.pane_id,
@@ -8186,21 +7911,11 @@ mod tests {
 
     #[cfg(unix)]
     async fn wait_for_owner_deletion_close(
-        lifecycle: &mut herdr_connect_rs::HerdrSubscription,
         notices: &tokio::sync::Mutex<std::sync::mpsc::Receiver<String>>,
-        event: &str,
+        closed: &str,
         id: &str,
-        pointer: &str,
     ) -> Result<(), String> {
-        let waiting = wait_for_event(
-            lifecycle,
-            event,
-            id,
-            pointer,
-            None,
-            Duration::from_secs(20 * 60),
-        );
-        tokio::pin!(waiting);
+        let deadline = Instant::now() + Duration::from_secs(20 * 60);
         loop {
             let errors: Vec<_> = notices
                 .lock()
@@ -8209,10 +7924,21 @@ mod tests {
                 .filter(|notice| notice.contains("error"))
                 .collect();
             expect_no_deletion_errors(&errors)?;
-            tokio::select! {
-                result = &mut waiting => return result.map(drop),
-                () = tokio::time::sleep(Duration::from_millis(200)) => {}
+            let layout = tokio::task::spawn_blocking(herdr_connect_rs::layout)
+                .await
+                .map_err(|error| error.to_string())??;
+            let open = if closed == "tab" {
+                layout.tabs.iter().any(|tab| tab.tab_id == id)
+            } else {
+                layout.spaces.iter().any(|space| space.space_id == id)
+            };
+            if !open {
+                return Ok(());
             }
+            if Instant::now() > deadline {
+                return Err(format!("the Herdr {closed} {id} stayed open"));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 
@@ -8248,17 +7974,16 @@ mod tests {
             .name
             .as_deref()
             .ok_or("the test thread has no name")?;
-        let mut lifecycle = subscribe_herdr_events(&lifecycle_subscriptions()).await?;
         let (gateway, notices) = start_owner_deletion_gateway(&connection).await?;
         let notices = tokio::sync::Mutex::new(notices);
         println!("OWNER ACTION: delete thread {thread_name}, then delete channel {channel_name}.");
         let result = async {
             let cases = [
-                ("thread", AuditLogEventType::ThreadDelete, thread.id, "tab_closed", second_tab.tab_id.as_str(), "/data/tab_id"),
-                ("channel", AuditLogEventType::ChannelDelete, channel.id, "workspace_closed", workspace.id.as_str(), "/data/workspace_id"),
+                ("thread", AuditLogEventType::ThreadDelete, thread.id, "tab", second_tab.tab_id.as_str()),
+                ("channel", AuditLogEventType::ChannelDelete, channel.id, "space", workspace.id.as_str()),
             ];
-            for (kind, action, target, event, id, pointer) in cases {
-                let waited = wait_for_owner_deletion_close(&mut lifecycle, &notices, event, id, pointer).await;
+            for (kind, action, target, closed, id) in cases {
+                let waited = wait_for_owner_deletion_close(&notices, closed, id).await;
                 if waited.is_ok() {
                     println!("OWNER AUDIT: first gateway read found owner entry for {kind}: true (Herdr close observed)");
                 } else {

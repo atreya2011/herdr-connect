@@ -7,7 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use herdr_connect_rs::{
     AgentSnapshot, Chat, ChatError, Closed, Inbound, LogPositions, PermissionResponder, Slack,
-    SlackRoute, handle_component, handle_owner_message, space_list_result, workspace_close,
+    SlackRoute, handle_component, handle_owner_message, space_list_result, tab_list_result,
+    workspace_close,
 };
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -21,7 +22,7 @@ use super::{
 };
 use crate::{
     BridgeState, ChatConnection, handle_activity_event, handle_live_event, process_snapshot,
-    route_topology, save_log_positions, tab_list_result,
+    route_topology, save_log_positions,
 };
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(20 * 60);

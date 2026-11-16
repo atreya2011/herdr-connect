@@ -232,9 +232,6 @@ pub trait Chat: Send + Sync + Sized + 'static {
     ) -> impl Future<Output = Result<(), ChatError>> + Send {
         async { Ok(()) }
     }
-    fn lifecycle_subscriptions(&self) -> Vec<serde_json::Value> {
-        crate::lifecycle_subscriptions()
-    }
     fn topology_changed(&self) -> impl Future<Output = Result<(), ChatError>> + Send {
         async { Ok(()) }
     }

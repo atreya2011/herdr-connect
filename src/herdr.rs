@@ -21,14 +21,11 @@ pub const STATUS_WORKING: &str = "working";
 pub const STATUS_BLOCKED: &str = "blocked";
 pub const STATUS_DONE: &str = "done";
 
-pub const EVENT_KEY: &str = "event";
-
 pub const TEST_RUN_PREFIX: &str = "testrun-";
 
 pub const SESSION_LABEL: &str = "herdr-connect.session";
 pub const ENV_HC_TERMINAL_ID: &str = "HC_TERMINAL_ID";
 
-const SUBSCRIPTION_TYPE_KEY: &str = "type";
 const LAYOUT_DOC: &str = "herdr-app";
 const TAB_LABEL: &str = "herdr.tab";
 const APP_CLAUDE: &str = "claude-code";
@@ -539,6 +536,96 @@ pub fn list_mirrored() -> Result<(Vec<AgentSnapshot>, Vec<HerdrTab>), String> {
     Ok((agents, tabs))
 }
 
+pub struct HerdrSubscription {
+    reader: tokio::io::BufReader<tokio::net::UnixStream>,
+    line_buffer: Vec<u8>,
+}
+
+pub async fn subscribe_herdr_events() -> Result<HerdrSubscription, String> {
+    let path = hc_socket_path()?;
+    let id = next_rpc_id();
+    let request = json!({
+        "jsonrpc": "2.0",
+        RPC_ID_KEY: id,
+        "method": "events.subscribe",
+        "params": {},
+    });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let mut stream = tokio::net::UnixStream::connect(&path)
+            .await
+            .map_err(|error| format!("hc events.subscribe connect failed: {error}"))?;
+        stream
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
+        stream.flush().await.map_err(|error| error.to_string())?;
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut line = String::new();
+        let read = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            return Err("hc events.subscribe stream closed before its result".to_owned());
+        }
+        read_response("hc events.subscribe", &id, line.as_bytes())?;
+        Ok(HerdrSubscription {
+            reader,
+            line_buffer: Vec::new(),
+        })
+    })
+    .await
+    .map_err(|_| "hc events.subscribe timed out".to_owned())?
+}
+
+fn rings_doorbell(frame: &Value) -> Result<bool, String> {
+    if let Some(error) = frame.get(ERROR_KEY) {
+        return Err(rpc_error("events.subscribe", error));
+    }
+    Ok(match frame.get("method").and_then(Value::as_str) {
+        Some("heartbeat") => false,
+        Some("event") => !matches!(
+            frame.pointer("/params/type").and_then(Value::as_str),
+            Some("heartbeat" | "size")
+        ),
+        _ => true,
+    })
+}
+
+impl HerdrSubscription {
+    async fn next_frame(&mut self) -> Result<Value, String> {
+        let read = self
+            .reader
+            .read_until(b'\n', &mut self.line_buffer)
+            .await
+            .map_err(|error| error.to_string())?;
+        if read == 0 || !self.line_buffer.ends_with(b"\n") {
+            return Err("hc event stream closed".to_owned());
+        }
+        serde_json::from_slice(&std::mem::take(&mut self.line_buffer))
+            .map_err(|error| format!("hc event stream sent malformed JSON: {error}"))
+    }
+
+    pub async fn next_doorbell(&mut self) -> Result<(), String> {
+        loop {
+            if rings_doorbell(&self.next_frame().await?)? {
+                return Ok(());
+            }
+        }
+    }
+
+    pub async fn next_event(&mut self) -> Result<Value, String> {
+        loop {
+            let mut frame = self.next_frame().await?;
+            if rings_doorbell(&frame)?
+                && frame.get("method").and_then(Value::as_str) == Some("event")
+            {
+                return Ok(frame.get_mut("params").map(Value::take).unwrap_or_default());
+            }
+        }
+    }
+}
+
 fn legacy_socket_path() -> Result<PathBuf, String> {
     std::env::var_os("HERDR_SOCKET_PATH").map_or_else(
         || {
@@ -756,124 +843,6 @@ fn rename_failure_to_report(
     }
 }
 
-#[must_use]
-pub fn lifecycle_subscriptions() -> Vec<Value> {
-    vec![
-        json!({SUBSCRIPTION_TYPE_KEY: "pane.created"}),
-        json!({SUBSCRIPTION_TYPE_KEY: "pane.closed"}),
-        json!({SUBSCRIPTION_TYPE_KEY: "pane.agent_detected"}),
-        json!({SUBSCRIPTION_TYPE_KEY: "tab.closed"}),
-        json!({SUBSCRIPTION_TYPE_KEY: "workspace.closed"}),
-    ]
-}
-
-#[must_use]
-pub fn status_subscriptions(pane_ids: &[String]) -> Vec<Value> {
-    pane_ids
-        .iter()
-        .map(|pane_id| json!({SUBSCRIPTION_TYPE_KEY: "pane.agent_status_changed", "pane_id": pane_id}))
-        .collect()
-}
-
-pub struct HerdrSubscription {
-    reader: tokio::io::BufReader<tokio::net::UnixStream>,
-    line_buffer: Vec<u8>,
-}
-
-pub async fn subscribe_herdr_events(subscriptions: &[Value]) -> Result<HerdrSubscription, String> {
-    let path = legacy_socket_path()?;
-    let id = next_rpc_id();
-    let request = json!({
-        RPC_ID_KEY: id,
-        "method": "events.subscribe",
-        "params": {"subscriptions": subscriptions},
-    });
-    tokio::time::timeout(Duration::from_secs(4), async {
-        let mut stream = tokio::net::UnixStream::connect(&path)
-            .await
-            .map_err(|error| format!("herdr subscribe connect failed: {error}"))?;
-        stream
-            .write_all(format!("{request}\n").as_bytes())
-            .await
-            .map_err(|error| error.to_string())?;
-        stream.flush().await.map_err(|error| error.to_string())?;
-        let mut reader = tokio::io::BufReader::new(stream);
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|error| error.to_string())?;
-        if read == 0 {
-            return Err("herdr subscribe stream closed before ack".to_owned());
-        }
-        let response: Value = serde_json::from_str(&line).map_err(|error| error.to_string())?;
-        if let Some(error) = response.get(ERROR_KEY) {
-            return Err(format!(
-                "herdr events.subscribe failed: {} {}",
-                error.get(ERROR_CODE_KEY).unwrap_or(&Value::Null),
-                error
-                    .get(ERROR_MESSAGE_KEY)
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown error")
-            ));
-        }
-        let returned_id = response
-            .get(RPC_ID_KEY)
-            .and_then(Value::as_str)
-            .unwrap_or("<missing>");
-        if returned_id != id {
-            return Err(format!(
-                "herdr returned response id {returned_id} for request {id}"
-            ));
-        }
-        let started = response
-            .pointer("/result/type")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if started != "subscription_started" {
-            return Err(format!(
-                "herdr events.subscribe ack was not subscription_started: {response}"
-            ));
-        }
-        Ok(HerdrSubscription {
-            reader,
-            line_buffer: Vec::new(),
-        })
-    })
-    .await
-    .map_err(|_| "herdr subscribe connect timed out".to_owned())?
-}
-
-impl HerdrSubscription {
-    pub async fn next_event(&mut self) -> Result<Value, String> {
-        let read = self
-            .reader
-            .read_until(b'\n', &mut self.line_buffer)
-            .await
-            .map_err(|error| error.to_string())?;
-        if read == 0 || !self.line_buffer.ends_with(b"\n") {
-            return Err("herdr subscribe stream closed".to_owned());
-        }
-        let line = String::from_utf8(std::mem::take(&mut self.line_buffer))
-            .map_err(|error| error.to_string())?;
-        let value: Value = serde_json::from_str(&line).map_err(|error| error.to_string())?;
-        if let Some(error) = value.get(ERROR_KEY) {
-            return Err(format!(
-                "herdr subscribe event error: {} {}",
-                error.get(ERROR_CODE_KEY).unwrap_or(&Value::Null),
-                error
-                    .get(ERROR_MESSAGE_KEY)
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown error")
-            ));
-        }
-        if value.get(EVENT_KEY).and_then(Value::as_str).is_none() {
-            return Err(format!("herdr subscribe line was not an event: {value}"));
-        }
-        Ok(value)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -884,22 +853,55 @@ mod tests {
     use super::{
         AgentSession, AgentSnapshot, HerdrSpace, HerdrSubscription, HerdrTab, Layout, NAME_WORDS,
         acknowledge_prompt_result, agents_in, codex_session_in, generated_tab_name, parse_layout,
-        rename_failure_to_report, tabs_needing_names,
+        rename_failure_to_report, rings_doorbell, tabs_needing_names,
     };
 
+    fn frame(kind: &str) -> Value {
+        json!({"jsonrpc": "2.0", "method": "event", "params": {"type": kind, "seq": 1, "terminal": "t9", "data": {}}})
+    }
+
+    #[test]
+    fn every_hc_event_except_heartbeat_and_size_rings_the_doorbell() {
+        let cases = [
+            (
+                json!({"jsonrpc": "2.0", "method": "heartbeat", "params": {"seq": 547}}),
+                Ok(false),
+            ),
+            (frame("size"), Ok(false)),
+            (frame("heartbeat"), Ok(false)),
+            (frame("status"), Ok(true)),
+            (frame("created"), Ok(true)),
+            (frame("finished"), Ok(true)),
+            (frame("removed"), Ok(true)),
+            (frame("labels"), Ok(true)),
+            (frame("foreground"), Ok(true)),
+            (frame("doc"), Ok(true)),
+            (frame("missed"), Ok(true)),
+            (
+                json!({"jsonrpc": "2.0", "error": {"code": -32000, "message": "gone", "data": {"kind": "unavailable"}}}),
+                Err("hc events.subscribe failed: unavailable: gone".to_owned()),
+            ),
+        ];
+        for (frame, expected) in cases {
+            assert_eq!(rings_doorbell(&frame), expected, "{frame}");
+        }
+    }
+
     #[tokio::test]
-    async fn next_event_survives_cancellation_across_a_split_write() {
+    async fn next_doorbell_skips_quiet_frames_and_survives_cancellation_across_a_split_write() {
         let (mut server, client) = tokio::net::UnixStream::pair().expect("unix socket pair");
         let mut subscription = HerdrSubscription {
             reader: tokio::io::BufReader::new(client),
             line_buffer: Vec::new(),
         };
-        let line = format!(
-            "{}\n",
-            json!({"event": "pane.agent_status_changed", "data": {"pane_id": "p1"}})
+        let quiet = format!(
+            "{}\n{}\n",
+            json!({"jsonrpc": "2.0", "method": "heartbeat", "params": {"seq": 1}}),
+            frame("size")
         );
-        let split_at = line.len() / 2;
-        let (first_half, second_half) = line.split_at(split_at);
+        server.write_all(quiet.as_bytes()).await.unwrap();
+        let line = format!("{}\n", frame("status"));
+        let (first_half, second_half) = line.split_at(line.len() / 2);
         server.write_all(first_half.as_bytes()).await.unwrap();
         server.flush().await.unwrap();
 
@@ -908,25 +910,27 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
             server.write_all(second_half.as_bytes()).await.unwrap();
             server.flush().await.unwrap();
+            server
         });
 
         let mut competing_branch_ticks = 0;
-        let event = loop {
+        let rung = loop {
             tokio::select! {
-                result = subscription.next_event() => break result,
+                result = subscription.next_doorbell() => break result,
                 () = tokio::time::sleep(Duration::from_millis(50)) => { competing_branch_ticks += 1; }
             }
         };
-        writer.await.unwrap();
+        let server = writer.await.unwrap();
 
         assert!(
             competing_branch_ticks > 0,
             "the competing branch must actually have fired to exercise cancellation"
         );
-        let event = event.expect("the event parses intact despite repeated cancellation");
+        assert_eq!(rung, Ok(()));
+        drop(server);
         assert_eq!(
-            event.get("event").and_then(Value::as_str),
-            Some("pane.agent_status_changed")
+            subscription.next_doorbell().await,
+            Err("hc event stream closed".to_owned())
         );
     }
 

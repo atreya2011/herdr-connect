@@ -135,14 +135,6 @@ impl Chat for Slack {
         self.use_status_message(route, message).await;
         self.track_working(route, true).await
     }
-    fn lifecycle_subscriptions(&self) -> Vec<serde_json::Value> {
-        let mut subscriptions = crate::lifecycle_subscriptions();
-        subscriptions.extend([
-            serde_json::json!({"type":"workspace.renamed"}),
-            serde_json::json!({"type":"tab.renamed"}),
-        ]);
-        subscriptions
-    }
     async fn topology_changed(&self) -> Result<(), ChatError> {
         self.refresh_names().await
     }

@@ -565,15 +565,6 @@ impl Chat for Discord {
         self.scope
     }
 
-    fn lifecycle_subscriptions(&self) -> Vec<serde_json::Value> {
-        let mut subscriptions = crate::lifecycle_subscriptions();
-        subscriptions.extend([
-            serde_json::json!({"type":"workspace.renamed"}),
-            serde_json::json!({"type":"tab.renamed"}),
-        ]);
-        subscriptions
-    }
-
     async fn topology_changed(&self) -> Result<(), ChatError> {
         self.refresh_names().await
     }
