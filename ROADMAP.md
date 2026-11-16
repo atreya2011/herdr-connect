@@ -24,7 +24,6 @@ Every production Discord workspace channel and Slack tab channel created under o
 - Owner-prompt echo suppression holds one entry per submission for the whole process. With the Discord and Slack mirrors in one process, the first mirror consumes it, and Slack posted an owner prompt as a terminal prompt.
 - In a short turn, a tool-call activity frame that arrives after hc status leaves `working` is dropped, because a tool-call frame needs a `working` agent with a session.
 - A multi-select question card did not reach Discord in 1 of 10 runs; the card waits for `Type something` on the terminal screen and for the pending question in the vendor log.
-- `owner_renames_and_archives_in_slack_reach_herdr` timed out once waiting for the Slack rename event in a full run and passed alone.
 
 ### Cursor in hc
 

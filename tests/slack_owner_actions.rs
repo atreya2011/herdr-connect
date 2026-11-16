@@ -66,7 +66,7 @@ mod real_slack {
         what: &str,
         mut wanted: impl FnMut(Inbound<Slack>) -> Option<T>,
     ) -> Result<T, String> {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(90), async {
             loop {
                 match slack.next_event().await {
                     Some(Ok(event)) => {
@@ -80,7 +80,7 @@ mod real_slack {
             }
         })
         .await
-        .map_err(|_| format!("no {what} within 30 seconds"))?
+        .map_err(|_| format!("no {what} within 90 seconds"))?
     }
 
     async fn rename_as_owner(
