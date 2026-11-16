@@ -18,17 +18,18 @@ use herdr_connect_rs::{
 use herdr_connect_rs::{
     AgentLogCapture, AgentSession, AgentSnapshot, Chat, ChatError, ChatScope, Discord,
     ENV_DISCORD_GUILD_ID, ENV_DISCORD_OWNER_ID, ENV_DISCORD_TOKEN, ENV_HC_TERMINAL_ID, ENV_HOME,
-    EVENT_KEY, Follower, HerdrSubscription, HerdrTab, LogPositions, OwnerIdentity, Question,
-    SESSION_LABEL, STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Slack, TerminalId,
-    TopologyCache, TopologyClosure, TopologyRoute, Transition, TransitionMessage,
-    agent_read_detection, create_transition_messages, dialog_shows_question, drive_gateway,
-    fetch_startup_owner_identity, forget_departed_owner_prompt_suppressions,
-    format_detection_question, hook_timeout, is_postable_transition, label_terminal, list_agents,
-    list_mirrored, live_message_nonce, load_discord_config, name_unlabeled_tabs,
-    read_claude_incremental, read_claude_prompts_incremental, read_codex_incremental,
-    read_codex_prompts_incremental, read_cursor_incremental, read_cursor_prompts_incremental,
-    route_topology, space_list_result, split_live_message, status_subscriptions,
-    subscribe_herdr_events, tab_list_result, take_owner_prompt_suppression, transition_card_nonce,
+    Follower, HerdrSpace, HerdrSubscription, HerdrTab, Layout, LogPositions, OwnerIdentity,
+    Question, SESSION_LABEL, STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Slack,
+    SpaceId, TEST_RUN_PREFIX, TabId, TerminalId, TopologyCache, TopologyClosure, TopologyRoute,
+    Transition, TransitionMessage, agent_read_detection, create_transition_messages,
+    dialog_shows_question, drive_gateway, fetch_startup_owner_identity,
+    forget_departed_owner_prompt_suppressions, format_detection_question, hook_timeout,
+    is_postable_transition, label_terminal, list_agents, list_mirrored, live_message_nonce,
+    load_discord_config, name_unlabeled_tabs, read_claude_incremental,
+    read_claude_prompts_incremental, read_codex_incremental, read_codex_prompts_incremental,
+    read_cursor_incremental, read_cursor_prompts_incremental, retain_mirrored, retain_test_runs,
+    route_topology, split_live_message, status_subscriptions, subscribe_herdr_events,
+    tab_list_result, take_owner_prompt_suppression, topology, transition_card_nonce,
 };
 use herdr_connect_rs::{
     Decision, ENV_HERDR_PANE_ID, HookSession, Interaction, PermissionResponder, PermissionVendor,
@@ -78,7 +79,7 @@ struct BridgeState<C: Chat> {
     awaiting_first_log: HashMap<String, String>,
     seen_without_session: HashMap<String, SystemTime>,
     ignore_test_runs: bool,
-    mirrored_topology: HashSet<String>,
+    mirrored_topology: MirroredTopology,
     saved_positions: Option<LogPositions>,
 }
 
@@ -98,7 +99,7 @@ impl<C: Chat> Default for BridgeState<C> {
             awaiting_first_log: HashMap::new(),
             seen_without_session: HashMap::new(),
             ignore_test_runs: false,
-            mirrored_topology: HashSet::new(),
+            mirrored_topology: MirroredTopology::default(),
             saved_positions: None,
         }
     }
@@ -1172,8 +1173,9 @@ async fn handle_live_event<C: Chat>(
     };
     let (path, start_position, route) = (watch.path.clone(), watch.follower, watch.route.clone());
     if state.ignore_test_runs
-        && (!state.mirrored_topology.contains(&route.space_id)
-            || !state.mirrored_topology.contains(&route.tab_id))
+        && !state
+            .mirrored_topology
+            .contains(&route.space_id, &route.tab_id)
     {
         return;
     }
@@ -1273,8 +1275,9 @@ async fn handle_activity_event<C: Chat>(
         return;
     }
     if state.ignore_test_runs
-        && (!state.mirrored_topology.contains(&frame.space_id)
-            || !state.mirrored_topology.contains(&frame.tab_id))
+        && !state
+            .mirrored_topology
+            .contains(&frame.space_id, &frame.tab_id)
     {
         return;
     }
@@ -1901,19 +1904,6 @@ fn pane_ids_from_agents(agents: &[AgentSnapshot]) -> Vec<String> {
     ids
 }
 
-fn lifecycle_closure(event: &serde_json::Value) -> Option<TopologyClosure> {
-    match event.get(EVENT_KEY)?.as_str()? {
-        "tab_closed" => Some(TopologyClosure::Tab {
-            space_id: event.pointer("/data/workspace_id")?.as_str()?.to_owned(),
-            tab_id: event.pointer("/data/tab_id")?.as_str()?.to_owned(),
-        }),
-        "workspace_closed" => Some(TopologyClosure::Space {
-            space_id: event.pointer("/data/workspace_id")?.as_str()?.to_owned(),
-        }),
-        _ => None,
-    }
-}
-
 fn reconcile_pane_ids(current: &mut Vec<String>, from_snapshot: Vec<String>) -> bool {
     if *current == from_snapshot {
         false
@@ -2010,46 +2000,6 @@ async fn bridge_event_loop<C: Chat>(
     Ok(())
 }
 
-async fn apply_lifecycle_event<C: Chat>(
-    event: &serde_json::Value,
-    discord: &ChatConnection<C>,
-    stop: &mut tokio::signal::unix::Signal,
-    broker: &mut Option<BrokerTask>,
-    runtime: &mut BridgeRuntime<C>,
-) -> bool {
-    if matches!(
-        event.get("event").and_then(serde_json::Value::as_str),
-        Some("workspace_renamed" | "tab_renamed")
-    ) && let Err(error) = discord.0.topology_changed().await
-    {
-        bridge_eprintln!("chat topology rename error: {error}");
-    }
-    if let Some(closure) = lifecycle_closure(event) {
-        let id = match &closure {
-            TopologyClosure::Tab { tab_id, .. } => tab_id,
-            TopologyClosure::Space { space_id } => space_id,
-        };
-        if !runtime.state.ignore_test_runs || runtime.state.mirrored_topology.contains(id) {
-            match discord.1.chat().close_topology(&closure).await {
-                Ok(()) => {
-                    runtime.state.mirrored_topology.remove(id);
-                }
-                Err(error) => bridge_eprintln!("herdr topology closure error: {error}"),
-            }
-        }
-    }
-
-    doorbell_unless_shutdown(
-        discord,
-        &mut runtime.state,
-        &mut runtime.pane_ids,
-        &mut runtime.status,
-        stop,
-        broker,
-    )
-    .await
-}
-
 fn spawn_archived_thread_registration<C: Chat>(discord: &ChatConnection<C>) {
     let chat = discord.1.chat().clone();
     tokio::spawn(async move {
@@ -2069,23 +2019,34 @@ fn list_topology(ignore_test_runs: bool) -> Result<(Vec<AgentSnapshot>, Vec<Herd
     }
 }
 
+fn scope_topology(
+    mut agents: Vec<AgentSnapshot>,
+    layout: &Layout,
+    scope: ChatScope,
+    ignore_test_runs: bool,
+) -> (Vec<AgentSnapshot>, Vec<HerdrSpace>, Vec<HerdrTab>) {
+    let mut tabs = layout.tabs.clone();
+    let mut spaces = layout.spaces.clone();
+    if scope == ChatScope::TestRuns {
+        retain_test_runs(&mut agents, &mut tabs, &layout.spaces);
+        spaces.retain(|space| space.label.starts_with(TEST_RUN_PREFIX));
+    }
+    if ignore_test_runs {
+        retain_mirrored(&mut agents, &mut tabs, &layout.spaces);
+        spaces.retain(|space| !space.label.starts_with(TEST_RUN_PREFIX));
+    }
+    (agents, spaces, tabs)
+}
+
 fn spawn_startup_topology_sweep<C: Chat>(
     discord: &ChatConnection<C>,
     rename_errors_reported: &mut HashSet<String>,
     ignore_test_runs: bool,
 ) {
-    match list_topology(ignore_test_runs) {
-        Ok((mut agents, mut tabs)) => {
-            if discord.0.scope() == ChatScope::TestRuns {
-                let workspaces = match space_list_result() {
-                    Ok(workspaces) => workspaces,
-                    Err(error) => {
-                        bridge_eprintln!("herdr startup scope error: {error}");
-                        return;
-                    }
-                };
-                herdr_connect_rs::retain_test_runs(&mut agents, &mut tabs, &workspaces);
-            }
+    match topology() {
+        Ok((agents, layout)) => {
+            let (agents, _, mut tabs) =
+                scope_topology(agents, &layout, discord.0.scope(), ignore_test_runs);
             for error in name_unlabeled_tabs(&agents, &mut tabs, rename_errors_reported) {
                 bridge_eprintln!("herdr startup topology error: {error}");
             }
@@ -2138,7 +2099,17 @@ async fn handle_lifecycle_select_result<C: Chat>(
     runtime: &mut BridgeRuntime<C>,
 ) -> bool {
     match result {
-        Ok(event) => apply_lifecycle_event(&event, discord, stop, broker, runtime).await,
+        Ok(_event) => {
+            doorbell_unless_shutdown(
+                discord,
+                &mut runtime.state,
+                &mut runtime.pane_ids,
+                &mut runtime.status,
+                stop,
+                broker,
+            )
+            .await
+        }
         Err(error) => handle_lifecycle_subscribe_error(error, discord, stop, broker, runtime).await,
     }
 }
@@ -2244,95 +2215,105 @@ async fn subscribe_status_with_backoff(
     }
 }
 
-fn update_mirrored_topology(
-    previous: &mut HashSet<String>,
-    current: HashSet<String>,
-    live_workspaces: &HashSet<String>,
-    live_tabs: &HashSet<String>,
-) -> Vec<TopologyClosure> {
-    let current_workspaces = current
-        .iter()
-        .filter(|id| !id.contains(':'))
-        .cloned()
-        .collect::<HashSet<_>>();
-    let previous = std::mem::replace(previous, current);
-    previous
-        .into_iter()
-        .filter_map(|id| {
-            if let Some((workspace, _)) = id.split_once(':') {
-                (current_workspaces.contains(workspace) && !live_tabs.contains(&id)).then(|| {
-                    TopologyClosure::Tab {
-                        space_id: workspace.to_owned(),
-                        tab_id: id.clone(),
-                    }
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MirroredTopology {
+    spaces: HashMap<SpaceId, String>,
+    tabs: HashMap<TabId, (SpaceId, String)>,
+}
+
+impl MirroredTopology {
+    fn new(spaces: &[HerdrSpace], tabs: &[HerdrTab]) -> Self {
+        Self {
+            spaces: spaces
+                .iter()
+                .map(|space| (space.space_id.clone(), space.label.clone()))
+                .collect(),
+            tabs: tabs
+                .iter()
+                .map(|tab| {
+                    (
+                        tab.tab_id.clone(),
+                        (tab.space_id.clone(), tab.label.clone()),
+                    )
                 })
-            } else {
-                (!live_workspaces.contains(&id)).then_some(TopologyClosure::Space { space_id: id })
-            }
-        })
-        .collect()
+                .collect(),
+        }
+    }
+
+    fn contains(&self, space_id: &str, tab_id: &str) -> bool {
+        self.spaces.contains_key(space_id) && self.tabs.contains_key(tab_id)
+    }
+
+    fn replace(&mut self, current: Self, layout: &Layout) -> (Vec<TopologyClosure>, bool) {
+        let previous = std::mem::replace(self, current);
+        let live_space = |id: &SpaceId| layout.spaces.iter().any(|space| space.space_id == *id);
+        let live_tab = |id: &TabId| layout.tabs.iter().any(|tab| tab.tab_id == *id);
+        let mut closures: Vec<TopologyClosure> = previous
+            .spaces
+            .keys()
+            .filter(|space| !live_space(space))
+            .map(|space| TopologyClosure::Space {
+                space_id: space.to_string(),
+            })
+            .chain(
+                previous
+                    .tabs
+                    .iter()
+                    .filter(|(tab, (space, _))| live_space(space) && !live_tab(tab))
+                    .map(|(tab, (space, _))| TopologyClosure::Tab {
+                        space_id: space.to_string(),
+                        tab_id: tab.to_string(),
+                    }),
+            )
+            .collect();
+        closures.sort_by_key(|closure| format!("{closure:?}"));
+        let renamed = previous
+            .spaces
+            .iter()
+            .any(|(id, label)| self.spaces.get(id).is_some_and(|now| now != label))
+            || previous
+                .tabs
+                .iter()
+                .any(|(id, (_, label))| self.tabs.get(id).is_some_and(|(_, now)| now != label));
+        (closures, renamed)
+    }
 }
 
 async fn apply_herdr_snapshot<C: Chat>(
     discord: &ChatConnection<C>,
     state: &mut BridgeState<C>,
 ) -> Result<Vec<String>, String> {
-    let mut agents = list_agents()?;
-    let mut tabs = tab_list_result()?;
-    let workspaces = if discord.0.scope() == ChatScope::TestRuns || state.ignore_test_runs {
-        space_list_result()?
-    } else {
-        Vec::new()
-    };
-    if discord.0.scope() == ChatScope::TestRuns {
-        herdr_connect_rs::retain_test_runs(&mut agents, &mut tabs, &workspaces);
-    }
-    let mut excluded_terminals = HashSet::new();
-    if state.ignore_test_runs {
-        let all_terminals: HashSet<String> = agents
-            .iter()
-            .map(|agent| agent.terminal_id.to_string())
-            .collect();
-        let live_workspaces = workspaces
-            .iter()
-            .map(|workspace| workspace.space_id.to_string())
-            .collect();
-        let live_tabs = tabs.iter().map(|tab| tab.tab_id.to_string()).collect();
-        herdr_connect_rs::retain_mirrored(&mut agents, &mut tabs, &workspaces);
-        let included_terminals: HashSet<String> = agents
-            .iter()
-            .map(|agent| agent.terminal_id.to_string())
-            .collect();
-        excluded_terminals = all_terminals
-            .difference(&included_terminals)
-            .cloned()
-            .collect();
-        let current = workspaces
-            .into_iter()
-            .filter(|workspace| {
-                !workspace
-                    .label
-                    .starts_with(herdr_connect_rs::TEST_RUN_PREFIX)
-            })
-            .map(|workspace| workspace.space_id.into())
-            .chain(tabs.iter().map(|tab| tab.tab_id.to_string()))
-            .collect();
-        for closure in update_mirrored_topology(
-            &mut state.mirrored_topology,
-            current,
-            &live_workspaces,
-            &live_tabs,
-        ) {
-            if let Err(error) = discord.0.close_topology(&closure).await {
-                bridge_eprintln!("chat departed topology error: {error}");
-            }
+    let (all_agents, layout) = topology()?;
+    let (agents, spaces, mut tabs) = scope_topology(
+        all_agents.clone(),
+        &layout,
+        discord.0.scope(),
+        state.ignore_test_runs,
+    );
+    let included: HashSet<&TerminalId> = agents.iter().map(|agent| &agent.terminal_id).collect();
+    let excluded_terminals: HashSet<String> = all_agents
+        .iter()
+        .filter(|agent| state.ignore_test_runs && !included.contains(&agent.terminal_id))
+        .map(|agent| agent.terminal_id.to_string())
+        .collect();
+    let (closures, renamed) = state
+        .mirrored_topology
+        .replace(MirroredTopology::new(&spaces, &tabs), &layout);
+    for closure in closures {
+        if let Err(error) = discord.0.close_topology(&closure).await {
+            bridge_eprintln!("chat departed topology error: {error}");
         }
+    }
+    if renamed && let Err(error) = discord.0.topology_changed().await {
+        bridge_eprintln!("chat topology rename error: {error}");
     }
     for error in name_unlabeled_tabs(&agents, &mut tabs, &mut state.rename_errors_reported) {
         bridge_eprintln!("{error}");
     }
-    let current_terminals: HashSet<String> =
-        agents.iter().map(|s| s.terminal_id.to_string()).collect();
+    let current_terminals: HashSet<String> = agents
+        .iter()
+        .map(|agent| agent.terminal_id.to_string())
+        .collect();
     let current_tabs: HashSet<String> = tabs.iter().map(|tab| tab.tab_id.to_string()).collect();
     let mut cleared_tabs = HashSet::new();
     for (terminal, watch) in &state.live_watches {
@@ -2543,11 +2524,10 @@ mod tests {
     use super::{
         BridgeState, Client, Discord, Follower, PermissionResponder, SessionPathError,
         TopologyClosure, TopologyRoute, capture_for_with_search_root, fetch_startup_owner_identity,
-        handle_live_event, lifecycle_closure, list_agents, live_log_path,
-        maybe_establish_terminal_prompt_baseline, next_state_change_sequence, process_snapshot,
-        prune_departed_state, read_new_terminal_prompts, resolve_session_path, route_topology,
-        sync_startup_topology, tab_list_result, terminal_prompt_baseline_is_current,
-        unique_existing_path,
+        handle_live_event, list_agents, live_log_path, maybe_establish_terminal_prompt_baseline,
+        next_state_change_sequence, process_snapshot, prune_departed_state,
+        read_new_terminal_prompts, resolve_session_path, route_topology, sync_startup_topology,
+        tab_list_result, terminal_prompt_baseline_is_current, unique_existing_path,
     };
     use herdr_connect_rs::{
         AgentSession, AgentSnapshot, Chat, ENV_HERDR_PANE_ID, STATUS_DONE, STATUS_IDLE,
@@ -7755,149 +7735,6 @@ mod tests {
         let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(channels_left, 0, "named zero-leftover check");
-    }
-
-    #[cfg(unix)]
-    const LIVE_CLOSE_LABEL: &str = "testrun-live-close";
-
-    #[cfg(unix)]
-    async fn live_close_exercise(
-        guild: &BlockedCaptureGuild,
-        workspace: &Workspace,
-        second_tab: &Tab,
-    ) -> Result<(), String> {
-        report_idle_with_session(&workspace.pane_id)?;
-        report_idle_with_session(&second_tab.pane_id)?;
-        let root_agent = snapshot_for_pane(&workspace.pane_id)?;
-        let second_agent = snapshot_for_pane(&second_tab.pane_id)?;
-        let root_tab = matching_tab(&workspace.tab_id)?;
-        let second_matching_tab = matching_tab(&second_tab.tab_id)?;
-        let tabs = [root_tab, second_matching_tab];
-        let agents = [root_agent.clone(), second_agent.clone()];
-
-        let connection = discord_tuple(guild);
-        let production = production_topology(guild).await?;
-        sync_test_routes(connection.1.chat().as_ref(), &agents, &tabs).await?;
-        expect_production_topology_survives(guild, &production).await?;
-        let root_route = route_topology(&agents, &tabs, &root_agent.terminal_id)?;
-        let second_route = route_topology(&agents, &tabs, &second_agent.terminal_id)?;
-
-        let topic = format!("herdr workspace [{}]", root_route.space_id);
-        let channel = guild_channel_with_topic(guild, &topic).await?;
-        let root_suffix = format!(" [{}]", root_route.tab_id);
-        let second_suffix = format!(" [{}]", second_route.tab_id);
-        let second_thread_id = active_tab_thread(guild, channel.id, &second_suffix)
-            .await?
-            .id;
-
-        let mut lifecycle = subscribe_herdr_events(&lifecycle_subscriptions()).await?;
-        expect_thread_created_message(guild, channel.id, second_thread_id, true).await?;
-        close_tab(&second_tab.tab_id);
-        let tab_closed = wait_for_event(
-            &mut lifecycle,
-            "tab_closed",
-            &second_tab.tab_id,
-            "/data/tab_id",
-            None,
-            Duration::from_secs(15),
-        )
-        .await?;
-        let closure = lifecycle_closure(&tab_closed)
-            .ok_or_else(|| "live close event has no topology closure".to_owned())?;
-        connection.0.close_topology(&closure).await?;
-
-        if thread_with_suffix_survives(guild, channel.id, &second_suffix).await? {
-            return Err("tab close did not delete the tab's thread".to_owned());
-        }
-        expect_thread_created_message(guild, channel.id, second_thread_id, false).await?;
-        if !thread_with_suffix_survives(guild, channel.id, &root_suffix).await? {
-            return Err("tab close deleted the root tab's thread".to_owned());
-        }
-
-        close_workspace(&workspace.id);
-        let workspace_closed = wait_for_event(
-            &mut lifecycle,
-            "workspace_closed",
-            &workspace.id,
-            "/data/workspace_id",
-            None,
-            Duration::from_secs(15),
-        )
-        .await?;
-        let closure = lifecycle_closure(&workspace_closed)
-            .ok_or_else(|| "live close event has no topology closure".to_owned())?;
-        connection.0.close_topology(&closure).await?;
-
-        if guild_channel_with_topic(guild, &topic).await.is_ok() {
-            return Err("workspace close did not delete the workspace channel".to_owned());
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial]
-    async fn live_tab_close_deletes_thread_then_workspace_close_deletes_channel() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
-        assert_eq!(
-            blocked_capture_cleanup(&guild).await.unwrap(),
-            0,
-            "named zero-leftover check"
-        );
-        assert_eq!(
-            remaining_tabs(LIVE_CLOSE_LABEL).expect("tab.list succeeds"),
-            0,
-            "named zero-leftover check"
-        );
-        assert_eq!(
-            remaining_workspaces(LIVE_CLOSE_LABEL).expect("workspace.list succeeds"),
-            0,
-            "named zero-leftover check"
-        );
-
-        let cwd_dir = std::env::temp_dir().join(format!(
-            "testrun-live-close-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system clock is after unix epoch")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&cwd_dir).expect("create live-close test cwd");
-        let cwd = cwd_dir.to_str().expect("temp cwd is valid UTF-8");
-
-        let created = match create_workspace(LIVE_CLOSE_LABEL, cwd) {
-            Ok(workspace) => match create_tab(LIVE_CLOSE_LABEL, &workspace.id, cwd) {
-                Ok(second_tab) => Ok((workspace, second_tab)),
-                Err(error) => Err((Some(workspace.id), error)),
-            },
-            Err(error) => Err((None, error)),
-        };
-        let (space_id, result) = match created {
-            Ok((workspace, second_tab)) => {
-                let space_id = workspace.id.clone();
-                let outcome = live_close_exercise(&guild, &workspace, &second_tab).await;
-                (Some(space_id), outcome)
-            }
-            Err((space_id, error)) => (space_id, Err(error)),
-        };
-        if let Some(space_id) = &space_id {
-            close_workspace(space_id);
-        }
-        let _ = fs::remove_dir_all(&cwd_dir);
-
-        let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
-        let tabs_left = remaining_tabs(LIVE_CLOSE_LABEL)
-            .expect("tab.list succeeds for the zero-leftover check");
-        let workspaces_left = remaining_workspaces(LIVE_CLOSE_LABEL)
-            .expect("workspace.list succeeds for the zero-leftover check");
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(channels_left, 0, "named zero-leftover check");
-        assert_eq!(tabs_left, 0, "named zero-leftover check");
-        assert_eq!(workspaces_left, 0, "named zero-leftover check");
     }
 
     #[cfg(unix)]
