@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use herdr_connect_rs::{
     Chat, ChatScope, Discord, Inbound, archived_threads, space_list_result, tab_list_result,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use serial_test::serial;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::task::JoinHandle;
@@ -23,12 +23,26 @@ use twilight_model::id::{
 
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-fn herdr(args: &[&str]) -> TestResult<Value> {
-    let output = Command::new("herdr").args(args).output()?;
+fn hc(args: &[&str]) -> TestResult<Value> {
+    let (command, rest) = args.split_first().ok_or("hc needs a command")?;
+    let output = Command::new("hc")
+        .arg(command)
+        .arg("--json")
+        .args(rest)
+        .output()?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
     }
-    Ok(serde_json::from_slice::<Value>(&output.stdout)?["result"].clone())
+    Ok(serde_json::from_slice::<Value>(&output.stdout)?)
+}
+
+fn herdr_app(command: &str, params: &Value) -> TestResult<Value> {
+    if std::env::var_os("HERDR_APP_HOME").is_none() {
+        return Err(
+            "HERDR_APP_HOME is unset: point it at the home of a running herdr-app window".into(),
+        );
+    }
+    Ok(herdr_connect_rs::herdr_app(command, params)?)
 }
 
 fn field(value: &Value, path: &str) -> TestResult<String> {
@@ -226,6 +240,7 @@ struct Fixture {
     label: String,
     directory: PathBuf,
     workspace: Option<String>,
+    terminal: Option<String>,
     channels: Vec<Id<ChannelMarker>>,
     before: Vec<Channel>,
 }
@@ -240,8 +255,10 @@ impl Fixture {
             "testrun-service-filter-{}",
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         );
-        let directory = std::env::temp_dir().join(&label);
-        fs::create_dir(&directory)?;
+        let directory = PathBuf::from(std::env::var("HOME")?)
+            .join(".cache/herdr-connect-testrun")
+            .join(&label);
+        fs::create_dir_all(&directory)?;
         Ok(Self {
             client,
             guild,
@@ -250,6 +267,7 @@ impl Fixture {
             label,
             directory,
             workspace: None,
+            terminal: None,
             channels: Vec::new(),
             before,
         })
@@ -270,67 +288,45 @@ impl Fixture {
     }
 
     fn agent(&mut self) -> TestResult<String> {
-        let cwd = self.directory.to_str().ok_or("test cwd is not UTF-8")?;
-        let mut args = vec![
-            "workspace",
-            "create",
-            "--label",
-            &self.label,
-            "--cwd",
-            cwd,
-            "--no-focus",
-        ];
-        let inherited: Vec<_> = ["CLAUDE_CONFIG_DIR", "CODEX_HOME"]
-            .iter()
-            .filter_map(|key| {
-                std::env::var(key)
-                    .ok()
-                    .map(|value| format!("{key}={value}"))
-            })
-            .collect();
-        for value in &inherited {
-            args.extend(["--env", value]);
-        }
-        let created = herdr(&args)?;
-        let workspace = field(&created, "/workspace/workspace_id")?;
-        self.workspace = Some(workspace);
-        let tab = field(&created, "/tab/tab_id")?;
-        let pane = field(&created, "/root_pane/pane_id")?;
-        herdr(&["tab", "rename", &tab, "testrun-filter-agent"])?;
-        herdr(&[
-            "pane",
-            "wait-output",
-            &pane,
-            "--match",
-            "╰─",
-            "--timeout",
-            "15000",
-        ])?;
-        let name = format!("filter-{}", std::process::id());
-        herdr(&[
-            "agent",
-            "start",
-            &name,
-            "--kind",
-            "claude",
-            "--pane",
-            &pane,
-            "--timeout",
-            "60000",
-            "--",
-            "--model",
-            "haiku",
-        ])?;
-        herdr(&[
-            "agent",
-            "prompt",
-            &pane,
-            "Reply exactly FILTER READY and use no tools.",
+        let mut argv = vec!["env".to_owned()];
+        argv.extend(
+            ["CLAUDE_CONFIG_DIR", "CODEX_HOME"]
+                .iter()
+                .filter_map(|key| {
+                    std::env::var(key)
+                        .ok()
+                        .map(|value| format!("{key}={value}"))
+                }),
+        );
+        argv.extend([
+            PathBuf::from(std::env::var("HOME")?)
+                .join(".local/bin/claude")
+                .to_str()
+                .ok_or("claude path is not UTF-8")?
+                .to_owned(),
+            "--model".to_owned(),
+            "haiku".to_owned(),
+        ]);
+        let created = herdr_app(
+            "space.new",
+            &json!({
+                "name": self.label,
+                "folder": self.directory,
+                "tab": "testrun-filter-agent",
+                "argv": argv,
+                "focus": false,
+            }),
+        )?;
+        self.workspace = Some(field(&created, "/space")?);
+        let terminal = field(&created, "/terminal")?;
+        self.terminal = Some(terminal.clone());
+        hc(&[
+            "send",
             "--wait",
-            "--timeout",
-            "90000",
+            &terminal,
+            "Reply exactly FILTER READY and use no tools.",
         ])?;
-        Ok(tab)
+        field(&created, "/tab")
     }
 
     async fn channel(&mut self, name: &str, topic: Option<&str>) -> TestResult<Id<ChannelMarker>> {
@@ -377,15 +373,37 @@ impl Fixture {
         Ok(())
     }
 
-    fn close_herdr(&self) -> TestResult<()> {
+    async fn close_herdr(&self) -> TestResult<()> {
         if let Some(id) = &self.workspace
             && space_list_result()?
                 .iter()
                 .any(|workspace| &workspace.space_id == id)
         {
-            herdr(&["workspace", "close", id])?;
+            herdr_app("space.close", &json!({"id": id, "confirmed": true}))?;
         }
-        Ok(())
+        let Some(terminal) = &self.terminal else {
+            return Ok(());
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let listed = hc(&["ls", "--all"])?;
+            let state = listed["terminals"]
+                .as_array()
+                .ok_or("hc ls returned no terminals")?
+                .iter()
+                .find(|listed| listed["address"].as_str() == Some(terminal.as_str()))
+                .map(|listed| listed["state"].as_str().unwrap_or_default().to_owned());
+            match state {
+                None => return Ok(()),
+                Some(state) if state == "finished" => {
+                    hc(&["rm", terminal])?;
+                }
+                Some(_) if tokio::time::Instant::now() > deadline => {
+                    return Err(format!("hc terminal {terminal} did not finish").into());
+                }
+                Some(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+            }
+        }
     }
 
     async fn sweep(&self, chat: &Discord) -> TestResult<()> {
@@ -429,7 +447,7 @@ impl Fixture {
             .model()
             .await?;
         readers.ready(&self.client, thread.id).await?;
-        self.close_herdr()?;
+        self.close_herdr().await?;
         self.sweep(filtered.as_ref()).await?;
         for (label, id) in [("thread", thread.id), ("channel", parent)] {
             assert!(
@@ -447,7 +465,7 @@ impl Fixture {
     }
 
     async fn cleanup(&self) -> TestResult<()> {
-        self.close_herdr()?;
+        self.close_herdr().await?;
         for id in &self.channels {
             match self.client.delete_channel(*id).await {
                 Ok(_) => {}
