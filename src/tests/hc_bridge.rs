@@ -1,17 +1,19 @@
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use herdr_connect_rs::{
-    Chat, Discord, HerdrSubscription, PermissionResponder, Slack, format_thread_name,
-    generated_tab_name, layout, list_agents, slack_channel_name, subscribe_herdr_events,
+    ActivityFrame, Chat, Discord, HerdrSubscription, PermissionResponder, Slack,
+    format_thread_name, generated_tab_name, layout, list_agents, slack_channel_name,
+    subscribe_herdr_events,
 };
 use serde_json::{Value, json};
 use serial_test::serial;
 use slack_morphism::prelude::*;
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::task::AbortHandle;
 
 use super::{
     BlockedCaptureGuild, active_threads_for_guild, activity_binary_path, blocked_capture_cleanup,
@@ -19,7 +21,8 @@ use super::{
     discord_tuple, guild_channel_with_topic, thread_messages,
 };
 use crate::{
-    BridgeState, ChatConnection, doorbell_snapshot, handle_live_event, resolve_session_path,
+    BridgeState, ChatConnection, doorbell_snapshot, handle_activity_event, handle_live_event,
+    resolve_session_path, run_permission_broker,
 };
 
 const SPACE: &str = "testrun-hc-bridge";
@@ -30,12 +33,14 @@ const CODEX_SPACE: &str = "testrun-hc-codex";
 const CODEX_TAB: &str = "testrun-hc-codex";
 pub(super) const INPUT_SPACE: &str = "testrun-hc-input";
 const UNNAMED_SPACE: &str = "testrun-hc-unnamed";
-const SPACES: [&str; 5] = [
+pub(super) const PERMISSION_SPACE: &str = "testrun-hc-permission";
+const SPACES: [&str; 6] = [
     SPACE,
     RENAMED_SPACE,
     CODEX_SPACE,
     INPUT_SPACE,
     UNNAMED_SPACE,
+    PERMISSION_SPACE,
 ];
 const PROMPT: &str = "Reply with exactly the single word alpha and nothing else.";
 const STEP: Duration = Duration::from_secs(180);
@@ -50,11 +55,14 @@ pub(super) struct Mirror<C: Chat> {
     pub(super) connection: ChatConnection<C>,
     state: BridgeState<C>,
     live: UnboundedReceiver<String>,
+    activity_tx: UnboundedSender<ActivityFrame>,
+    activity: UnboundedReceiver<ActivityFrame>,
 }
 
 impl<C: Chat> Mirror<C> {
     fn new(connection: ChatConnection<C>) -> Self {
         let (live_tx, live) = unbounded_channel();
+        let (activity_tx, activity) = unbounded_channel();
         Self {
             connection,
             state: BridgeState {
@@ -62,6 +70,41 @@ impl<C: Chat> Mirror<C> {
                 ..BridgeState::default()
             },
             live,
+            activity_tx,
+            activity,
+        }
+    }
+
+    async fn listen(&self, socket: &Path) -> Result<AbortHandle, String> {
+        let responder = Arc::clone(&self.connection.1);
+        let activity_tx = self.activity_tx.clone();
+        let path = socket.to_path_buf();
+        let broker =
+            tokio::spawn(async move { run_permission_broker(&path, responder, activity_tx).await });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !socket.exists() {
+            if Instant::now() > deadline || broker.is_finished() {
+                broker.abort();
+                return Err(format!("broker did not bind {}", socket.display()));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(broker.abort_handle())
+    }
+}
+
+pub(super) struct Brokers {
+    sockets: Vec<PathBuf>,
+    tasks: Vec<AbortHandle>,
+}
+
+impl Drop for Brokers {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        for socket in &self.sockets {
+            let _ = std::fs::remove_file(socket);
         }
     }
 }
@@ -75,7 +118,7 @@ fn herdr_app(command: &str, params: &Value) -> Result<Value, String> {
     herdr_connect_rs::herdr_app(command, params)
 }
 
-fn hc(args: &[&str]) -> Result<Value, String> {
+pub(super) fn hc(args: &[&str]) -> Result<Value, String> {
     let (command, rest) = args.split_first().ok_or("hc needs a command")?;
     let output = Command::new("hc")
         .arg(command)
@@ -101,7 +144,12 @@ fn id(created: &Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("herdr-app space.new returned no {key}: {created}"))
 }
 
-fn start_space(space: &str, tab: &str, cwd: &Path, argv: &Value) -> Result<Fixture, String> {
+pub(super) fn start_space(
+    space: &str,
+    tab: &str,
+    cwd: &Path,
+    argv: &Value,
+) -> Result<Fixture, String> {
     let created = herdr_app(
         "space.new",
         &json!({
@@ -300,6 +348,22 @@ impl Bridge {
         doorbell_snapshot(&self.slack.connection, &mut self.slack.state).await;
     }
 
+    pub(super) async fn listen(
+        &self,
+        discord_socket: &Path,
+        slack_socket: &Path,
+    ) -> Result<Brokers, String> {
+        let mut brokers = Brokers {
+            sockets: vec![discord_socket.to_path_buf(), slack_socket.to_path_buf()],
+            tasks: Vec::new(),
+        };
+        brokers
+            .tasks
+            .push(self.discord.listen(discord_socket).await?);
+        brokers.tasks.push(self.slack.listen(slack_socket).await?);
+        Ok(brokers)
+    }
+
     pub(super) async fn pump<F, Fut>(&mut self, goal: &str, mut reached: F) -> Result<(), String>
     where
         F: FnMut() -> Fut,
@@ -324,6 +388,12 @@ impl Bridge {
                 }
                 Some(terminal) = self.slack.live.recv() => {
                     handle_live_event(&self.slack.connection, &terminal, &mut self.slack.state).await;
+                }
+                Some(frame) = self.discord.activity.recv() => {
+                    handle_activity_event(&self.discord.connection, frame, &mut self.discord.state).await;
+                }
+                Some(frame) = self.slack.activity.recv() => {
+                    handle_activity_event(&self.slack.connection, frame, &mut self.slack.state).await;
                 }
                 () = tokio::time::sleep(Duration::from_secs(2)) => {}
             }

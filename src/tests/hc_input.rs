@@ -36,7 +36,7 @@ fn home() -> Result<PathBuf, String> {
         .map_err(|_| "HOME is unset".to_owned())
 }
 
-fn claude_cwd() -> Result<PathBuf, String> {
+pub(super) fn claude_cwd() -> Result<PathBuf, String> {
     let cwd = claude_testrun_dir(&home()?);
     std::fs::create_dir_all(&cwd).map_err(|error| error.to_string())?;
     Ok(cwd)
@@ -53,7 +53,7 @@ fn terminal_state(terminal: &str) -> Result<(String, u64), String> {
     ))
 }
 
-async fn wait_state(
+pub(super) async fn wait_state(
     terminal: &str,
     goal: &str,
     bound: Duration,
@@ -407,7 +407,7 @@ struct QuestionOutcome {
     messages: Vec<String>,
 }
 
-async fn click(
+pub(super) async fn click(
     guild: &BlockedCaptureGuild,
     responder: &Arc<PermissionResponder<Discord>>,
     thread: Id<ChannelMarker>,
