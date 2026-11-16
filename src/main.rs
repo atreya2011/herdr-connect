@@ -3283,7 +3283,8 @@ mod tests {
                     }
                 }),
             _ => wait_for_idle_session(&workspace.pane_id).map(drop),
-        };
+        }
+        .and_then(|()| keep_tab_label(&workspace.tab_id, label));
         match ready {
             Ok(()) => Ok(Tab {
                 tab_id: workspace.tab_id,
@@ -3293,6 +3294,23 @@ mod tests {
                 Ok(()) => error,
                 Err(cleanup) => format!("{error}; cleanup failed: {cleanup}"),
             }),
+        }
+    }
+
+    #[cfg(unix)]
+    fn keep_tab_label(tab_id: &str, label: &str) -> Result<(), String> {
+        if matching_tab(tab_id)?.label == label {
+            return Ok(());
+        }
+        herdr_connect_rs::tab_rename(tab_id, label)?;
+        let renamed = matching_tab(tab_id)?;
+        if renamed.label == label {
+            Ok(())
+        } else {
+            Err(format!(
+                "hc lists tab {tab_id} as {} after it was renamed to {label}",
+                renamed.label
+            ))
         }
     }
 
