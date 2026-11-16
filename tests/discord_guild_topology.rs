@@ -7,7 +7,7 @@ mod real_guild {
     use serial_test::serial;
 
     use super::support::{Guild, channel, cleanup, guild};
-    use herdr_connect_rs::{TopologyRoute, fetch_topology_lists, sync_topology};
+    use herdr_connect_rs::{CarryOver, TopologyRoute, fetch_topology_lists, sync_topology};
 
     #[tokio::test]
     #[serial]
@@ -35,6 +35,7 @@ mod real_guild {
             pane_id: "testrun-pane".to_owned(),
             channel_name: "testrun-ws".to_owned(),
             thread_name: "tab [testrun-tab]".to_owned(),
+            carry_over: CarryOver::default(),
         };
         let (mut channels, mut active_threads) =
             fetch_topology_lists(guild.client.as_ref(), guild.id).await?;
@@ -95,6 +96,7 @@ mod real_guild {
             pane_id: "testrun-pane".to_owned(),
             channel_name: "testrun-duplicate-one".to_owned(),
             thread_name: "tab [testrun-tab]".to_owned(),
+            carry_over: CarryOver::default(),
         };
         let (mut channels, mut active_threads) =
             fetch_topology_lists(guild.client.as_ref(), guild.id).await?;
@@ -143,6 +145,7 @@ mod real_guild {
             pane_id: "testrun-stale-pane".to_owned(),
             channel_name: "testrun-stale".to_owned(),
             thread_name: "tab [testrun-stale-tab]".to_owned(),
+            carry_over: CarryOver::default(),
         };
         let (mut channels, mut active_threads) =
             fetch_topology_lists(guild.client.as_ref(), guild.id).await?;

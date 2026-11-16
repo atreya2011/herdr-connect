@@ -8,8 +8,8 @@ mod real_slack {
     use std::time::Duration;
 
     use herdr_connect_rs::{
-        Chat, Closed, Inbound, Renamed, Slack, SlackArchive, SlackRoute, TopologyRoute,
-        slack_channel_name, tab_close, tab_rename,
+        AgentSnapshot, CarryOver, Chat, Closed, Inbound, Renamed, Slack, SlackArchive, SlackRoute,
+        TopologyRoute, layout, route_topology, slack_channel_name, tab_close, tab_rename,
     };
     use serde_json::json;
     use slack_morphism::prelude::*;
@@ -38,6 +38,7 @@ mod real_slack {
             pane_id: fixture.terminals[index].clone(),
             channel_name: label.to_owned(),
             thread_name: format!("{label} [{tab_id}]"),
+            carry_over: CarryOver::default(),
         }
     }
 
@@ -377,6 +378,143 @@ mod real_slack {
             "owner archive of a channel naming another space's tab leaves that tab open",
             handled.is_ok() && kept,
         )])
+    }
+
+    async fn old_channel(
+        owner: &Owner,
+        name: &str,
+        topic: &str,
+    ) -> Result<SlackChannelId, Box<dyn Error>> {
+        let session = owner.client.open_session(&owner.token);
+        let channel = session
+            .conversations_create(
+                &SlackApiConversationsCreateRequest::new(name.to_owned()).with_is_private(false),
+            )
+            .await?
+            .channel;
+        session
+            .conversations_set_topic(&SlackApiConversationsSetTopicRequest::new(
+                channel.id.clone(),
+                topic.to_owned(),
+            ))
+            .await?;
+        Ok(channel.id)
+    }
+
+    fn listed<'a>(
+        channels: &'a [SlackChannelInfo],
+        id: &SlackChannelId,
+    ) -> Option<(&'a str, &'a str)> {
+        channels
+            .iter()
+            .find(|channel| &channel.id == id)
+            .and_then(|channel| {
+                Some((
+                    channel.name.as_deref()?,
+                    channel.topic.as_ref()?.value.as_str(),
+                ))
+            })
+    }
+
+    async fn carry_over(
+        owner: &Owner,
+        label: &str,
+        fixture: &Fixture,
+    ) -> Result<Checks, Box<dyn Error>> {
+        let old_space = format!("wTR{}", nonce()?);
+        let tab_label = format!("{label}-a");
+        let old_name = format!("{label}-{}-{tab_label}-t1", old_space.to_lowercase());
+        let adopted = old_channel(
+            owner,
+            &old_name,
+            &format!("herdr workspace [{old_space}] tab [{old_space}:t1]"),
+        )
+        .await?;
+        let unmatched_name = format!("{label}-{}-gone-t9", old_space.to_lowercase());
+        let unmatched_topic = format!("herdr workspace [{old_space}] tab [{old_space}:t9]");
+        let unmatched = old_channel(owner, &unmatched_name, &unmatched_topic).await?;
+        let agent = AgentSnapshot {
+            agent: None,
+            terminal_id: fixture.terminals[0].as_str().into(),
+            agent_status: "idle".to_owned(),
+            tab_id: fixture.tab_id.as_str().into(),
+            space_id: fixture.space_id.as_str().into(),
+            cwd: None,
+            session: None,
+        };
+        let route = route_topology(&[agent], &layout()?.tabs, &fixture.terminals[0])?;
+        let live = || {
+            let layout = layout()?;
+            Ok((
+                layout
+                    .spaces
+                    .into_iter()
+                    .map(|space| space.space_id.into())
+                    .collect(),
+                layout
+                    .tabs
+                    .into_iter()
+                    .map(|tab| tab.tab_id.into())
+                    .collect(),
+            ))
+        };
+        owner
+            .creator
+            .startup_sweep(vec![Ok(route.clone())], live)
+            .await;
+        let synced = owner.creator.sync(&route, true).await?;
+        let channels = owner.creator.channels().await?;
+        let hc_name = slack_channel_name(label, &fixture.space_id, &tab_label, &fixture.tab_id)?;
+        let hc_topic = format!(
+            "herdr workspace [{}] tab [{}]",
+            fixture.space_id, fixture.tab_id
+        );
+        let ours = channels
+            .iter()
+            .filter(|channel| {
+                channel
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with(label))
+            })
+            .count();
+        println!(
+            "slack carry-over: adopted={:?} unmatched={:?} ours={ours}",
+            listed(&channels, &adopted),
+            listed(&channels, &unmatched)
+        );
+        Ok(vec![
+            (
+                "startup rewrites the matching old Slack channel to the hc name and topic",
+                synced.channel == adopted
+                    && listed(&channels, &adopted) == Some((hc_name.as_str(), hc_topic.as_str())),
+            ),
+            (
+                "an old Slack channel that matches no hc tab stays unarchived and unchanged",
+                listed(&channels, &unmatched)
+                    == Some((unmatched_name.as_str(), unmatched_topic.as_str())),
+            ),
+            ("carry-over creates no Slack channel", ours == 2),
+        ])
+    }
+
+    #[tokio::test]
+    async fn startup_carries_an_old_format_slack_channel_over() -> Result<(), Box<dyn Error>> {
+        let owner = owner().await?;
+        let label = format!("testrun-sco-{}", nonce()?);
+        let fixture = create_fixture(&label, &format!("{label}-a")).await?;
+        let result = Box::pin(carry_over(&owner, &label, &fixture)).await;
+        let leftovers = archive_channels(&owner, &label).await;
+        let removed = remove_fixture(&fixture).await;
+        removed?;
+        assert_eq!(
+            leftovers?, 0,
+            "named zero-leftover check: unarchived testrun- Slack channels"
+        );
+        for (name, passed) in result? {
+            assert!(passed, "{name}");
+        }
+        Ok(())
     }
 
     #[tokio::test]

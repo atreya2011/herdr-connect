@@ -16,7 +16,7 @@ use herdr_connect_rs::{
     decode_cursor_activity_request, prompt_activity_text, send_activity_frame,
 };
 use herdr_connect_rs::{
-    AgentLogCapture, AgentSession, AgentSnapshot, Chat, ChatError, ChatScope, Discord,
+    AgentLogCapture, AgentSession, AgentSnapshot, CarryOver, Chat, ChatError, ChatScope, Discord,
     ENV_DISCORD_GUILD_ID, ENV_DISCORD_OWNER_ID, ENV_DISCORD_TOKEN, ENV_HC_TERMINAL_ID, ENV_HOME,
     Follower, HerdrSpace, HerdrSubscription, HerdrTab, Layout, LogPositions, OwnerIdentity,
     Question, SESSION_LABEL, STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Slack,
@@ -1296,6 +1296,7 @@ async fn handle_activity_event<C: Chat>(
         pane_id: terminal.clone(),
         channel_name: String::new(),
         thread_name: String::new(),
+        carry_over: CarryOver::default(),
     };
     let channel = match responder.chat().cached_route(&route).await {
         Ok(Some(channel)) => channel,
@@ -6665,6 +6666,7 @@ mod tests {
                 pane_id: workspace.pane_id.clone(),
                 space_id: workspace.id.clone(),
                 tab_id: workspace.tab_id.clone(),
+                carry_over: herdr_connect_rs::CarryOver::default(),
             };
             let connection = discord_tuple(guild);
             let thread = connection.0.sync_route(&route).await?;
@@ -7425,13 +7427,18 @@ mod tests {
         let orphan_channel = guild
             .client
             .create_guild_channel(guild.id, &format!("testrun-orphan-{nonce}"))
-            .topic("herdr workspace [w9Z9]")
+            .topic("herdr workspace [sp00000000000000000000000000000000]")
             .await
             .map_err(|error| error.to_string())?
             .model()
             .await
             .map_err(|error| error.to_string())?;
-        create_guild_thread(guild, orphan_channel.id, "testrun-orphan [w9Z9:t1]").await?;
+        create_guild_thread(
+            guild,
+            orphan_channel.id,
+            "testrun-orphan [tb00000000000000000000000000000001]",
+        )
+        .await?;
         let live_orphan_thread = create_guild_thread(
             guild,
             live_channel.id,
@@ -7577,13 +7584,18 @@ mod tests {
         let orphan_channel = guild
             .client
             .create_guild_channel(guild.id, &format!("testrun-orphan-{nonce}"))
-            .topic("herdr workspace [wCC9]")
+            .topic("herdr workspace [sp00000000000000000000000000000000]")
             .await
             .map_err(|error| error.to_string())?
             .model()
             .await
             .map_err(|error| error.to_string())?;
-        create_guild_thread(guild, orphan_channel.id, "testrun-orphan [wCC9:tCC]").await?;
+        create_guild_thread(
+            guild,
+            orphan_channel.id,
+            "testrun-orphan [tb00000000000000000000000000000001]",
+        )
+        .await?;
 
         let shared_cache: herdr_connect_rs::TopologyCache = Arc::new(tokio::sync::Mutex::new(None));
         let connection = discord_tuple_with_cache(guild, Arc::clone(&shared_cache));

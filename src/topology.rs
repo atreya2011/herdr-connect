@@ -13,6 +13,12 @@ use crate::{
 
 pub type TopologyCache = Arc<Mutex<Option<(Vec<Channel>, Vec<Channel>)>>>;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CarryOver {
+    pub space: bool,
+    pub tab_label: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopologyRoute {
     pub space_id: String,
@@ -20,6 +26,7 @@ pub struct TopologyRoute {
     pub pane_id: String,
     pub channel_name: String,
     pub thread_name: String,
+    pub carry_over: CarryOver,
 }
 
 pub fn route_topology(
@@ -59,12 +66,29 @@ pub fn route_topology(
         .ok_or_else(|| format!("herdr topology error: space {space_id} disappeared"))?;
     let channel_name = workspace_channel_name(space_id, &workspace.label)?;
     let thread_name = format_thread_name(&tab.label, tab_id)?;
+    let space = workspaces
+        .iter()
+        .filter(|workspace| {
+            workspace_channel_name(&workspace.space_id, &workspace.label)
+                .is_ok_and(|name| name == channel_name)
+        })
+        .count()
+        == 1;
+    let tab_unique = tabs
+        .iter()
+        .filter(|other| other.space_id == space_id && other.label.trim() == tab.label.trim())
+        .count()
+        == 1;
     Ok(TopologyRoute {
         space_id: space_id.to_owned(),
         tab_id: tab_id.to_owned(),
         pane_id: pane_id.to_owned(),
         channel_name,
         thread_name,
+        carry_over: CarryOver {
+            space,
+            tab_label: tab_unique.then(|| tab.label.clone()),
+        },
     })
 }
 
@@ -235,22 +259,17 @@ pub fn cached_route(
     Ok(resolved.map(|thread| thread.id))
 }
 
-pub async fn sync_topology(
+async fn workspace_channel(
     client: &twilight_http::Client,
-    guild: twilight_model::id::Id<twilight_model::id::marker::GuildMarker>,
+    guild: Id<GuildMarker>,
     channels: &mut Vec<Channel>,
-    active_threads: &mut Vec<Channel>,
     route: &TopologyRoute,
-    owner_id: &str,
-) -> Result<twilight_model::id::Id<twilight_model::id::marker::ChannelMarker>, String> {
+) -> Result<Id<ChannelMarker>, String> {
     let TopologyRoute {
         space_id,
-        tab_id,
         channel_name,
-        thread_name,
         ..
     } = route;
-    let thread_suffix = format!(" [{tab_id}]");
     let topic = format!("herdr workspace [{space_id}]");
     let matching_channels: Vec<_> = channels
         .iter()
@@ -270,7 +289,9 @@ pub async fn sync_topology(
         return Err("test bridge refused a non-testrun workspace channel".to_owned());
     }
     let matching_channel_id = matching_channels.first().map(|channel| channel.id);
-    let workspace_channel = if let Some(id) = matching_channel_id {
+    Ok(if let Some(id) = matching_channel_id {
+        id
+    } else if let Some(id) = adopt_workspace_channel(client, channels, route, &topic).await? {
         id
     } else {
         let created = client
@@ -285,16 +306,42 @@ pub async fn sync_topology(
         remember_workspace_channels(std::slice::from_ref(&created));
         channels.push(created);
         id
-    };
+    })
+}
+
+pub async fn sync_topology(
+    client: &twilight_http::Client,
+    guild: twilight_model::id::Id<twilight_model::id::marker::GuildMarker>,
+    channels: &mut Vec<Channel>,
+    active_threads: &mut Vec<Channel>,
+    route: &TopologyRoute,
+    owner_id: &str,
+) -> Result<twilight_model::id::Id<twilight_model::id::marker::ChannelMarker>, String> {
+    let TopologyRoute {
+        tab_id,
+        thread_name,
+        ..
+    } = route;
+    let thread_suffix = format!(" [{tab_id}]");
+    let workspace_channel = workspace_channel(client, guild, channels, route).await?;
     let mut resolved =
         single_matching_thread(active_threads, workspace_channel, &thread_suffix, tab_id)?;
     if resolved.is_none() {
-        resolved = single_matching_thread(
-            &archived_threads(client, workspace_channel).await?,
-            workspace_channel,
-            &thread_suffix,
-            tab_id,
-        )?;
+        let archived = archived_threads(client, workspace_channel).await?;
+        resolved = single_matching_thread(&archived, workspace_channel, &thread_suffix, tab_id)?;
+        if resolved.is_none()
+            && let Some(id) = adopt_tab_thread(
+                client,
+                channels,
+                active_threads,
+                &archived,
+                workspace_channel,
+                route,
+            )
+            .await?
+        {
+            return Ok(id);
+        }
     }
     if let Some(thread) = resolved {
         if thread
@@ -336,6 +383,103 @@ pub async fn sync_topology(
         .await
         .map_err(|error| error.to_string())?;
     Ok(id)
+}
+
+fn single<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    let first = items.next()?;
+    items.next().is_none().then_some(first)
+}
+
+fn carries_over(name: Option<&str>) -> bool {
+    production_topology_enabled() || is_test_run_name(name)
+}
+
+async fn adopt_workspace_channel(
+    client: &twilight_http::Client,
+    channels: &mut [Channel],
+    route: &TopologyRoute,
+    topic: &str,
+) -> Result<Option<Id<ChannelMarker>>, String> {
+    if !route.carry_over.space {
+        return Ok(None);
+    }
+    let Some(index) = single(
+        channels
+            .iter()
+            .enumerate()
+            .filter(|(_, channel)| {
+                channel
+                    .topic
+                    .as_deref()
+                    .and_then(|topic| topic.strip_prefix("herdr workspace ["))
+                    .and_then(|topic| topic.strip_suffix(']'))
+                    .is_some_and(is_old_space_id)
+                    && channel.name.as_deref() == Some(route.channel_name.as_str())
+                    && carries_over(channel.name.as_deref())
+            })
+            .map(|(index, _)| index),
+    ) else {
+        return Ok(None);
+    };
+    let adopted = client
+        .update_channel(channels[index].id)
+        .topic(topic)
+        .await
+        .map_err(|error| error.to_string())?
+        .model()
+        .await
+        .map_err(|error| error.to_string())?;
+    remember_workspace_channels(std::slice::from_ref(&adopted));
+    let id = adopted.id;
+    channels[index] = adopted;
+    Ok(Some(id))
+}
+
+async fn adopt_tab_thread(
+    client: &twilight_http::Client,
+    channels: &[Channel],
+    active_threads: &mut Vec<Channel>,
+    archived: &[Channel],
+    workspace_channel: Id<ChannelMarker>,
+    route: &TopologyRoute,
+) -> Result<Option<Id<ChannelMarker>>, String> {
+    let Some(label) = route.carry_over.tab_label.as_deref() else {
+        return Ok(None);
+    };
+    let test_run_parent = channel_is_test_run(channels, workspace_channel);
+    let mut candidates: Vec<Id<ChannelMarker>> = active_threads
+        .iter()
+        .chain(archived)
+        .filter(|thread| {
+            thread.parent_id == Some(workspace_channel)
+                && thread.name.as_deref().is_some_and(|name| {
+                    thread_tab_suffix(name).is_some_and(|old_id| {
+                        is_old_tab_id(old_id)
+                            && format_thread_name(label, old_id).is_ok_and(|old| old == name)
+                    })
+                })
+                && (test_run_parent || carries_over(thread.name.as_deref()))
+        })
+        .map(|thread| thread.id)
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    let Some(id) = single(candidates.into_iter()) else {
+        return Ok(None);
+    };
+    let adopted = client
+        .update_thread(id)
+        .name(&route.thread_name)
+        .archived(false)
+        .await
+        .map_err(|error| error.to_string())?
+        .model()
+        .await
+        .map_err(|error| error.to_string())?;
+    remember_tab_threads(std::slice::from_ref(&adopted));
+    active_threads.retain(|thread| thread.id != id);
+    active_threads.push(adopted);
+    Ok(Some(id))
 }
 
 pub async fn register_archived_tab_threads(
@@ -477,6 +621,7 @@ fn workspace_topic_id(channel: &Channel) -> Option<&str> {
         .as_deref()?
         .strip_prefix("herdr workspace [")?
         .strip_suffix(']')
+        .filter(|id| is_space_id(id))
 }
 
 fn thread_tab_suffix(name: &str) -> Option<&str> {
@@ -484,9 +629,31 @@ fn thread_tab_suffix(name: &str) -> Option<&str> {
     trimmed.rfind(" [").map(|start| &trimmed[start + 2..])
 }
 
-fn is_tab_id(text: &str) -> bool {
-    text.strip_prefix("tb")
+fn is_hc_id(text: &str, prefix: &str) -> bool {
+    text.strip_prefix(prefix)
         .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+pub fn is_space_id(text: &str) -> bool {
+    is_hc_id(text, "sp")
+}
+
+pub fn is_tab_id(text: &str) -> bool {
+    is_hc_id(text, "tb")
+}
+
+pub fn is_old_space_id(text: &str) -> bool {
+    text.strip_prefix('w').is_some_and(|rest| {
+        !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
+pub fn is_old_tab_id(text: &str) -> bool {
+    text.split_once(':').is_some_and(|(space, tab)| {
+        is_old_space_id(space)
+            && !tab.is_empty()
+            && tab.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
 }
 
 #[derive(Default)]
@@ -553,10 +720,7 @@ pub fn remember_workspace_channels(channels: &[Channel]) {
             owned.test_run_channels.remove(&channel.id);
         }
         if let Some(space_id) = workspace_topic_id(channel) {
-            owned
-                .workspaces
-                .entry(channel.id)
-                .or_insert_with(|| space_id.to_owned());
+            owned.workspaces.insert(channel.id, space_id.to_owned());
         }
     }
 }
@@ -845,5 +1009,46 @@ pub mod owner_deletion_tests {
             value["parent_id"] = json!(parent.to_string());
         }
         serde_json::from_value(value).expect("synthetic channel deserializes")
+    }
+}
+
+#[cfg(test)]
+mod carry_over_tests {
+    use twilight_model::id::Id;
+
+    use super::owner_deletion_tests::channel;
+    use super::{CarryOver, TopologyRoute, adopt_tab_thread, adopt_workspace_channel};
+
+    #[tokio::test]
+    async fn test_run_mode_leaves_a_matching_non_testrun_old_format_item_untouched() {
+        let client = twilight_http::Client::new(String::new());
+        let route = TopologyRoute {
+            space_id: format!("sp{}", "a".repeat(32)),
+            tab_id: format!("tb{}", "b".repeat(32)),
+            pane_id: "t1".to_owned(),
+            channel_name: "misc".to_owned(),
+            thread_name: format!("build [tb{}]", "b".repeat(32)),
+            carry_over: CarryOver {
+                space: true,
+                tab_label: Some("build".to_owned()),
+            },
+        };
+        let mut channels = vec![channel(9_200, "misc", Some("herdr workspace [w1]"), None)];
+        let topic = format!("herdr workspace [{}]", route.space_id);
+        let adopted_channel = adopt_workspace_channel(&client, &mut channels, &route, &topic).await;
+        let mut threads = vec![channel(9_201, "build [w1:t3]", None, Some(9_200))];
+        let adopted_thread = adopt_tab_thread(
+            &client,
+            &channels,
+            &mut threads,
+            &[],
+            Id::new(9_200),
+            &route,
+        )
+        .await;
+        assert_eq!(adopted_channel, Ok(None));
+        assert_eq!(adopted_thread, Ok(None));
+        assert_eq!(channels[0].topic.as_deref(), Some("herdr workspace [w1]"));
+        assert_eq!(threads[0].name.as_deref(), Some("build [w1:t3]"));
     }
 }

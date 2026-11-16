@@ -87,7 +87,7 @@ pub use readers::{
 pub use rename::{GuildRename, handle_guild_rename};
 pub use slack::{Slack, SlackArchive, SlackRoute, SlackSocketEvent, slack_channel_name};
 pub use topology::{
-    HerdrName, OwnedTab, TopologyCache, TopologyRoute, archived_threads, cached_route,
+    CarryOver, HerdrName, OwnedTab, TopologyCache, TopologyRoute, archived_threads, cached_route,
     channel_is_test_run, delete_tab_thread, delete_thread_created_message,
     delete_topology_absent_from_herdr, delete_workspace_channel, enable_production_topology,
     fetch_topology_lists, forget_owned, herdr_names, is_test_run_name, owned_channel_space,

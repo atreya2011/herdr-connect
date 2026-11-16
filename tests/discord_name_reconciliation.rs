@@ -24,7 +24,7 @@ mod real_guild {
     };
     use super::support::{Guild, channel, cleanup, guild};
     use herdr_connect_rs::{
-        Chat, ChatScope, Closed, Discord, GuildDeletion, GuildRename, Inbound, Renamed,
+        CarryOver, Chat, ChatScope, Closed, Discord, GuildDeletion, GuildRename, Inbound, Renamed,
         TopologyCache, TopologyRoute, format_thread_name, layout, space_close, space_list_result,
         space_rename, tab_close, tab_list_result, tab_rename, workspace_channel_name,
     };
@@ -133,6 +133,7 @@ mod real_guild {
             pane_id: fixture.terminals[0].clone(),
             channel_name: workspace_channel_name(&fixture.space_id, label)?,
             thread_name: format_thread_name(tab_label, &fixture.tab_id)?,
+            carry_over: CarryOver::default(),
         })
     }
 
@@ -270,6 +271,7 @@ mod real_guild {
             channel_name: workspace_channel_name(&fixture.space_id, label)?,
             thread_name: format_thread_name(tab_label, &tab_id)?,
             tab_id,
+            carry_over: CarryOver::default(),
         })
     }
 

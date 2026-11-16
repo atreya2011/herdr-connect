@@ -5,8 +5,8 @@ use fixture::{
     Fixture, add_tab, create_fixture, herdr_app, nonce, remove_fixture, wait_for_layout,
 };
 use herdr_connect_rs::{
-    ActivityPlan, Chat, ChatScope, Inbound, PermissionVendor, Question, QuestionOption, Slack,
-    SlackRoute, TopologyClosure, TopologyRoute, activity_message_text, prompt_activity_text,
+    ActivityPlan, CarryOver, Chat, ChatScope, Inbound, PermissionVendor, Question, QuestionOption,
+    Slack, SlackRoute, TopologyClosure, TopologyRoute, activity_message_text, prompt_activity_text,
     slack_channel_name, space_list_result, tab_list_result,
 };
 use serde_json::{Value, json};
@@ -221,6 +221,7 @@ async fn create_route() -> Result<(TopologyRoute, Fixture), Box<dyn std::error::
         pane_id: fixture.terminals[0].clone(),
         channel_name: label,
         thread_name: format!("testrun-build [{}]", fixture.tab_id),
+        carry_over: CarryOver::default(),
     };
     Ok((route, fixture))
 }

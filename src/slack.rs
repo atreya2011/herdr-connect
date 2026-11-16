@@ -52,15 +52,25 @@ fn error(error: impl Display) -> ChatError {
     ChatError::from(error.to_string())
 }
 const SLACK_ID_CHARS: usize = 10;
-fn identity(channel: &SlackChannelInfo) -> Option<(&str, &str)> {
+fn topic_ids(channel: &SlackChannelInfo) -> Option<(&str, &str)> {
     let topic = channel
         .topic
         .as_ref()?
         .value
         .strip_prefix("herdr workspace [")?;
     let (workspace, tab) = topic.split_once("] tab [")?;
-    let tab = tab.strip_suffix(']')?;
-    (!workspace.is_empty() && !tab.is_empty() && !tab.contains(']')).then_some((workspace, tab))
+    Some((workspace, tab.strip_suffix(']')?))
+}
+fn identity(channel: &SlackChannelInfo) -> Option<(&str, &str)> {
+    topic_ids(channel).filter(|(workspace, tab)| {
+        crate::topology::is_space_id(workspace) && crate::topology::is_tab_id(tab)
+    })
+}
+fn old_identity(channel: &SlackChannelInfo) -> Option<(&str, &str)> {
+    let (workspace, tab) = topic_ids(channel)?;
+    let short = tab.strip_prefix(workspace)?.strip_prefix(':')?;
+    (crate::topology::is_old_space_id(workspace) && crate::topology::is_old_tab_id(tab))
+        .then_some((workspace, short))
 }
 fn channel_scope(scope: ChatScope, ignore_test_runs: bool, channel: &SlackChannelInfo) -> bool {
     let test_run = channel
@@ -90,12 +100,19 @@ fn slack_name_parts(
     tab: &str,
     tab_id: &str,
 ) -> Result<[String; 4], ChatError> {
+    let short_id = |id: &str| normalize(&id.chars().take(SLACK_ID_CHARS).collect::<String>());
+    name_parts(workspace, short_id(space_id), tab, short_id(tab_id))
+}
+fn name_parts(
+    workspace: &str,
+    parent: String,
+    tab: &str,
+    short: String,
+) -> Result<[String; 4], ChatError> {
     let (workspace, tab) = (normalize(workspace), normalize(tab));
     if workspace.is_empty() || tab.is_empty() {
         return Err(error("a label has no Slack channel-name characters"));
     }
-    let short_id = |id: &str| normalize(&id.chars().take(SLACK_ID_CHARS).collect::<String>());
-    let (parent, short) = (short_id(space_id), short_id(tab_id));
     if parent.is_empty() || short.is_empty() {
         return Err(error("a Herdr id has no Slack channel-name characters"));
     }
@@ -121,6 +138,43 @@ pub fn slack_channel_name(
 ) -> Result<String, ChatError> {
     let [workspace, parent, tab, short] = slack_name_parts(workspace, space_id, tab, tab_id)?;
     Ok(format!("{workspace}-{parent}-{tab}-{short}"))
+}
+fn old_channel_name(
+    workspace: &str,
+    old_space: &str,
+    tab: &str,
+    old_tab: &str,
+) -> Result<String, ChatError> {
+    let [workspace, parent, tab, short] =
+        name_parts(workspace, normalize(old_space), tab, normalize(old_tab))?;
+    Ok(format!("{workspace}-{parent}-{tab}-{short}"))
+}
+fn carried_over_channel(
+    tab_id: &str,
+    candidates: &[(SlackChannelId, String, String, String)],
+) -> Result<Option<SlackChannelId>, ChatError> {
+    let spaces = space_list_result().map_err(error)?;
+    let tabs = tab_list_result().map_err(error)?;
+    let mut matching = candidates.iter().filter(|(_, name, old_space, old_tab)| {
+        let mut named = tabs.iter().filter(|tab| {
+            spaces
+                .iter()
+                .find(|space| space.space_id == tab.space_id)
+                .is_some_and(|space| {
+                    old_channel_name(&space.label, old_space, &tab.label, old_tab)
+                        .is_ok_and(|old| &old == name)
+                })
+        });
+        named
+            .next()
+            .is_some_and(|tab| tab.tab_id == tab_id && named.next().is_none())
+    });
+    let found = matching.next().map(|(id, ..)| id.clone());
+    Ok(if matching.next().is_some() {
+        None
+    } else {
+        found
+    })
 }
 fn renamed_tab_label(
     name: &str,
@@ -383,49 +437,42 @@ impl Slack {
             self.require_route(&found).await?;
             return Ok(found);
         }
+        let candidates = topology
+            .channels
+            .iter()
+            .filter(|channel| channel_scope(self.scope, self.ignore_test_runs, channel))
+            .filter_map(|channel| {
+                let (old_space, old_tab) = old_identity(channel)?;
+                Some((
+                    channel.id.clone(),
+                    channel.name.clone()?,
+                    old_space.to_owned(),
+                    old_tab.to_owned(),
+                ))
+            })
+            .collect::<Vec<_>>();
         let (workspace, tab) = (route.space_id.clone(), route.tab_id.clone());
-        let (name, test_run) = tokio::task::spawn_blocking(move || named_tab(&workspace, &tab))
-            .await
-            .map_err(error)??;
+        let (name, test_run, carried) = tokio::task::spawn_blocking(move || {
+            let (name, test_run) = named_tab(&workspace, &tab)?;
+            Ok::<_, ChatError>((name, test_run, carried_over_channel(&tab, &candidates)?))
+        })
+        .await
+        .map_err(error)??;
         if (self.ignore_test_runs && test_run)
             || (self.scope == ChatScope::TestRuns && !name.starts_with("testrun-"))
         {
             return Err(error("Slack channel excluded from scope"));
         }
-        let session = self.state.client.open_session(&self.state.token);
         let topic = format!(
             "herdr workspace [{}] tab [{}]",
             route.space_id, route.tab_id
         );
-        let channel = session
-            .conversations_create(
-                &SlackApiConversationsCreateRequest::new(name).with_is_private(false),
-            )
-            .await
-            .map_err(error)?
-            .channel;
-        if channel
-            .topic
-            .as_ref()
-            .is_none_or(|existing| existing.value != topic)
-        {
-            session
-                .conversations_set_topic(&SlackApiConversationsSetTopicRequest::new(
-                    channel.id.clone(),
-                    topic,
-                ))
-                .await
-                .map_err(error)?;
-        }
-        session
-            .conversations_invite(&SlackApiConversationsInviteRequest::new(
-                channel.id.clone(),
-                vec![self.owner.clone()],
-            ))
-            .await
-            .map_err(error)?;
-        let channel = session
-            .conversations_info(&SlackApiConversationsInfoRequest::new(channel.id))
+        let id = self.open_channel(carried, name, topic).await?;
+        let channel = self
+            .state
+            .client
+            .open_session(&self.state.token)
+            .conversations_info(&SlackApiConversationsInfoRequest::new(id))
             .await
             .map_err(error)?
             .channel;
@@ -437,6 +484,59 @@ impl Slack {
         topology.tabs.insert(route.tab_id.clone(), found.clone());
         drop(topology);
         Ok(found)
+    }
+
+    async fn open_channel(
+        &self,
+        carried: Option<SlackChannelId>,
+        name: String,
+        topic: String,
+    ) -> Result<SlackChannelId, ChatError> {
+        let session = self.state.client.open_session(&self.state.token);
+        Ok(if let Some(id) = carried {
+            session
+                .conversations_set_topic(&SlackApiConversationsSetTopicRequest::new(
+                    id.clone(),
+                    topic,
+                ))
+                .await
+                .map_err(error)?;
+            session
+                .conversations_rename(&SlackApiConversationsRenameRequest::new(id.clone(), name))
+                .await
+                .map_err(error)?
+                .channel
+                .id
+        } else {
+            let channel = session
+                .conversations_create(
+                    &SlackApiConversationsCreateRequest::new(name).with_is_private(false),
+                )
+                .await
+                .map_err(error)?
+                .channel;
+            if channel
+                .topic
+                .as_ref()
+                .is_none_or(|existing| existing.value != topic)
+            {
+                session
+                    .conversations_set_topic(&SlackApiConversationsSetTopicRequest::new(
+                        channel.id.clone(),
+                        topic,
+                    ))
+                    .await
+                    .map_err(error)?;
+            }
+            session
+                .conversations_invite(&SlackApiConversationsInviteRequest::new(
+                    channel.id.clone(),
+                    vec![self.owner.clone()],
+                ))
+                .await
+                .map_err(error)?;
+            channel.id
+        })
     }
     async fn queue_rename(&self, channel: SlackChannelInfo, name: String) {
         if channel.name.as_ref() == Some(&name)
@@ -585,13 +685,9 @@ impl Slack {
                 .channels
                 .iter()
                 .filter(|channel| {
-                    let orphan = identity(channel).is_some_and(|(workspace, tab)| {
+                    identity(channel).is_some_and(|(workspace, tab)| {
                         !live.0.contains(workspace) || !live.1.contains(tab)
-                    });
-                    let legacy = channel.topic.as_ref().is_some_and(|topic| {
-                        topic.value.starts_with("herdr workspace [") && topic.value.ends_with(']')
-                    }) && identity(channel).is_none();
-                    orphan || legacy
+                    })
                 })
                 .cloned()
                 .collect::<Vec<_>>();
