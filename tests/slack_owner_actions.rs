@@ -321,18 +321,99 @@ mod real_slack {
             .count())
     }
 
-    #[tokio::test]
-    async fn owner_renames_and_archives_in_slack_reach_herdr() -> Result<(), Box<dyn Error>> {
+    async fn owner() -> Result<Owner, Box<dyn Error>> {
         let token = test_env("SLACK_TEST_BOT_TOKEN")?;
         let client = SlackClient::new(SlackClientHyperConnector::new()?);
         let api_token = SlackApiToken::new(token.clone().into());
         let bot = client.open_session(&api_token).auth_test().await?.user_id;
-        let owner = Owner {
+        Ok(Owner {
             slack: Slack::new(token.clone(), bot.to_string()).await?,
             creator: Slack::new(token, test_env("SLACK_TEST_OWNER_ID")?).await?,
             client,
             token: api_token,
-        };
+        })
+    }
+
+    async fn foreign_archive(
+        owner: &Owner,
+        label: &str,
+        home: &Fixture,
+        foreign: &Fixture,
+    ) -> Result<Checks, Box<dyn Error>> {
+        let session = owner.client.open_session(&owner.token);
+        let channel = session
+            .conversations_create(
+                &SlackApiConversationsCreateRequest::new(format!("{label}-foreign"))
+                    .with_is_private(false),
+            )
+            .await?
+            .channel;
+        session
+            .conversations_set_topic(&SlackApiConversationsSetTopicRequest::new(
+                channel.id.clone(),
+                format!(
+                    "herdr workspace [{}] tab [{}]",
+                    home.space_id, foreign.tab_id
+                ),
+            ))
+            .await?;
+        owner
+            .slack
+            .connect_socket(test_env("SLACK_TEST_APP_TOKEN")?)
+            .await?;
+        let archived = archive_as_owner(owner, &channel.id).await?;
+        let handled = owner
+            .slack
+            .handle_deletion(archived, |closed| {
+                Err(format!("closed a tab of another space: {closed:?}"))
+            })
+            .await
+            .map_err(|error| error.to_string());
+        let kept = herdr_connect_rs::tab_list_result()?
+            .iter()
+            .any(|tab| tab.tab_id == foreign.tab_id.as_str());
+        println!("real slack foreign archive: handled={handled:?} tab_kept={kept}");
+        Ok(vec![(
+            "owner archive of a channel naming another space's tab leaves that tab open",
+            handled.is_ok() && kept,
+        )])
+    }
+
+    #[tokio::test]
+    async fn owner_archive_of_a_channel_naming_another_spaces_tab_leaves_that_tab_alone()
+    -> Result<(), Box<dyn Error>> {
+        let owner = owner().await?;
+        let label = format!("testrun-foreign-{}", nonce()?);
+        let home = create_fixture(&format!("{label}-home"), &format!("{label}-home-tab")).await?;
+        let foreign =
+            match create_fixture(&format!("{label}-away"), &format!("{label}-away-tab")).await {
+                Ok(foreign) => foreign,
+                Err(error) => {
+                    remove_fixture(&home).await?;
+                    return Err(error.into());
+                }
+            };
+        let result = Box::pin(foreign_archive(&owner, &label, &home, &foreign)).await;
+        let shutdown = owner.slack.shutdown_socket().await;
+        let leftovers = archive_channels(&owner, &label).await;
+        let removed = remove_fixture(&home)
+            .await
+            .and(remove_fixture(&foreign).await);
+        shutdown?;
+        removed?;
+        assert_eq!(
+            leftovers?, 0,
+            "named zero-leftover check: unarchived testrun- Slack channels"
+        );
+        for (name, passed) in result? {
+            assert!(passed, "{name}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_renames_and_archives_in_slack_reach_herdr() -> Result<(), Box<dyn Error>> {
+        let owner = owner().await?;
         let label = format!("testrun-chat-{}", nonce()?);
         let mut fixture = create_fixture(&label, &format!("{label}-build")).await?;
         let result = Box::pin(exercise(&owner, &label, &mut fixture)).await;

@@ -276,11 +276,19 @@ impl Slack {
         if self.excluded(workspace, tab).await? {
             return Ok(());
         }
-        let tab = tab.to_owned();
-        tokio::task::spawn_blocking(move || close(Closed::Tab(tab)))
-            .await
-            .map_err(error)?
-            .map_err(error)?;
+        let (workspace, tab) = (workspace.to_owned(), tab.to_owned());
+        tokio::task::spawn_blocking(move || {
+            if crate::tab_list_result()?
+                .iter()
+                .any(|listed| listed.tab_id == tab && listed.space_id != workspace)
+            {
+                return Ok(());
+            }
+            close(Closed::Tab(tab))
+        })
+        .await
+        .map_err(error)?
+        .map_err(error)?;
         topology.channels.retain(|entry| entry.id != channel.id);
         topology.tabs.retain(|_, route| route.channel != channel.id);
         drop(topology);
