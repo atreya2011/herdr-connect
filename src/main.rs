@@ -391,7 +391,7 @@ async fn maybe_sync_fresh_session_topology<C: Chat>(
 ) {
     let previous_status = state
         .previous
-        .get(&snapshot.terminal_id)
+        .get(snapshot.terminal_id.as_str())
         .map(String::as_str);
     if snapshot.session.is_none()
         || previous_status.is_some_and(|previous| {
@@ -406,7 +406,7 @@ async fn maybe_sync_fresh_session_topology<C: Chat>(
         Err(error) => {
             if state
                 .live_errors_reported
-                .insert((snapshot.terminal_id.clone(), error.clone()))
+                .insert((snapshot.terminal_id.to_string(), error.clone()))
             {
                 bridge_eprintln!("topology route error for {}: {error}", snapshot.terminal_id);
             }
@@ -451,7 +451,10 @@ async fn process_scoped_snapshot<C: Chat>(
     discord: &ChatConnection<C>,
     state: &mut BridgeState<C>,
 ) {
-    let (terminal, status) = (snapshot.terminal_id.clone(), snapshot.agent_status.clone());
+    let (terminal, status) = (
+        snapshot.terminal_id.to_string(),
+        snapshot.agent_status.clone(),
+    );
     update_activity_eligibility(state, snapshot, &status);
     maybe_establish_terminal_prompt_baseline(snapshot, state);
     ensure_live_watch_started(discord, snapshot, agents, tabs, state).await;
@@ -909,7 +912,7 @@ async fn ensure_live_watch_started<C: Chat>(
     tabs: &[HerdrTab],
     state: &mut BridgeState<C>,
 ) {
-    let terminal = snapshot.terminal_id.clone();
+    let terminal = snapshot.terminal_id.to_string();
     let Some(session) = snapshot.session.clone() else {
         return;
     };
@@ -1013,7 +1016,7 @@ fn maybe_establish_terminal_prompt_baseline<C: Chat>(
     snapshot: &AgentSnapshot,
     state: &mut BridgeState<C>,
 ) {
-    let terminal = &snapshot.terminal_id;
+    let terminal = &snapshot.terminal_id.to_string();
     let Some(session) = snapshot.session.as_ref() else {
         if snapshot.agent.is_some() {
             state
@@ -1394,9 +1397,9 @@ async fn sync_startup_topology<C: Chat>(chat: &C, agents: &[AgentSnapshot], tabs
         (Ok(workspaces), Ok(live_tabs)) => Ok((
             workspaces
                 .into_iter()
-                .map(|workspace| workspace.space_id)
+                .map(|workspace| workspace.space_id.into())
                 .collect(),
-            live_tabs.into_iter().map(|tab| tab.tab_id).collect(),
+            live_tabs.into_iter().map(|tab| tab.tab_id.into()).collect(),
         )),
         (Err(error), _) | (_, Err(error)) => Err(error),
     })
@@ -2250,17 +2253,17 @@ async fn apply_herdr_snapshot<C: Chat>(
     if state.ignore_test_runs {
         let all_terminals: HashSet<String> = agents
             .iter()
-            .map(|agent| agent.terminal_id.clone())
+            .map(|agent| agent.terminal_id.to_string())
             .collect();
         let live_workspaces = workspaces
             .iter()
-            .map(|workspace| workspace.space_id.clone())
+            .map(|workspace| workspace.space_id.to_string())
             .collect();
-        let live_tabs = tabs.iter().map(|tab| tab.tab_id.clone()).collect();
+        let live_tabs = tabs.iter().map(|tab| tab.tab_id.to_string()).collect();
         herdr_connect_rs::retain_mirrored(&mut agents, &mut tabs, &workspaces);
         let included_terminals: HashSet<String> = agents
             .iter()
-            .map(|agent| agent.terminal_id.clone())
+            .map(|agent| agent.terminal_id.to_string())
             .collect();
         excluded_terminals = all_terminals
             .difference(&included_terminals)
@@ -2273,8 +2276,8 @@ async fn apply_herdr_snapshot<C: Chat>(
                     .label
                     .starts_with(herdr_connect_rs::TEST_RUN_PREFIX)
             })
-            .map(|workspace| workspace.space_id)
-            .chain(tabs.iter().map(|tab| tab.tab_id.clone()))
+            .map(|workspace| workspace.space_id.into())
+            .chain(tabs.iter().map(|tab| tab.tab_id.to_string()))
             .collect();
         for closure in update_mirrored_topology(
             &mut state.mirrored_topology,
@@ -2290,8 +2293,9 @@ async fn apply_herdr_snapshot<C: Chat>(
     for error in name_unlabeled_tabs(&agents, &mut tabs, &mut state.rename_errors_reported) {
         bridge_eprintln!("{error}");
     }
-    let current_terminals: HashSet<String> = agents.iter().map(|s| s.terminal_id.clone()).collect();
-    let current_tabs: HashSet<String> = tabs.iter().map(|tab| tab.tab_id.clone()).collect();
+    let current_terminals: HashSet<String> =
+        agents.iter().map(|s| s.terminal_id.to_string()).collect();
+    let current_tabs: HashSet<String> = tabs.iter().map(|tab| tab.tab_id.to_string()).collect();
     let current_panes: HashSet<String> = agents.iter().map(|s| s.pane_id.clone()).collect();
     let mut cleared_tabs = HashSet::new();
     for (terminal, watch) in &state.live_watches {
@@ -2595,10 +2599,10 @@ mod tests {
 
             let snapshot_for = |session_value: &str| AgentSnapshot {
                 agent: Some(VENDOR_CLAUDE.to_owned()),
-                terminal_id: "terminal-resume".to_owned(),
+                terminal_id: "terminal-resume".into(),
                 agent_status: STATUS_IDLE.to_owned(),
-                tab_id: "w1:t1".to_owned(),
-                space_id: "w1".to_owned(),
+                tab_id: "w1:t1".into(),
+                space_id: "w1".into(),
                 pane_id: "w1:p1".to_owned(),
                 cwd: Some(cwd.clone()),
                 session: Some(AgentSession {
@@ -2722,10 +2726,10 @@ mod tests {
                 let terminal = format!("terminal-{vendor}");
                 let snapshot = AgentSnapshot {
                     agent: Some(vendor.to_owned()),
-                    terminal_id: terminal.clone(),
+                    terminal_id: terminal.as_str().into(),
                     agent_status: STATUS_IDLE.to_owned(),
-                    tab_id: "w1:t1".to_owned(),
-                    space_id: "w1".to_owned(),
+                    tab_id: "w1:t1".into(),
+                    space_id: "w1".into(),
                     pane_id: "w1:p1".to_owned(),
                     cwd: Some(cwd.clone()),
                     session: Some(AgentSession {
@@ -2801,10 +2805,10 @@ mod tests {
         };
         let snapshot = AgentSnapshot {
             agent: Some("claude".to_owned()),
-            terminal_id: "claude-search-root-terminal".to_owned(),
+            terminal_id: "claude-search-root-terminal".into(),
             agent_status: "done".to_owned(),
-            tab_id: "w1:t1".to_owned(),
-            space_id: "w1".to_owned(),
+            tab_id: "w1:t1".into(),
+            space_id: "w1".into(),
             pane_id: "w1:p1".to_owned(),
             cwd: Some(cwd.to_owned()),
             session: Some(session.clone()),
@@ -2917,10 +2921,10 @@ mod tests {
         };
         let snapshot = AgentSnapshot {
             agent: Some(VENDOR_CODEX.to_owned()),
-            terminal_id: "codex-no-home-terminal".to_owned(),
+            terminal_id: "codex-no-home-terminal".into(),
             agent_status: STATUS_DONE.to_owned(),
-            tab_id: "w1:t1".to_owned(),
-            space_id: "w1".to_owned(),
+            tab_id: "w1:t1".into(),
+            space_id: "w1".into(),
             pane_id: "w1:p1".to_owned(),
             cwd: Some("/srv/bridge".to_owned()),
             session: Some(session.clone()),
@@ -3825,7 +3829,8 @@ mod tests {
         }
         own(&working, tabs, &connection, &mut state).await;
         let watch_deadline = Instant::now() + Duration::from_secs(5);
-        while !state.live_watches.contains_key(&terminal) && Instant::now() < watch_deadline {
+        while !state.live_watches.contains_key(terminal.as_str()) && Instant::now() < watch_deadline
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
             own(&working, tabs, &connection, &mut state).await;
         }
@@ -4093,7 +4098,8 @@ mod tests {
         }
         own(&working, tabs, &connection, &mut state).await;
         let watch_deadline = Instant::now() + Duration::from_secs(5);
-        while !state.live_watches.contains_key(&terminal) && Instant::now() < watch_deadline {
+        while !state.live_watches.contains_key(terminal.as_str()) && Instant::now() < watch_deadline
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
             own(&working, tabs, &connection, &mut state).await;
         }
@@ -5508,7 +5514,7 @@ mod tests {
         }
         state
             .previous
-            .insert(blocked.terminal_id.clone(), STATUS_WORKING.to_owned());
+            .insert(blocked.terminal_id.to_string(), STATUS_WORKING.to_owned());
         own(&blocked, &tabs, &connection, &mut state).await;
         let token = responder
             .pending_question_token(&thread)
@@ -8438,11 +8444,11 @@ mod tests {
                     .iter()
                     .filter(|workspace| workspace.label == label)
                 {
-                    ids.insert(workspace.space_id.clone());
+                    ids.insert(workspace.space_id.to_string());
                 }
                 for workspace in workspaces
                     .iter()
-                    .filter(|workspace| ids.contains(&workspace.space_id))
+                    .filter(|workspace| ids.contains(workspace.space_id.as_str()))
                 {
                     if let Err(error) = herdr_json(&["workspace", "close", &workspace.space_id]) {
                         errors.push(error);
@@ -8473,7 +8479,7 @@ mod tests {
         }
         if space_list_result()?
             .iter()
-            .any(|workspace| ids.contains(&workspace.space_id))
+            .any(|workspace| ids.contains(workspace.space_id.as_str()))
             || guild_channels_for_guild(guild)
                 .await?
                 .iter()

@@ -720,12 +720,12 @@ mod tests {
     #[test]
     fn owner_channel_names_become_tab_labels_and_bridge_names_are_ignored() {
         let workspace = HerdrSpace {
-            space_id: "w1F7".to_owned(),
+            space_id: "w1F7".into(),
             label: "testrun-slack-1794106534313".to_owned(),
         };
         let tab = HerdrTab {
-            tab_id: "w1F7:t1".to_owned(),
-            space_id: "w1F7".to_owned(),
+            tab_id: "w1F7:t1".into(),
+            space_id: "w1F7".into(),
             label: "testrun-build".to_owned(),
         };
         let cases = [

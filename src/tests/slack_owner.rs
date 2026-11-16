@@ -334,7 +334,7 @@ impl Owned {
                 || self
                     .workspace
                     .as_ref()
-                    .is_some_and(|fixture| fixture.id == workspace.space_id)
+                    .is_some_and(|fixture| fixture.id == workspace.space_id.as_str())
         }) {
             if let Err(error) = workspace_close(&workspace.space_id) {
                 errors.push(error);
@@ -347,7 +347,7 @@ impl Owned {
                     || self
                         .workspace
                         .as_ref()
-                        .is_some_and(|fixture| fixture.id == workspace.space_id)
+                        .is_some_and(|fixture| fixture.id == workspace.space_id.as_str())
             })
             .count();
         println!("named zero-leftover check: {remaining} owned Herdr workspaces");

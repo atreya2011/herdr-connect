@@ -181,7 +181,7 @@ mod tests {
     fn thread(name: &str) -> GuildRename {
         GuildRename::Thread {
             id: Id::new(THREAD),
-            tab_id: "w1F9:t1".to_owned(),
+            tab_id: "w1F9:t1".into(),
             name: name.to_owned(),
         }
     }
@@ -189,7 +189,7 @@ mod tests {
     fn channel(name: &str) -> GuildRename {
         GuildRename::Channel {
             id: Id::new(9_200),
-            space_id: "w1F9".to_owned(),
+            space_id: "w1F9".into(),
             name: name.to_owned(),
         }
     }
@@ -197,7 +197,7 @@ mod tests {
     fn tab(label: &str) -> (Renamed, bool) {
         (
             Renamed::Tab {
-                tab_id: "w1F9:t1".to_owned(),
+                tab_id: "w1F9:t1".into(),
                 label: label.to_owned(),
             },
             true,
@@ -207,12 +207,12 @@ mod tests {
     #[test]
     fn owner_names_become_herdr_labels_and_bridge_names_are_ignored() {
         let workspaces = [HerdrSpace {
-            space_id: "w1F9".to_owned(),
+            space_id: "w1F9".into(),
             label: "testrun-owner-409426260".to_owned(),
         }];
         let tabs = [HerdrTab {
-            tab_id: "w1F9:t1".to_owned(),
-            space_id: "w1F9".to_owned(),
+            tab_id: "w1F9:t1".into(),
+            space_id: "w1F9".into(),
             label: "testrun-tab-409426260".to_owned(),
         }];
         let cases = [
@@ -236,7 +236,7 @@ mod tests {
                 channel("testrun-chan-409426260"),
                 Some((
                     Renamed::Space {
-                        space_id: "w1F9".to_owned(),
+                        space_id: "w1F9".into(),
                         label: "testrun-chan-409426260".to_owned(),
                     },
                     true,

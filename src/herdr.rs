@@ -1,13 +1,16 @@
+use std::borrow::Borrow;
 use std::collections::HashSet;
+use std::fmt;
 use std::hash::BuildHasher;
 use std::io::{BufRead, BufReader, Write};
+use std::ops::Deref;
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
@@ -31,6 +34,80 @@ const ERROR_MESSAGE_KEY: &str = "message";
 const TARGET_KEY: &str = "target";
 
 static RPC_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+macro_rules! herdr_id {
+    ($name:ident) => {
+        #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, Serialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
+
+        impl $name {
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl Deref for $name {
+            type Target = str;
+            fn deref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl Borrow<str> for $name {
+            fn borrow(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(&self.0)
+            }
+        }
+
+        impl From<&str> for $name {
+            fn from(value: &str) -> Self {
+                Self(value.to_owned())
+            }
+        }
+
+        impl From<String> for $name {
+            fn from(value: String) -> Self {
+                Self(value)
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(value: $name) -> Self {
+                value.0
+            }
+        }
+
+        impl PartialEq<str> for $name {
+            fn eq(&self, other: &str) -> bool {
+                self.0 == other
+            }
+        }
+
+        impl PartialEq<&str> for $name {
+            fn eq(&self, other: &&str) -> bool {
+                self.0 == *other
+            }
+        }
+
+        impl PartialEq<String> for $name {
+            fn eq(&self, other: &String) -> bool {
+                &self.0 == other
+            }
+        }
+    };
+}
+
+herdr_id!(SpaceId);
+herdr_id!(TabId);
+herdr_id!(TerminalId);
 
 fn herdr_socket_path() -> Result<PathBuf, String> {
     std::env::var_os("HERDR_SOCKET_PATH").map_or_else(
@@ -200,9 +277,9 @@ pub fn agent_read_detection(target: &str) -> Result<String, String> {
 }
 #[derive(Debug, PartialEq, Eq, Clone, Deserialize)]
 pub struct HerdrTab {
-    pub tab_id: String,
+    pub tab_id: TabId,
     #[serde(rename = "workspace_id")]
-    pub space_id: String,
+    pub space_id: SpaceId,
     pub label: String,
 }
 
@@ -312,11 +389,11 @@ pub fn workspace_rename(workspace_id: &str, label: &str) -> Result<(), String> {
 #[derive(Clone, Deserialize, Debug)]
 pub struct AgentSnapshot {
     pub agent: Option<String>,
-    pub terminal_id: String,
+    pub terminal_id: TerminalId,
     pub agent_status: String,
-    pub tab_id: String,
+    pub tab_id: TabId,
     #[serde(rename = "workspace_id")]
-    pub space_id: String,
+    pub space_id: SpaceId,
     pub pane_id: String,
     pub cwd: Option<String>,
     #[serde(alias = "agent_session")]
@@ -342,7 +419,7 @@ pub fn list_agents() -> Result<Vec<AgentSnapshot>, String> {
 #[derive(Debug, PartialEq, Eq, Clone, Deserialize)]
 pub struct HerdrSpace {
     #[serde(rename = "workspace_id")]
-    pub space_id: String,
+    pub space_id: SpaceId,
     pub label: String,
 }
 
@@ -372,42 +449,37 @@ pub fn route_is_test_run(space_id: &str, tab_id: &str) -> Result<bool, String> {
 pub fn retain_mirrored(
     agents: &mut Vec<AgentSnapshot>,
     tabs: &mut Vec<HerdrTab>,
-    workspaces: &[HerdrSpace],
+    spaces: &[HerdrSpace],
 ) {
-    let open: HashSet<&str> = workspaces
+    let open: HashSet<&SpaceId> = spaces
         .iter()
-        .filter(|workspace| !workspace.label.starts_with(TEST_RUN_PREFIX))
-        .map(|workspace| workspace.space_id.as_str())
+        .filter(|space| !space.label.starts_with(TEST_RUN_PREFIX))
+        .map(|space| &space.space_id)
         .collect();
-    let test_run_tabs: HashSet<String> = tabs
+    let test_run_tabs: HashSet<TabId> = tabs
         .iter()
         .filter(|tab| tab.label.starts_with(TEST_RUN_PREFIX))
         .map(|tab| tab.tab_id.clone())
         .collect();
-    agents.retain(|agent| {
-        open.contains(agent.space_id.as_str()) && !test_run_tabs.contains(&agent.tab_id)
-    });
-    tabs.retain(|tab| open.contains(tab.space_id.as_str()) && !test_run_tabs.contains(&tab.tab_id));
+    agents.retain(|agent| open.contains(&agent.space_id) && !test_run_tabs.contains(&agent.tab_id));
+    tabs.retain(|tab| open.contains(&tab.space_id) && !test_run_tabs.contains(&tab.tab_id));
 }
 
 pub fn retain_test_runs(
     agents: &mut Vec<AgentSnapshot>,
     tabs: &mut Vec<HerdrTab>,
-    workspaces: &[HerdrSpace],
+    spaces: &[HerdrSpace],
 ) {
-    let test_workspaces = workspaces
+    let test_spaces = spaces
         .iter()
-        .filter(|workspace| workspace.label.starts_with(TEST_RUN_PREFIX))
-        .map(|workspace| workspace.space_id.as_str())
+        .filter(|space| space.label.starts_with(TEST_RUN_PREFIX))
+        .map(|space| &space.space_id)
         .collect::<HashSet<_>>();
     tabs.retain(|tab| {
-        test_workspaces.contains(tab.space_id.as_str()) || tab.label.starts_with(TEST_RUN_PREFIX)
+        test_spaces.contains(&tab.space_id) || tab.label.starts_with(TEST_RUN_PREFIX)
     });
-    let test_tabs = tabs
-        .iter()
-        .map(|tab| tab.tab_id.as_str())
-        .collect::<HashSet<_>>();
-    agents.retain(|agent| test_tabs.contains(agent.tab_id.as_str()));
+    let test_tabs = tabs.iter().map(|tab| &tab.tab_id).collect::<HashSet<_>>();
+    agents.retain(|agent| test_tabs.contains(&agent.tab_id));
 }
 
 pub fn list_mirrored() -> Result<(Vec<AgentSnapshot>, Vec<HerdrTab>), String> {
@@ -665,10 +737,10 @@ mod tests {
     fn agent_in_tab(tab_id: &str, session: bool) -> AgentSnapshot {
         AgentSnapshot {
             agent: Some("claude".to_owned()),
-            terminal_id: format!("{tab_id}:terminal"),
+            terminal_id: format!("{tab_id}:terminal").into(),
             agent_status: "idle".to_owned(),
-            tab_id: tab_id.to_owned(),
-            space_id: "w-1".to_owned(),
+            tab_id: tab_id.into(),
+            space_id: "w-1".into(),
             pane_id: format!("{tab_id}:pane"),
             cwd: Some("/tmp/work".to_owned()),
             session: session.then(|| AgentSession {
@@ -680,8 +752,8 @@ mod tests {
 
     fn tab(tab_id: &str, label: &str) -> HerdrTab {
         HerdrTab {
-            tab_id: tab_id.to_owned(),
-            space_id: "w-1".to_owned(),
+            tab_id: tab_id.into(),
+            space_id: "w-1".into(),
             label: label.to_owned(),
         }
     }

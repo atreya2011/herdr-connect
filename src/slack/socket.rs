@@ -341,7 +341,7 @@ impl Slack {
         }
         tokio::task::spawn_blocking(move || {
             apply(Renamed::Tab {
-                tab_id: tab.tab_id,
+                tab_id: tab.tab_id.into(),
                 label,
             })
         })

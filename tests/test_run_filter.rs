@@ -394,11 +394,11 @@ impl Fixture {
             Ok((
                 space_list_result()?
                     .into_iter()
-                    .map(|workspace| workspace.space_id)
+                    .map(|workspace| workspace.space_id.into())
                     .collect(),
                 tab_list_result()?
                     .into_iter()
-                    .map(|tab| tab.tab_id)
+                    .map(|tab| tab.tab_id.into())
                     .collect(),
             ))
         })

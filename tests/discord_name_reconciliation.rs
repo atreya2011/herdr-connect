@@ -582,11 +582,11 @@ mod real_guild {
                         Ok((
                             space_list_result()?
                                 .into_iter()
-                                .map(|workspace| workspace.space_id)
+                                .map(|workspace| workspace.space_id.into())
                                 .collect(),
                             tab_list_result()?
                                 .into_iter()
-                                .map(|listed| listed.tab_id)
+                                .map(|listed| listed.tab_id.into())
                                 .collect(),
                         ))
                     })
