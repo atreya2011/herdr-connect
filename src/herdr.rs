@@ -263,10 +263,17 @@ struct DocTab {
     name: Option<String>,
 }
 
-fn display_name(name: Option<&str>, default: impl FnOnce() -> String) -> String {
+fn display_name(name: Option<&str>) -> Option<String> {
     name.map(str::trim)
         .filter(|name| !name.is_empty())
-        .map_or_else(default, str::to_owned)
+        .map(str::to_owned)
+}
+
+fn folder_name(folder: &str) -> String {
+    Path::new(folder).file_name().map_or_else(
+        || folder.to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 fn parse_layout(result: &Value) -> Result<Layout, String> {
@@ -277,17 +284,17 @@ fn parse_layout(result: &Value) -> Result<Layout, String> {
         .map_err(|error| format!("hc doc {LAYOUT_DOC} is malformed: {error}"))?;
     let mut layout = Layout::default();
     for space in doc.spaces {
-        let name = display_name(space.name.as_deref(), || {
-            space
-                .folder
-                .as_deref()
-                .and_then(|folder| Path::new(folder).file_name())
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        });
+        let name = display_name(space.name.as_deref())
+            .or_else(|| display_name(space.folder.as_deref().map(folder_name).as_deref()))
+            .ok_or_else(|| {
+                format!(
+                    "hc doc {LAYOUT_DOC} space {} has neither a name nor a folder",
+                    space.id
+                )
+            })?;
         for (index, tab) in space.tabs.into_iter().enumerate() {
             layout.tabs.push(HerdrTab {
-                label: display_name(tab.name.as_deref(), || (index + 1).to_string()),
+                label: display_name(tab.name.as_deref()).unwrap_or_else(|| (index + 1).to_string()),
                 tab_id: tab.id,
                 space_id: space.id.clone(),
             });
@@ -626,7 +633,10 @@ impl HerdrSubscription {
             if rings_doorbell(&frame)?
                 && frame.get("method").and_then(Value::as_str) == Some("event")
             {
-                return Ok(frame.get_mut("params").map(Value::take).unwrap_or_default());
+                return frame
+                    .get_mut("params")
+                    .map(Value::take)
+                    .ok_or_else(|| "hc event frame has no params".to_owned());
             }
         }
     }
@@ -926,6 +936,9 @@ mod tests {
             {"id": "spB", "name": "", "folder": "/home/u/src/bot-org", "tabs": [
                 {"id": "tbB1"},
             ]},
+            {"id": "spC", "name": "", "folder": "/", "tabs": [
+                {"id": "tbC1", "name": "testrun-rootfolder-1"},
+            ]},
         ]}});
         assert_eq!(
             parse_layout(&doc),
@@ -938,6 +951,10 @@ mod tests {
                     HerdrSpace {
                         space_id: "spB".into(),
                         label: "bot-org".to_owned()
+                    },
+                    HerdrSpace {
+                        space_id: "spC".into(),
+                        label: "/".to_owned()
                     },
                 ],
                 tabs: vec![
@@ -955,6 +972,11 @@ mod tests {
                         tab_id: "tbB1".into(),
                         space_id: "spB".into(),
                         label: "1".to_owned()
+                    },
+                    HerdrTab {
+                        tab_id: "tbC1".into(),
+                        space_id: "spC".into(),
+                        label: "testrun-rootfolder-1".to_owned()
                     },
                 ],
             })
