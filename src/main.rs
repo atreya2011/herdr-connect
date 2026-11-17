@@ -348,7 +348,11 @@ async fn expire_blocked_card<C: Chat>(
         responder.forget_question_card(&card.message);
         if let Err(error) = responder
             .chat()
-            .expire_card(&card.channel, &card.message, "resolved: pane left blocked")
+            .expire_card(
+                &card.channel,
+                &card.message,
+                "resolved: agent terminal left blocked",
+            )
             .await
         {
             bridge_eprintln!("discord blocked-card expiry error: {error}");
@@ -367,7 +371,11 @@ async fn expire_departed_card<C: Chat>(
     responder.forget_question_card(&card.message);
     if let Err(error) = responder
         .chat()
-        .expire_card(&card.channel, &card.message, "resolved: pane left blocked")
+        .expire_card(
+            &card.channel,
+            &card.message,
+            "resolved: agent terminal left blocked",
+        )
         .await
     {
         bridge_eprintln!("discord blocked-card expiry error for {terminal}: {error}");
@@ -1264,7 +1272,7 @@ async fn delete_activity_message<C: Chat>(
         .delete_activity(&activity.channel, &activity.message)
         .await
     {
-        bridge_eprintln!("activity delete delivery error for pane {pane_id}: {error}");
+        bridge_eprintln!("activity delete delivery error for agent terminal {pane_id}: {error}");
     }
 }
 
@@ -3780,7 +3788,7 @@ mod tests {
 
         let home = std::env::var("HOME")
             .map(PathBuf::from)
-            .expect("HOME is set by the real Herdr pane environment");
+            .expect("HOME is set by the real agent terminal environment");
         let created = live_capture_tab_fixture(kind).await;
         let (tab_id, cwd_dir, result, session_cleanup) = match created {
             Ok((tab, cwd_dir)) => {
@@ -4025,7 +4033,7 @@ mod tests {
 
         let home = std::env::var("HOME")
             .map(PathBuf::from)
-            .expect("HOME is set by the real Herdr pane environment");
+            .expect("HOME is set by the real agent terminal environment");
         let created = live_capture_tab_fixture("claude").await;
         let (tab_id, cwd_dir, result) = match created {
             Ok((tab, cwd_dir)) => {
@@ -4705,7 +4713,7 @@ mod tests {
         );
         let home = std::env::var("HOME")
             .map(PathBuf::from)
-            .expect("HOME is set by the real Herdr pane environment");
+            .expect("HOME is set by the real agent terminal environment");
         let created = live_capture_tab_fixture(vendor).await;
         let (tab_id, cwd_dir, result, session_cleanup) = match created {
             Ok((tab, cwd_dir)) => {
@@ -5112,7 +5120,7 @@ mod tests {
 
         let home = std::env::var("HOME")
             .map(PathBuf::from)
-            .expect("HOME is set by the real Herdr pane environment");
+            .expect("HOME is set by the real agent terminal environment");
         let broker_socket = std::env::temp_dir().join(format!(
             "herdr-connect-rs-activity-broker-{}-{}.sock",
             std::process::id(),
@@ -5591,7 +5599,7 @@ mod tests {
         );
         let home = std::env::var("HOME")
             .map(PathBuf::from)
-            .expect("HOME is set by the real Herdr pane environment");
+            .expect("HOME is set by the real agent terminal environment");
         let mut test_home = CodexTestHome::create(&codex_testrun_dir(&home))
             .expect("temporary CODEX_HOME is created");
         let broker_socket = test_home.socket.clone();
@@ -8286,7 +8294,7 @@ mod tests {
 
         let home = std::env::var("HOME")
             .map(PathBuf::from)
-            .expect("HOME is set by the real Herdr pane environment");
+            .expect("HOME is set by the real agent terminal environment");
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock is after unix epoch")

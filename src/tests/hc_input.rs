@@ -736,7 +736,10 @@ async fn hc_question_card_tap_types_the_option_into_the_open_dialog() -> Result<
     )
     .await?;
     assert_eq!(outcome.answered, [Some("Do not run".to_owned())]);
-    assert_eq!(outcome.card.as_deref(), Some("resolved: pane left blocked"));
+    assert_eq!(
+        outcome.card.as_deref(),
+        Some("resolved: agent terminal left blocked")
+    );
     Ok(())
 }
 
@@ -768,7 +771,10 @@ async fn hc_multi_select_question_card_submits_every_picked_option() -> Result<(
     )
     .await?;
     assert_eq!(outcome.answered, [Some("Cheese, Mushrooms".to_owned())]);
-    assert_eq!(outcome.card.as_deref(), Some("resolved: pane left blocked"));
+    assert_eq!(
+        outcome.card.as_deref(),
+        Some("resolved: agent terminal left blocked")
+    );
     Ok(())
 }
 
@@ -796,7 +802,10 @@ async fn hc_question_card_free_text_reply_is_typed_into_the_dialog() -> Result<(
         "thread has {:?}",
         outcome.messages
     );
-    assert_eq!(outcome.card.as_deref(), Some("resolved: pane left blocked"));
+    assert_eq!(
+        outcome.card.as_deref(),
+        Some("resolved: agent terminal left blocked")
+    );
     Ok(())
 }
 
@@ -814,7 +823,10 @@ async fn hc_two_single_select_question_call_is_answered_from_discord_and_submitt
         outcome.answered,
         [Some("Blue".to_owned()), Some("Large".to_owned())]
     );
-    assert_eq!(outcome.card.as_deref(), Some("resolved: pane left blocked"));
+    assert_eq!(
+        outcome.card.as_deref(),
+        Some("resolved: agent terminal left blocked")
+    );
     Ok(())
 }
 
@@ -834,6 +846,9 @@ async fn hc_two_question_call_is_answered_from_discord_on_one_card() -> Result<(
             Some("Cheese, Mushrooms".to_owned())
         ]
     );
-    assert_eq!(outcome.card.as_deref(), Some("resolved: pane left blocked"));
+    assert_eq!(
+        outcome.card.as_deref(),
+        Some("resolved: agent terminal left blocked")
+    );
     Ok(())
 }

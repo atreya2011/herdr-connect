@@ -295,7 +295,7 @@ impl Chat for Slack {
         text: &str,
     ) -> Result<(), ChatError> {
         let question = self.question_text.lock().await.remove(message);
-        if text == "resolved: pane left blocked" {
+        if text == "resolved: agent terminal left blocked" {
             let text = question.map_or_else(
                 || "resolved".to_owned(),
                 |question| format!("{question}\n\nResolved"),
