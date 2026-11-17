@@ -102,6 +102,7 @@ struct Driver {
     activity_posted: Vec<SlackTs>,
     activity_snapshots: Vec<Value>,
     turn_ends: usize,
+    main_turn_posted: usize,
     goal: Goal,
     directory: PathBuf,
     team: String,
@@ -281,6 +282,7 @@ impl Owned {
             activity_posted: Vec::new(),
             activity_snapshots: Vec::new(),
             turn_ends: 0,
+            main_turn_posted: 0,
             goal: Goal::Message,
             directory: self.directory.clone(),
             team: self.chat.team_id().to_owned(),
@@ -664,6 +666,9 @@ impl Driver {
                         println!("OWNER OBSERVED: activity plan title {title:?}, tasks {tasks:?}, text {:?}", snapshot["text"]);
                     }
                 }
+                if turn_end && self.turn_ends == 0 {
+                    self.main_turn_posted = self.activity_posted.len();
+                }
                 self.turn_ends += usize::from(turn_end);
             }
             Some(result) = self.tasks.join_next() => result.map_err(|error| error.to_string())??,
@@ -1041,7 +1046,11 @@ impl Driver {
     }
 
     fn activity_remaining(&self) -> Vec<&SlackTs> {
-        self.activity_posted
+        self.remaining_of(&self.activity_posted)
+    }
+
+    fn remaining_of<'a>(&'a self, posted: &'a [SlackTs]) -> Vec<&'a SlackTs> {
+        posted
             .iter()
             .filter(|posted| {
                 self.messages
@@ -1061,17 +1070,18 @@ impl Driver {
                 "pane status was {status} at the main turn end, so background work did not keep it working"
             ));
         }
-        let remaining = self.activity_remaining();
+        let main_turn = self.main_turn_posted;
+        let remaining = self.remaining_of(&self.activity_posted[..main_turn]);
         if !remaining.is_empty() {
             return Err(format!(
-                "activity messages {remaining:?} remain after the main turn ended"
+                "main-turn activity messages {remaining:?} remain after the main turn ended"
             ));
         }
         println!(
-            "OWNER OBSERVED: activity messages {:?} deleted at the main turn end while background work kept the pane working",
-            self.activity_posted
+            "OWNER OBSERVED: main-turn activity messages {:?} deleted at the main turn end while background work kept the pane working; background messages posted so far {:?}",
+            &self.activity_posted[..main_turn],
+            &self.activity_posted[main_turn..]
         );
-        let main_turn = self.activity_posted.len();
         self.wait(Goal::BackgroundTurn).await?;
         let remaining = self.activity_remaining();
         if !remaining.is_empty() {
