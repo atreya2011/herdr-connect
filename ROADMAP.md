@@ -11,7 +11,7 @@ Before new implementation work:
 3. Run the full real-service suite serially with `.env` exported without printing it, the hc server running, and `HERDR_APP_HOME` pointing at a running herdr-app window, as [README.md](README.md#tests) describes.
 4. Confirm that no `testrun-` Discord channels or threads, no unarchived `testrun-` Slack channels, and no `testrun-` spaces in the layout doc remain. Slack tests clean up by archiving; archived channels do not count as leftovers.
 
-The full suite cannot pass on hc before the production cutover, because the Discord startup-sweep tests refuse while the guild holds production topology from old Herdr. Do not infer a current full-suite green result.
+Production topology from old Herdr does not block the full suite: channels and threads with old Herdr ids are never startup-sweep candidates. The Discord startup-sweep tests refuse only while the guild holds production topology with hc ids that the layout doc does not list, as [README.md](README.md#tests) describes.
 
 ## Immediate work
 
