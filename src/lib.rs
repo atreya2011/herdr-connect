@@ -60,8 +60,8 @@ pub use gateway::drive_gateway;
 pub use herdr::{
     AgentSession, AgentSnapshot, ENV_HC_TERMINAL_ID, HerdrSpace, HerdrSubscription, HerdrTab,
     Layout, SESSION_LABEL, STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, SpaceId,
-    TEST_RUN_PREFIX, TabId, TerminalId, agent_read_detection, generated_tab_name, hc_call,
-    herdr_app, is_numeric_label, label_terminal, layout, list_agents, list_mirrored,
+    TEST_RUN_PREFIX, TabId, TabNamingState, TerminalId, agent_read_detection, generated_tab_name,
+    hc_call, herdr_app, is_numeric_label, label_terminal, layout, list_agents, list_mirrored,
     name_unlabeled_tabs, retain_mirrored, retain_test_runs, route_is_test_run, space_close,
     space_list_result, space_rename, stop_agent, subscribe_herdr_events, tab_close,
     tab_list_result, tab_rename, topology,

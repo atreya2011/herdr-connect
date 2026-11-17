@@ -20,8 +20,8 @@ use herdr_connect_rs::{
     ENV_DISCORD_GUILD_ID, ENV_DISCORD_OWNER_ID, ENV_DISCORD_TOKEN, ENV_HC_TERMINAL_ID, ENV_HOME,
     Follower, HerdrSpace, HerdrSubscription, HerdrTab, Layout, LogPositions, OwnerIdentity,
     Question, SESSION_LABEL, STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Slack,
-    SpaceId, TEST_RUN_PREFIX, TabId, TerminalId, TopologyCache, TopologyClosure, TopologyRoute,
-    Transition, TransitionMessage, agent_read_detection, create_transition_messages,
+    SpaceId, TEST_RUN_PREFIX, TabId, TabNamingState, TerminalId, TopologyCache, TopologyClosure,
+    TopologyRoute, Transition, TransitionMessage, agent_read_detection, create_transition_messages,
     dialog_shows_question, drive_gateway, fetch_startup_owner_identity,
     forget_departed_owner_prompt_suppressions, format_detection_question, hook_timeout,
     is_postable_transition, label_terminal, live_message_nonce, load_discord_config,
@@ -72,7 +72,7 @@ struct BridgeState<C: Chat> {
     live_watches: HashMap<String, LiveWatch>,
     live_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     live_errors_reported: HashSet<(String, String)>,
-    rename_errors_reported: HashSet<String>,
+    failed_tab_names: HashMap<String, TabNamingState>,
     activity_messages: HashMap<String, ActivityMessage<C>>,
     activity_eligible_panes: HashSet<String>,
     terminal_tabs: HashMap<String, (SpaceId, TabId)>,
@@ -94,7 +94,7 @@ impl<C: Chat> Default for BridgeState<C> {
             live_watches: HashMap::new(),
             live_tx: None,
             live_errors_reported: HashSet::new(),
-            rename_errors_reported: HashSet::new(),
+            failed_tab_names: HashMap::new(),
             activity_messages: HashMap::new(),
             activity_eligible_panes: HashSet::new(),
             terminal_tabs: HashMap::new(),
@@ -1452,8 +1452,8 @@ fn prune_departed_state<C: Chat>(
         .session_less_terminals
         .retain(|terminal| current_terminals.contains(terminal));
     state
-        .rename_errors_reported
-        .retain(|tab_id| current_tabs.contains(tab_id));
+        .failed_tab_names
+        .retain(|tab_id, _| current_tabs.contains(tab_id));
     state
         .activity_messages
         .retain(|pane_id, _| current_terminals.contains(pane_id));
@@ -2006,16 +2006,16 @@ fn scope_topology(
     (agents, spaces, tabs)
 }
 
-fn spawn_startup_topology_sweep<C: Chat>(
+async fn spawn_startup_topology_sweep<C: Chat>(
     discord: &ChatConnection<C>,
-    rename_errors_reported: &mut HashSet<String>,
+    failed_tab_names: &mut HashMap<String, TabNamingState>,
     ignore_test_runs: bool,
 ) {
     match topology() {
         Ok((agents, layout)) => {
             let (agents, _, mut tabs) =
                 scope_topology(agents, &layout, discord.0.scope(), ignore_test_runs);
-            for error in name_unlabeled_tabs(&agents, &mut tabs, rename_errors_reported) {
+            for error in name_unlabeled_tabs(&agents, &mut tabs, failed_tab_names).await {
                 bridge_eprintln!("herdr startup topology error: {error}");
             }
             let chat = discord.1.chat().clone();
@@ -2146,7 +2146,7 @@ async fn apply_herdr_snapshot<C: Chat>(
     if renamed && let Err(error) = discord.0.topology_changed().await {
         bridge_eprintln!("chat topology rename error: {error}");
     }
-    for error in name_unlabeled_tabs(&agents, &mut tabs, &mut state.rename_errors_reported) {
+    for error in name_unlabeled_tabs(&agents, &mut tabs, &mut state.failed_tab_names).await {
         bridge_eprintln!("{error}");
     }
     let current_terminals: HashSet<String> = agents
@@ -2282,9 +2282,10 @@ async fn run_connected_bridge<C: Chat>(
     spawn_archived_thread_registration(&connection);
     spawn_startup_topology_sweep(
         &connection,
-        &mut runtime.state.rename_errors_reported,
+        &mut runtime.state.failed_tab_names,
         runtime.state.ignore_test_runs,
-    );
+    )
+    .await;
     bridge_event_loop(
         &connection,
         &mut gateway,
@@ -2335,9 +2336,9 @@ mod tests {
     };
     use herdr_connect_rs::{
         AgentSession, AgentSnapshot, Chat, SESSION_LABEL, STATUS_DONE, STATUS_IDLE, STATUS_WORKING,
-        VENDOR_CLAUDE, VENDOR_CODEX, fetch_topology_lists, list_agents, read_claude_incremental,
-        read_codex_incremental, space_list_result, submit_owner_prompt, subscribe_herdr_events,
-        sync_route, tab_list_result, transition_card_nonce,
+        TabNamingState, VENDOR_CLAUDE, VENDOR_CODEX, fetch_topology_lists, list_agents,
+        read_claude_incremental, read_codex_incremental, space_list_result, submit_owner_prompt,
+        subscribe_herdr_events, sync_route, tab_list_result, transition_card_nonce,
     };
 
     #[test]
@@ -5979,20 +5980,22 @@ mod tests {
     }
 
     #[test]
-    fn rename_errors_are_pruned_with_their_closed_tab() {
+    fn failed_tab_names_are_pruned_with_their_closed_tab() {
         let mut state = BridgeState::<Discord>::default();
-        state
-            .rename_errors_reported
-            .insert("tb9a2e7c51f03d4b88a1e6c4f7d2b09e15".to_owned());
-        state
-            .rename_errors_reported
-            .insert("tbd47b0e3a91c64f25e8b3a7c0f19d6e42".to_owned());
+        for tab_id in [
+            "tb9a2e7c51f03d4b88a1e6c4f7d2b09e15",
+            "tbd47b0e3a91c64f25e8b3a7c0f19d6e42",
+        ] {
+            state
+                .failed_tab_names
+                .insert(tab_id.to_owned(), TabNamingState::default());
+        }
         let current_tabs = HashSet::from(["tbd47b0e3a91c64f25e8b3a7c0f19d6e42".to_owned()]);
         let none = HashSet::new();
         super::prune_departed_state(&mut state, &none, &current_tabs);
         assert_eq!(
-            state.rename_errors_reported,
-            HashSet::from(["tbd47b0e3a91c64f25e8b3a7c0f19d6e42".to_owned()])
+            state.failed_tab_names.keys().collect::<Vec<_>>(),
+            ["tbd47b0e3a91c64f25e8b3a7c0f19d6e42"]
         );
     }
 

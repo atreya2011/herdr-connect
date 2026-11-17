@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::ops::Deref;
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -39,6 +39,7 @@ const RPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_READ_TIMEOUT: Duration = Duration::from_secs(75);
 const INTERRUPT_WATCH: Duration = Duration::from_secs(10);
 const INTERRUPT_STOPPED: &str = "stopped";
+const HERDR_APP_TIMEOUT: Duration = Duration::from_secs(10);
 
 static RPC_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -717,6 +718,27 @@ pub fn herdr_app(command: &str, params: &Value) -> Result<Value, String> {
         .args(["do", command, &params.to_string()])
         .output()
         .map_err(|error| format!("herdr-app do {command}: {error}"))?;
+    herdr_app_result(command, &output)
+}
+
+async fn herdr_app_within(command: &str, params: &Value) -> Result<Value, String> {
+    let running = tokio::process::Command::new("herdr-app")
+        .args(["do", command, &params.to_string()])
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(HERDR_APP_TIMEOUT, running)
+        .await
+        .map_err(|_| {
+            format!(
+                "herdr-app do {command} timed out after {} s",
+                HERDR_APP_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|error| format!("herdr-app do {command}: {error}"))?;
+    herdr_app_result(command, &output)
+}
+
+fn herdr_app_result(command: &str, output: &Output) -> Result<Value, String> {
     let printed = serde_json::from_slice::<Value>(&output.stdout).ok();
     let error = printed
         .as_ref()
@@ -784,8 +806,36 @@ pub fn generated_tab_name(tab_id: &str) -> String {
         .join("-")
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Default)]
+pub struct TabNamingState {
+    label: String,
+    sessions: Vec<(TerminalId, String)>,
+}
+
+fn tab_naming_state(agents: &[AgentSnapshot], tab: &HerdrTab) -> TabNamingState {
+    let mut sessions: Vec<(TerminalId, String)> = agents
+        .iter()
+        .filter(|agent| agent.tab_id == tab.tab_id)
+        .filter_map(|agent| {
+            agent
+                .session
+                .as_ref()
+                .map(|session| (agent.terminal_id.clone(), session.value.clone()))
+        })
+        .collect();
+    sessions.sort();
+    TabNamingState {
+        label: tab.label.clone(),
+        sessions,
+    }
+}
+
 #[must_use]
-fn tabs_needing_names(agents: &[AgentSnapshot], tabs: &[HerdrTab]) -> Vec<(usize, String)> {
+fn tabs_needing_names<S: BuildHasher>(
+    agents: &[AgentSnapshot],
+    tabs: &[HerdrTab],
+    failed: &HashMap<String, TabNamingState, S>,
+) -> Vec<(usize, String)> {
     tabs.iter()
         .enumerate()
         .filter(|(_, tab)| is_numeric_label(&tab.label))
@@ -794,45 +844,37 @@ fn tabs_needing_names(agents: &[AgentSnapshot], tabs: &[HerdrTab]) -> Vec<(usize
                 .iter()
                 .any(|agent| agent.session.is_some() && agent.tab_id == tab.tab_id)
         })
+        .filter(|(_, tab)| failed.get(tab.tab_id.as_str()) != Some(&tab_naming_state(agents, tab)))
         .map(|(index, tab)| (index, generated_tab_name(&tab.tab_id)))
         .collect()
 }
 
-pub fn name_unlabeled_tabs<S: BuildHasher>(
+pub async fn name_unlabeled_tabs<S: BuildHasher>(
     agents: &[AgentSnapshot],
     tabs: &mut [HerdrTab],
-    reported: &mut HashSet<String, S>,
+    failed: &mut HashMap<String, TabNamingState, S>,
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    for (index, name) in tabs_needing_names(agents, tabs) {
+    for (index, name) in tabs_needing_names(agents, tabs, failed) {
         let tab_id = tabs[index].tab_id.clone();
-        let outcome = tab_rename(&tab_id, &name);
-        if outcome.is_ok() {
-            tabs[index].label = name;
+        let state = tab_naming_state(agents, &tabs[index]);
+        match herdr_app_within("tab.rename", &json!({"id": tab_id, "name": name})).await {
+            Ok(_) => {
+                failed.remove(tab_id.as_str());
+                tabs[index].label = name;
+            }
+            Err(error) => {
+                failed.insert(tab_id.to_string(), state);
+                errors.push(format!("naming tab {tab_id}: {error}"));
+            }
         }
-        errors.extend(rename_failure_to_report(&tab_id, outcome, reported));
     }
     errors
 }
 
-fn rename_failure_to_report(
-    tab_id: &str,
-    outcome: Result<(), String>,
-    reported: &mut HashSet<String, impl BuildHasher>,
-) -> Option<String> {
-    match outcome {
-        Ok(()) => {
-            reported.remove(tab_id);
-            None
-        }
-        Err(error) => reported
-            .insert(tab_id.to_owned())
-            .then(|| format!("naming tab {tab_id}: {error}")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::process::Command;
     use std::time::{Duration, Instant};
 
@@ -842,7 +884,7 @@ mod tests {
     use super::{
         AgentSession, AgentSnapshot, HerdrSpace, HerdrSubscription, HerdrTab, INTERRUPT_WATCH,
         Layout, NAME_WORDS, agents_in, codex_session_in, generated_tab_name, interrupt,
-        parse_layout, rename_failure_to_report, rings_doorbell, tabs_needing_names,
+        name_unlabeled_tabs, parse_layout, rings_doorbell, tabs_needing_names,
     };
 
     const INTERRUPT_TERMINAL: &str = "testrun-interrupt";
@@ -1191,44 +1233,41 @@ mod tests {
             tab("tb31f6a8d07e2c4b59d0a4e8b1c73f5a96", &generated),
         ];
         assert_eq!(
-            tabs_needing_names(&agents, &tabs),
+            tabs_needing_names(&agents, &tabs, &HashMap::new()),
             [(0, generated_tab_name("tb0c3f9a7e21d84b6f95a0e1c7d3b28f4a"))],
             "owner labels, session-less tabs, agentless tabs, and generated names are left alone"
         );
     }
 
-    #[test]
-    fn a_failing_rename_is_reported_once_per_tab_until_it_succeeds() {
-        let mut reported = std::collections::HashSet::new();
-        let failure = || Err("socket gone".to_owned());
-        let steps: [(&str, Result<(), String>, Option<&str>); 6] = [
-            (
-                "tb0c3f9a7e21d84b6f95a0e1c7d3b28f4a",
-                failure(),
-                Some("socket gone"),
-            ),
-            ("tb0c3f9a7e21d84b6f95a0e1c7d3b28f4a", failure(), None),
-            (
-                "tb5e81d2c49a0f4e37b6c8d1a2f9e05b73",
-                failure(),
-                Some("socket gone"),
-            ),
-            ("tb0c3f9a7e21d84b6f95a0e1c7d3b28f4a", Ok(()), None),
-            (
-                "tb0c3f9a7e21d84b6f95a0e1c7d3b28f4a",
-                failure(),
-                Some("socket gone"),
-            ),
-            ("tb5e81d2c49a0f4e37b6c8d1a2f9e05b73", failure(), None),
+    #[tokio::test]
+    async fn a_failed_generated_name_is_not_retried_until_the_tab_changes() {
+        assert!(
+            std::env::var_os("HERDR_APP_HOME").is_some(),
+            "HERDR_APP_HOME is unset: point it at the home of a herdr-app window"
+        );
+        let tab_id = "tbtestrun0f3a1c9e7d24b6a8c5e1f0d9b3a72c4";
+        let steps = [
+            ("first snapshot", "session-1", "1", true),
+            ("unchanged snapshot", "session-1", "1", false),
+            ("unchanged snapshot again", "session-1", "1", false),
+            ("new agent session", "session-2", "1", true),
+            ("unchanged after the new session", "session-2", "1", false),
+            ("new position label", "session-2", "2", true),
         ];
-        for (tab_id, outcome, expected) in steps {
-            assert_eq!(
-                rename_failure_to_report(tab_id, outcome, &mut reported).as_deref(),
-                expected
-                    .map(|text| format!("naming tab {tab_id}: {text}"))
-                    .as_deref(),
-                "{tab_id}"
-            );
+        let mut failed = HashMap::new();
+        for (step, session, label, attempted) in steps {
+            let mut agent = agent_in_tab(tab_id, true);
+            agent.session = Some(AgentSession {
+                agent: "claude".to_owned(),
+                value: session.to_owned(),
+            });
+            let agents = [agent];
+            let mut tabs = [tab(tab_id, label)];
+            let selected = tabs_needing_names(&agents, &tabs, &failed).len();
+            let errors = name_unlabeled_tabs(&agents, &mut tabs, &mut failed).await;
+            assert_eq!(selected, usize::from(attempted), "{step}");
+            assert_eq!(errors.len(), usize::from(attempted), "{step}: {errors:?}");
+            assert_eq!(tabs[0].label, label, "{step}");
         }
     }
 
