@@ -36,6 +36,17 @@ fn bridge_fails_at_startup_when_discord_variables_are_missing() {
 }
 
 #[test]
+fn state_dir_flag_is_not_a_subcommand() {
+    let output = run_with_empty_environment(&["--state-dir", "/tmp/explicit-override"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unknown subcommand: --state-dir"),
+        "evidence-bot-org-chat-default-herdr-connect-state-dir-to-bot-org-home-d18b42.md stderr was: {stderr}"
+    );
+}
+
+#[test]
 fn unknown_subcommand_is_an_error_and_starts_no_bridge() {
     let output = run_with_empty_environment(&["bogus"]);
     assert!(!output.status.success());

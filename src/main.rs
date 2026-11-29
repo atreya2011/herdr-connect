@@ -2266,9 +2266,8 @@ async fn run_connected_bridge<C: Chat>(
     activity_events: tokio::sync::mpsc::UnboundedReceiver<ActivityFrame>,
     destination: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let saved_positions = LogPositions::open(
-        state_dir()?.join(format!("{destination}-positions.json")),
-    )?;
+    let saved_positions =
+        LogPositions::open(state_dir()?.join(format!("{destination}-positions.json")))?;
     let mut broker = start_broker(&connection, activity_tx);
     let (live_tx, live_events) = tokio::sync::mpsc::unbounded_channel();
     let state = BridgeState {
@@ -2344,8 +2343,8 @@ mod tests {
         TopologyClosure, TopologyRoute, capture_for_with_search_root, fetch_startup_owner_identity,
         handle_live_event, live_log_path, maybe_establish_terminal_prompt_baseline,
         next_state_change_sequence, process_snapshot, prune_departed_state,
-        read_new_terminal_prompts, resolve_session_path, route_topology, sync_startup_topology,
-        terminal_prompt_baseline_is_current, unique_existing_path,
+        read_new_terminal_prompts, resolve_session_path, route_topology, state_dir,
+        sync_startup_topology, terminal_prompt_baseline_is_current, unique_existing_path,
     };
     use herdr_connect_rs::{
         AgentSession, AgentSnapshot, Chat, SESSION_LABEL, STATUS_DONE, STATUS_IDLE, STATUS_WORKING,
@@ -2353,6 +2352,74 @@ mod tests {
         read_claude_incremental, read_codex_incremental, space_list_result, submit_owner_prompt,
         subscribe_herdr_events, sync_route, tab_list_result, transition_card_nonce,
     };
+
+    #[test]
+    #[serial]
+    fn state_directory_follows_bot_org_home_or_the_projects_default() {
+        const EVIDENCE: &str =
+            "evidence-bot-org-chat-default-herdr-connect-state-dir-to-bot-org-home-d18b42.md";
+        let original_bot_org_home = std::env::var_os("BOT_ORG_HOME");
+        let original_home = std::env::var_os("HOME");
+        let override_keys = [
+            "STATE_DIRECTORY",
+            "HERDR_CONNECT_STATE_DIR",
+            "XDG_STATE_HOME",
+        ];
+        let original_overrides: Vec<_> = override_keys
+            .into_iter()
+            .map(|key| (key, std::env::var_os(key)))
+            .collect();
+        let home = PathBuf::from("/tmp/herdr-connect-state-home");
+        let org = PathBuf::from("/tmp/herdr-connect-state-org");
+        let explicit = PathBuf::from("/tmp/herdr-connect-state-explicit");
+        let projects_default = home.join("Projects/_system/herdr-connect");
+        let org_default = org.join("herdr-connect");
+        let test_result = std::panic::catch_unwind(|| {
+            unsafe {
+                std::env::set_var("HOME", &home);
+                std::env::set_var("BOT_ORG_HOME", &org);
+            }
+            assert_eq!(state_dir().expect(EVIDENCE), org_default, "{EVIDENCE}");
+            unsafe {
+                std::env::remove_var("BOT_ORG_HOME");
+            }
+            assert_eq!(state_dir().expect(EVIDENCE), projects_default, "{EVIDENCE}");
+            unsafe {
+                std::env::set_var("BOT_ORG_HOME", "");
+            }
+            assert_eq!(state_dir().expect(EVIDENCE), projects_default, "{EVIDENCE}");
+            unsafe {
+                std::env::remove_var("BOT_ORG_HOME");
+                std::env::set_var("STATE_DIRECTORY", &explicit);
+                std::env::set_var("HERDR_CONNECT_STATE_DIR", &explicit);
+                std::env::set_var("XDG_STATE_HOME", &explicit);
+            }
+            assert_eq!(state_dir().expect(EVIDENCE), projects_default, "{EVIDENCE}");
+            unsafe {
+                std::env::set_var("BOT_ORG_HOME", &org);
+            }
+            assert_eq!(state_dir().expect(EVIDENCE), org_default, "{EVIDENCE}");
+        });
+        unsafe {
+            match original_bot_org_home {
+                Some(value) => std::env::set_var("BOT_ORG_HOME", value),
+                None => std::env::remove_var("BOT_ORG_HOME"),
+            }
+            match original_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            for (key, value) in original_overrides {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+        if let Err(payload) = test_result {
+            std::panic::resume_unwind(payload);
+        }
+    }
 
     #[test]
     fn terminal_prompt_baseline_is_current_only_for_the_exact_stored_path() {
