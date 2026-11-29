@@ -2251,6 +2251,14 @@ async fn run_slack_bridge() -> Result<(), Box<dyn std::error::Error>> {
     result.map_err(Into::into)
 }
 
+fn state_dir() -> Result<PathBuf, String> {
+    if let Some(org_home) = std::env::var_os("BOT_ORG_HOME").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(org_home).join("herdr-connect"));
+    }
+    let home = std::env::var_os(ENV_HOME).ok_or("HOME is not configured")?;
+    Ok(Path::new(&home).join("Projects/_system/herdr-connect"))
+}
+
 async fn run_connected_bridge<C: Chat>(
     connection: ChatConnection<C>,
     mut gateway: GatewayTask,
@@ -2258,11 +2266,8 @@ async fn run_connected_bridge<C: Chat>(
     activity_events: tokio::sync::mpsc::UnboundedReceiver<ActivityFrame>,
     destination: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let home = std::env::var_os(ENV_HOME).ok_or("HOME is not configured")?;
     let saved_positions = LogPositions::open(
-        Path::new(&home)
-            .join(".local/state/herdr-connect")
-            .join(format!("{destination}-positions.json")),
+        state_dir()?.join(format!("{destination}-positions.json")),
     )?;
     let mut broker = start_broker(&connection, activity_tx);
     let (live_tx, live_events) = tokio::sync::mpsc::unbounded_channel();
