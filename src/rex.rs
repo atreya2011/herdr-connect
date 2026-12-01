@@ -154,11 +154,6 @@ struct Size {
 }
 
 #[derive(Deserialize)]
-struct Formatted {
-    content: String,
-}
-
-#[derive(Deserialize)]
 struct Inspected {
     session_id: String,
 }
@@ -424,12 +419,16 @@ impl crate::Host for Rex {
     fn read_screen(&self, terminal: &str) -> Result<String, String> {
         let session = session_of(terminal)?;
         let size: Size = block_call(&session, terminal, "size")?;
-        let formatted: Formatted = block_call(&session, terminal, "format")?;
-        let lines: Vec<&str> = formatted.content.lines().collect();
+        let captured = run(&["capture", "-s", &session, "-b", terminal])?;
+        let captured = String::from_utf8_lossy(&captured);
+        let lines: Vec<&str> = captured.lines().collect();
         Ok(lines[lines.len().saturating_sub(size.rows)..].join("\n"))
     }
 
     async fn subscribe(&self) -> Result<RexSubscription, String> {
+        tokio::task::spawn_blocking(|| run(&["ls", "--json"]))
+            .await
+            .map_err(|error| format!("rex ls task failed: {error}"))??;
         let mut child = tokio::process::Command::from(command(&["events", "--all", "--json"]))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
