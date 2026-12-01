@@ -2261,11 +2261,15 @@ async fn run_slack_bridge() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn state_dir() -> Result<PathBuf, String> {
-    if let Some(org_home) = std::env::var_os("BOT_ORG_HOME").filter(|value| !value.is_empty()) {
+    let set = |key| std::env::var_os(key).filter(|value| !value.is_empty());
+    if let Some(org_home) = set("BOT_ORG_HOME") {
         return Ok(PathBuf::from(org_home).join("herdr-connect"));
     }
+    if let Some(state_home) = set("XDG_STATE_HOME") {
+        return Ok(PathBuf::from(state_home).join("herdr-connect"));
+    }
     let home = std::env::var_os(ENV_HOME).ok_or("HOME is not configured")?;
-    Ok(Path::new(&home).join("Projects/_system/herdr-connect"))
+    Ok(Path::new(&home).join(".local/state/herdr-connect"))
 }
 
 async fn run_connected_bridge<C: Chat>(
@@ -2367,61 +2371,33 @@ mod tests {
 
     #[test]
     #[serial]
-    fn state_directory_follows_bot_org_home_or_the_projects_default() {
-        const EVIDENCE: &str =
-            "evidence-bot-org-chat-default-herdr-connect-state-dir-to-bot-org-home-d18b42.md";
-        let original_bot_org_home = std::env::var_os("BOT_ORG_HOME");
-        let original_home = std::env::var_os("HOME");
-        let override_keys = [
-            "STATE_DIRECTORY",
-            "HERDR_CONNECT_STATE_DIR",
-            "XDG_STATE_HOME",
-        ];
-        let original_overrides: Vec<_> = override_keys
+    fn state_directory_follows_bot_org_home_then_xdg_state_home_then_home() {
+        let keys = ["BOT_ORG_HOME", "XDG_STATE_HOME", "HOME"];
+        let originals: Vec<_> = keys
             .into_iter()
             .map(|key| (key, std::env::var_os(key)))
             .collect();
         let home = PathBuf::from("/tmp/herdr-connect-state-home");
         let org = PathBuf::from("/tmp/herdr-connect-state-org");
-        let explicit = PathBuf::from("/tmp/herdr-connect-state-explicit");
-        let projects_default = home.join("Projects/_system/herdr-connect");
-        let org_default = org.join("herdr-connect");
+        let xdg = PathBuf::from("/tmp/herdr-connect-state-xdg");
         let test_result = std::panic::catch_unwind(|| {
             unsafe {
                 std::env::set_var("HOME", &home);
+                std::env::set_var("XDG_STATE_HOME", &xdg);
                 std::env::set_var("BOT_ORG_HOME", &org);
             }
-            assert_eq!(state_dir().expect(EVIDENCE), org_default, "{EVIDENCE}");
-            unsafe {
-                std::env::remove_var("BOT_ORG_HOME");
-            }
-            assert_eq!(state_dir().expect(EVIDENCE), projects_default, "{EVIDENCE}");
+            assert_eq!(state_dir(), Ok(org.join("herdr-connect")));
             unsafe {
                 std::env::set_var("BOT_ORG_HOME", "");
             }
-            assert_eq!(state_dir().expect(EVIDENCE), projects_default, "{EVIDENCE}");
+            assert_eq!(state_dir(), Ok(xdg.join("herdr-connect")));
             unsafe {
-                std::env::remove_var("BOT_ORG_HOME");
-                std::env::set_var("STATE_DIRECTORY", &explicit);
-                std::env::set_var("HERDR_CONNECT_STATE_DIR", &explicit);
-                std::env::set_var("XDG_STATE_HOME", &explicit);
+                std::env::remove_var("XDG_STATE_HOME");
             }
-            assert_eq!(state_dir().expect(EVIDENCE), projects_default, "{EVIDENCE}");
-            unsafe {
-                std::env::set_var("BOT_ORG_HOME", &org);
-            }
-            assert_eq!(state_dir().expect(EVIDENCE), org_default, "{EVIDENCE}");
+            assert_eq!(state_dir(), Ok(home.join(".local/state/herdr-connect")));
         });
         unsafe {
-            match original_bot_org_home {
-                Some(value) => std::env::set_var("BOT_ORG_HOME", value),
-                None => std::env::remove_var("BOT_ORG_HOME"),
-            }
-            match original_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            for (key, value) in original_overrides {
+            for (key, value) in originals {
                 match value {
                     Some(value) => std::env::set_var(key, value),
                     None => std::env::remove_var(key),
