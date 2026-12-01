@@ -4674,7 +4674,7 @@ mod tests {
         let typed = mid_turn_prompt.clone();
         let typing_task = tokio::task::spawn_blocking(move || {
             hc_bridge::hc(&["send", &pane_id, LIVE_CAPTURE_FORCE_PROMPT])?;
-            wait_for_working(&pane_id, Duration::from_secs(30))?;
+            wait_for_running_tool(&pane_id, Duration::from_secs(30))?;
             hc_bridge::hc(&["send", &pane_id, &typed]).map(drop)
         });
         wait_for_event(
@@ -4736,26 +4736,54 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn wait_for_working(pane_id: &str, bound: Duration) -> Result<(), String> {
+    fn wait_for_running_tool(pane_id: &str, bound: Duration) -> Result<(), String> {
         let deadline = Instant::now() + bound;
         loop {
-            let terminal = hc_bridge::hc(&["get", pane_id])?;
-            if terminal.pointer("/status/state").and_then(Value::as_str) == Some(STATUS_WORKING) {
+            let snapshot = snapshot_for_pane(pane_id)?;
+            if let Some(session) = snapshot.session.as_ref()
+                && let Some(log) = super::live_log_path(&snapshot, session)?
+                && has_unanswered_tool_call(&log)?
+            {
                 return Ok(());
             }
             if Instant::now() > deadline {
-                return Err(format!("terminal {pane_id} never reported working"));
+                return Err(format!("terminal {pane_id} never logged a running tool"));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
 
     #[cfg(unix)]
+    fn has_unanswered_tool_call(log: &Path) -> Result<bool, String> {
+        let text = fs::read_to_string(log).map_err(|error| error.to_string())?;
+        let mut open = HashSet::new();
+        for entry in text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        {
+            let Some(blocks) = entry.pointer("/message/content").and_then(Value::as_array) else {
+                continue;
+            };
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("tool_use") => {
+                        open.extend(block.get("id").and_then(Value::as_str).map(str::to_owned));
+                    }
+                    Some("tool_result") => {
+                        if let Some(id) = block.get("tool_use_id").and_then(Value::as_str) {
+                            open.remove(id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(!open.is_empty())
+    }
+
+    #[cfg(unix)]
     async fn run_terminal_origin_prompt_test(vendor: &'static str) {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         let label = format!("{LIVE_CAPTURE_LABEL}-{vendor}");
         assert_eq!(
             remaining_tabs(&label).expect("the hc layout lists tabs"),
