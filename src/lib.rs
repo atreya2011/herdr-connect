@@ -21,6 +21,7 @@ mod question;
 mod readers;
 mod registry;
 mod rename;
+mod rex;
 mod slack;
 mod topology;
 mod watcher;
@@ -86,6 +87,7 @@ pub use readers::{
     read_cursor_incremental, read_cursor_prompts_incremental,
 };
 pub use rename::{GuildRename, handle_guild_rename};
+pub use rex::Rex;
 pub use slack::{Slack, SlackArchive, SlackRoute, SlackSocketEvent, slack_channel_name};
 pub use topology::{
     CarryOver, HerdrName, OwnedTab, TopologyCache, TopologyRoute, archived_threads, cached_route,

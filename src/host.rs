@@ -10,6 +10,12 @@ use crate::herdr::{
 pub trait Host: Clone + Send + Sync + 'static {
     type Subscription: Send;
 
+    fn is_space_id(id: &str) -> bool;
+    fn is_tab_id(id: &str) -> bool;
+    fn is_terminal_id(id: &str) -> bool;
+    fn short_id(id: &str) -> String;
+    fn terminal_from_env() -> Result<Option<String>, String>;
+
     fn layout(&self) -> Result<Layout, String>;
     fn topology(&self) -> Result<(Vec<AgentSnapshot>, Layout), String>;
     fn read_screen(&self, terminal: &str) -> Result<String, String>;

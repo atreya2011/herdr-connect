@@ -358,7 +358,7 @@ struct HcForeground {
     pid: Option<u32>,
 }
 
-fn codex_session_in(fd_dir: &Path) -> Result<Option<String>, String> {
+pub fn codex_session_in(fd_dir: &Path) -> Result<Option<String>, String> {
     let entries = match std::fs::read_dir(fd_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -830,8 +830,44 @@ pub fn tabs_needing_names<S: BuildHasher>(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Hc;
 
+fn is_hc_id(text: &str, prefix: &str) -> bool {
+    text.strip_prefix(prefix)
+        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 impl crate::Host for Hc {
     type Subscription = HerdrSubscription;
+
+    fn is_space_id(id: &str) -> bool {
+        is_hc_id(id, "sp")
+    }
+
+    fn is_tab_id(id: &str) -> bool {
+        is_hc_id(id, "tb")
+    }
+
+    fn is_terminal_id(id: &str) -> bool {
+        id.strip_prefix('t').is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte.is_ascii_lowercase())
+        })
+    }
+
+    fn short_id(id: &str) -> String {
+        id.chars().take(10).collect()
+    }
+
+    fn terminal_from_env() -> Result<Option<String>, String> {
+        std::env::var_os(ENV_HC_TERMINAL_ID)
+            .map(|terminal| {
+                terminal
+                    .into_string()
+                    .map_err(|_| format!("{ENV_HC_TERMINAL_ID} is not valid UTF-8"))
+            })
+            .transpose()
+    }
 
     fn layout(&self) -> Result<Layout, String> {
         layout()
