@@ -2330,6 +2330,8 @@ mod tests {
     #[cfg(unix)]
     mod hc_permission;
     #[cfg(unix)]
+    mod rex_bridge;
+    #[cfg(unix)]
     mod slack_owner;
 
     use herdr_connect_rs::Hc;
