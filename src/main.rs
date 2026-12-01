@@ -3088,7 +3088,7 @@ mod tests {
     const SUBSCRIBE_LABEL: &str = "testrun-subscribe";
 
     #[cfg(unix)]
-    const PASSTHROUGH_ENV_VARS: &[&str] = &["CLAUDE_CONFIG_DIR", "CODEX_HOME"];
+    const PASSTHROUGH_ENV_VARS: &[&str] = &["PATH", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
 
     #[cfg(unix)]
     fn passthrough_env_args() -> Vec<String> {
@@ -3103,19 +3103,14 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn claude_argv(env_args: &[String], settings: Option<&str>) -> Result<Value, String> {
-        let home = std::env::var("HOME").map_err(|_| "HOME is unset".to_owned())?;
+    fn claude_argv(env_args: &[String], settings: Option<&str>) -> Value {
         let mut argv = vec![json!("env")];
         argv.extend(env_args.iter().map(|arg| json!(arg)));
-        argv.extend([
-            json!(Path::new(&home).join(".local/bin/claude")),
-            json!("--model"),
-            json!("haiku"),
-        ]);
+        argv.extend([json!("claude"), json!("--model"), json!("haiku")]);
         if let Some(settings) = settings {
             argv.extend([json!("--settings"), json!(settings)]);
         }
-        Ok(Value::Array(argv))
+        Value::Array(argv)
     }
 
     #[cfg(unix)]
@@ -3134,7 +3129,10 @@ mod tests {
 
     #[cfg(unix)]
     fn session_claude_argv() -> Result<Value, String> {
-        claude_argv(&passthrough_env_args(), Some(&session_settings()?))
+        Ok(claude_argv(
+            &passthrough_env_args(),
+            Some(&session_settings()?),
+        ))
     }
 
     #[cfg(unix)]
@@ -3291,7 +3289,7 @@ mod tests {
 
     #[cfg(unix)]
     fn create_session_less_workspace(label: &str, cwd: &str) -> Result<Workspace, String> {
-        let mut argv = claude_argv(&passthrough_env_args(), None)?;
+        let mut argv = claude_argv(&passthrough_env_args(), None);
         if let Value::Array(args) = &mut argv {
             args.extend([json!("--setting-sources"), json!("project")]);
         }
@@ -3317,21 +3315,14 @@ mod tests {
     #[cfg(unix)]
     fn agent_argv(kind: &str, env_args: &[String]) -> Result<Value, String> {
         match kind {
-            "claude" => claude_argv(env_args, Some(&session_settings()?)),
+            "claude" => Ok(claude_argv(env_args, Some(&session_settings()?))),
             "codex" => {
-                let home = std::env::var("HOME").map_err(|_| "HOME is unset".to_owned())?;
                 let mut argv = vec![json!("env")];
                 argv.extend(env_args.iter().map(|arg| json!(arg)));
-                argv.push(json!(Path::new(&home).join(".local/bin/codex")));
+                argv.push(json!("codex"));
                 argv.extend(
-                    [
-                        "--no-daemon",
-                        "-c",
-                        "check_for_update_on_startup=false",
-                        "--model",
-                        "gpt-6-luna",
-                    ]
-                    .map(|arg| json!(arg)),
+                    ["--no-daemon", "-c", "check_for_update_on_startup=false"]
+                        .map(|arg| json!(arg)),
                 );
                 Ok(Value::Array(argv))
             }
@@ -4887,7 +4878,7 @@ mod tests {
         let settings = settings_path
             .to_str()
             .ok_or_else(|| "settings path is valid UTF-8".to_owned())?;
-        let argv = claude_argv(&passthrough_env_args(), Some(settings))?;
+        let argv = claude_argv(&passthrough_env_args(), Some(settings));
         let tab = create_ready_space(&label, "claude", cwd, &argv).await?;
         Ok((tab, cwd_dir))
     }

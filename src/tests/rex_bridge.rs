@@ -55,7 +55,6 @@ fn rex(args: &[&str]) -> Result<Value, String> {
 }
 
 fn claude_argv(socket: &Path) -> Result<Vec<String>, String> {
-    let home = std::env::var("HOME").map_err(|_| "HOME is unset".to_owned())?;
     let binary = activity_binary_path()?.display().to_string();
     let command = |args: String| json!({"type": "command", "command": format!("{binary} {args}")});
     let socket = socket.display();
@@ -65,10 +64,7 @@ fn claude_argv(socket: &Path) -> Result<Vec<String>, String> {
         "PreToolUse": [{"matcher": "", "hooks": [command(format!("activity --vendor claude --socket {socket}"))]}],
     }});
     Ok(vec![
-        Path::new(&home)
-            .join(".local/bin/claude")
-            .display()
-            .to_string(),
+        "claude".to_owned(),
         "--model".to_owned(),
         "haiku".to_owned(),
         "--setting-sources".to_owned(),

@@ -73,7 +73,6 @@ pub(super) fn start_claude_with_hooks(
     cwd: &Path,
     sockets: &[PathBuf; 3],
 ) -> Result<Fixture, String> {
-    let home = std::env::var("HOME").map_err(|_| "HOME is unset".to_owned())?;
     let binary = activity_binary_path()?.display().to_string();
     let command = |args: &str| json!({"type": "command", "command": format!("{binary} {args}")});
     let hook = sockets
@@ -98,7 +97,7 @@ pub(super) fn start_claude_with_hooks(
         space,
         cwd,
         &json!([
-            Path::new(&home).join(".local/bin/claude"),
+            "claude",
             "--model",
             "haiku",
             "--setting-sources",

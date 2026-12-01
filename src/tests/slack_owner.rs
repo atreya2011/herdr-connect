@@ -165,14 +165,13 @@ impl Owned {
             .directory
             .to_str()
             .ok_or("test directory is not UTF-8")?;
-        let home = std::env::var("HOME").map_err(|_| "HOME is unset".to_owned())?;
         let mut argv = vec![
             json!("env"),
             json!(format!("HERDR_CLAUDE_BROKER_SOCKET={cwd}/broker.sock")),
         ];
         argv.extend(passthrough_env_args().into_iter().map(Value::from));
         argv.extend([
-            json!(Path::new(&home).join(".local/bin/claude")),
+            json!("claude"),
             json!("--permission-mode"),
             json!("manual"),
             json!("--tools"),

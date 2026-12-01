@@ -299,11 +299,7 @@ impl Fixture {
                 }),
         );
         argv.extend([
-            PathBuf::from(std::env::var("HOME")?)
-                .join(".local/bin/claude")
-                .to_str()
-                .ok_or("claude path is not UTF-8")?
-                .to_owned(),
+            "claude".to_owned(),
             "--model".to_owned(),
             "haiku".to_owned(),
         ]);

@@ -170,7 +170,6 @@ pub(super) fn start_space(
 }
 
 pub(super) fn start_claude(space: &str, tab: &str, cwd: &Path) -> Result<Fixture, String> {
-    let home = std::env::var("HOME").map_err(|_| "HOME is unset".to_owned())?;
     let hook = format!(
         "{} session --vendor claude",
         activity_binary_path()?.display()
@@ -182,7 +181,7 @@ pub(super) fn start_claude(space: &str, tab: &str, cwd: &Path) -> Result<Fixture
         tab,
         cwd,
         &json!([
-            Path::new(&home).join(".local/bin/claude"),
+            "claude",
             "--model",
             "haiku",
             "--settings",
