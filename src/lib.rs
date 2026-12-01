@@ -64,9 +64,9 @@ pub use herdr::{
     AgentSession, AgentSnapshot, ENV_HC_TERMINAL_ID, Hc, HerdrSpace, HerdrSubscription, HerdrTab,
     Layout, SESSION_LABEL, STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Sent, SpaceId,
     TEST_RUN_PREFIX, TabId, TabNamingState, TerminalId, agent_read_detection, generated_tab_name,
-    hc_call, herdr_app, is_numeric_label, label_terminal, layout, list_agents, list_mirrored,
-    retain_mirrored, retain_test_runs, space_close, space_list_result, space_rename,
-    subscribe_herdr_events, tab_close, tab_list_result, tab_rename, topology,
+    hc_call, herdr_app, is_numeric_label, label_terminal, layout, list_agents, retain_mirrored,
+    retain_test_runs, space_close, space_list_result, space_rename, subscribe_herdr_events,
+    tab_close, tab_list_result, tab_rename, topology,
 };
 pub use host::{Host, name_unlabeled_tabs, route_is_test_run, stop_agent};
 pub use permission::{

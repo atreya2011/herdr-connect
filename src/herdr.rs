@@ -531,12 +531,6 @@ pub fn retain_test_runs(
     agents.retain(|agent| test_tabs.contains(&agent.tab_id));
 }
 
-pub fn list_mirrored() -> Result<(Vec<AgentSnapshot>, Vec<HerdrTab>), String> {
-    let (mut agents, Layout { spaces, mut tabs }) = topology()?;
-    retain_mirrored(&mut agents, &mut tabs, &spaces);
-    Ok((agents, tabs))
-}
-
 pub struct HerdrSubscription {
     reader: tokio::io::BufReader<tokio::net::UnixStream>,
     line_buffer: Vec<u8>,
