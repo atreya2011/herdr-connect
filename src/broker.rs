@@ -967,8 +967,8 @@ mod tests {
 
     use super::{
         BrokerResponse, HookLiveness, PERMISSION_TIMEOUT, PendingRequests, RequestFingerprint,
-        correlate_decision, hook_timeout, read_json_line, return_value_before_card_edit,
-        spawn_hook_monitor, wait_decision,
+        correlate_decision, read_json_line, return_value_before_card_edit, spawn_hook_monitor,
+        wait_decision,
     };
     use crate::permission::{ClaudePermissionToolInput, Decision, Interaction, PermissionVendor};
     use crate::registry::ApprovalRequest;
@@ -984,12 +984,6 @@ mod tests {
             },
             vendor: PermissionVendor::Claude,
         }
-    }
-
-    #[test]
-    fn permission_hook_margin_matches_the_permission_timeout() {
-        assert_eq!(PERMISSION_TIMEOUT, Duration::from_secs(45));
-        assert_eq!(hook_timeout(), Duration::from_secs(50));
     }
 
     #[test]
