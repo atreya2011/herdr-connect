@@ -3291,7 +3291,11 @@ mod tests {
 
     #[cfg(unix)]
     fn create_session_less_workspace(label: &str, cwd: &str) -> Result<Workspace, String> {
-        create_agent_workspace(label, cwd, &claude_argv(&passthrough_env_args(), None)?)
+        let mut argv = claude_argv(&passthrough_env_args(), None)?;
+        if let Value::Array(args) = &mut argv {
+            args.extend([json!("--setting-sources"), json!("project")]);
+        }
+        create_agent_workspace(label, cwd, &argv)
     }
 
     #[cfg(unix)]
