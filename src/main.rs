@@ -3315,11 +3315,12 @@ mod tests {
         match kind {
             "claude" => claude_argv(env_args, Some(&session_settings()?)),
             "codex" => {
+                let home = std::env::var("HOME").map_err(|_| "HOME is unset".to_owned())?;
                 let mut argv = vec![json!("env")];
                 argv.extend(env_args.iter().map(|arg| json!(arg)));
+                argv.push(json!(Path::new(&home).join(".local/bin/codex")));
                 argv.extend(
                     [
-                        "codex",
                         "--no-daemon",
                         "-c",
                         "check_for_update_on_startup=false",
