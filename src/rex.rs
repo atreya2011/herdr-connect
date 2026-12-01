@@ -614,4 +614,20 @@ mod tests {
             assert_eq!(rings_doorbell(&event), rings, "{event}");
         }
     }
+
+    #[test]
+    fn rex_windows_sharing_their_first_ten_characters_get_distinct_channel_names() {
+        let session = "session:01a1ebb4-c033-7e61-a233-14643f54fa8f";
+        let first = "window:01a1ebb4-c046-790f-8ae8-474b07fbebfd";
+        let second = "window:01a1ebb4-c09e-7b3b-aab4-a226a9144649";
+        assert_eq!(first[..17], second[..17]);
+        assert_eq!(
+            crate::slack_channel_name("default", session, "tab", first),
+            Ok("default-643f54fa8f-tab-4b07fbebfd".to_owned())
+        );
+        assert_ne!(
+            crate::slack_channel_name("default", session, "tab", first),
+            crate::slack_channel_name("default", session, "tab", second)
+        );
+    }
 }

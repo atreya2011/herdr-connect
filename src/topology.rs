@@ -629,17 +629,12 @@ fn thread_tab_suffix(name: &str) -> Option<&str> {
     trimmed.rfind(" [").map(|start| &trimmed[start + 2..])
 }
 
-fn is_hc_id(text: &str, prefix: &str) -> bool {
-    text.strip_prefix(prefix)
-        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
-}
-
 pub fn is_space_id(text: &str) -> bool {
-    is_hc_id(text, "sp")
+    <crate::Bridge as crate::Host>::is_space_id(text)
 }
 
 pub fn is_tab_id(text: &str) -> bool {
-    is_hc_id(text, "tb")
+    <crate::Bridge as crate::Host>::is_tab_id(text)
 }
 
 pub fn is_old_space_id(text: &str) -> bool {

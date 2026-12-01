@@ -50,7 +50,6 @@ pub struct Slack<H: Host = Hc> {
 fn error(error: impl Display) -> ChatError {
     ChatError::from(error.to_string())
 }
-const SLACK_ID_CHARS: usize = 10;
 fn topic_ids(channel: &SlackChannelInfo) -> Option<(&str, &str)> {
     let topic = channel
         .topic
@@ -99,7 +98,7 @@ fn slack_name_parts(
     tab: &str,
     tab_id: &str,
 ) -> Result<[String; 4], ChatError> {
-    let short_id = |id: &str| normalize(&id.chars().take(SLACK_ID_CHARS).collect::<String>());
+    let short_id = |id: &str| normalize(&<crate::Bridge as Host>::short_id(id));
     name_parts(workspace, short_id(space_id), tab, short_id(tab_id))
 }
 fn name_parts(
@@ -314,6 +313,23 @@ impl Slack {
 }
 
 impl<H: Host> Slack<H> {
+    #[must_use]
+    pub fn with_host<G: Host>(self, host: G) -> Slack<G> {
+        Slack {
+            host,
+            state: self.state,
+            owner: self.owner,
+            owner_identity: self.owner_identity,
+            bot: self.bot,
+            team: self.team,
+            ignore_test_runs: self.ignore_test_runs,
+            scope: self.scope,
+            listener: self.listener,
+            events: self.events,
+            question_text: self.question_text,
+            started: self.started,
+        }
+    }
     #[must_use]
     pub const fn owner_identity(&self) -> &crate::OwnerIdentity {
         &self.owner_identity

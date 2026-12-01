@@ -22,6 +22,7 @@ mod readers;
 mod registry;
 mod rename;
 mod rex;
+mod router;
 mod slack;
 mod topology;
 mod watcher;
@@ -88,6 +89,7 @@ pub use readers::{
 };
 pub use rename::{GuildRename, handle_guild_rename};
 pub use rex::Rex;
+pub use router::{Bridge, Router, bridge};
 pub use slack::{Slack, SlackArchive, SlackRoute, SlackSocketEvent, slack_channel_name};
 pub use topology::{
     CarryOver, HerdrName, OwnedTab, TopologyCache, TopologyRoute, archived_threads, cached_route,

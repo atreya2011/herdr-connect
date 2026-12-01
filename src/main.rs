@@ -16,19 +16,18 @@ use herdr_connect_rs::{
     decode_cursor_activity_request, prompt_activity_text, send_activity_frame,
 };
 use herdr_connect_rs::{
-    AgentLogCapture, AgentSession, AgentSnapshot, CarryOver, Chat, ChatError, ChatScope, Discord,
-    ENV_DISCORD_GUILD_ID, ENV_DISCORD_OWNER_ID, ENV_DISCORD_TOKEN, ENV_HC_TERMINAL_ID, ENV_HOME,
-    Follower, HerdrSpace, HerdrTab, Host, Layout, LogPositions, OwnerIdentity, Question,
-    SESSION_LABEL, STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Slack, SpaceId,
-    TEST_RUN_PREFIX, TabId, TabNamingState, TerminalId, TopologyCache, TopologyClosure,
-    TopologyRoute, Transition, TransitionMessage, create_transition_messages,
-    dialog_shows_question, drive_gateway, fetch_startup_owner_identity,
-    forget_departed_owner_prompt_suppressions, format_detection_question, hook_timeout,
-    is_postable_transition, label_terminal, live_message_nonce, load_discord_config,
-    name_unlabeled_tabs, read_claude_incremental, read_claude_prompts_incremental,
-    read_codex_incremental, read_codex_prompts_incremental, read_cursor_incremental,
-    read_cursor_prompts_incremental, retain_mirrored, retain_test_runs, route_topology,
-    split_live_message, take_owner_prompt_suppression, transition_card_nonce,
+    AgentLogCapture, AgentSession, AgentSnapshot, Bridge, CarryOver, Chat, ChatError, ChatScope,
+    Discord, ENV_DISCORD_GUILD_ID, ENV_DISCORD_OWNER_ID, ENV_DISCORD_TOKEN, ENV_HOME, Follower, Hc,
+    HerdrSpace, HerdrTab, Host, Layout, LogPositions, OwnerIdentity, Question, SESSION_LABEL,
+    STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Slack, SpaceId, TEST_RUN_PREFIX,
+    TabId, TabNamingState, TerminalId, TopologyCache, TopologyClosure, TopologyRoute, Transition,
+    TransitionMessage, bridge, create_transition_messages, dialog_shows_question, drive_gateway,
+    fetch_startup_owner_identity, forget_departed_owner_prompt_suppressions,
+    format_detection_question, hook_timeout, is_postable_transition, label_terminal,
+    live_message_nonce, load_discord_config, name_unlabeled_tabs, read_claude_incremental,
+    read_claude_prompts_incremental, read_codex_incremental, read_codex_prompts_incremental,
+    read_cursor_incremental, read_cursor_prompts_incremental, retain_mirrored, retain_test_runs,
+    route_topology, split_live_message, take_owner_prompt_suppression, transition_card_nonce,
 };
 use herdr_connect_rs::{
     BrokerRequest, Decision, HookSession, Interaction, PermissionResponder, PermissionVendor,
@@ -1491,7 +1490,7 @@ async fn discord_connection(
     ignore_test_runs: bool,
     scope: ChatScope,
     activity_tx: tokio::sync::mpsc::UnboundedSender<ActivityFrame>,
-) -> Result<(ChatConnection<Discord>, GatewayTask), Box<dyn std::error::Error>> {
+) -> Result<(ChatConnection<Discord<Bridge>>, GatewayTask), Box<dyn std::error::Error>> {
     let mut environment: Vec<(&str, String)> = Vec::new();
     for name in [
         ENV_DISCORD_TOKEN,
@@ -1529,7 +1528,8 @@ async fn discord_connection(
             topology_cache,
         )
         .with_ignore_test_runs(ignore_test_runs)
-        .with_scope(scope),
+        .with_scope(scope)
+        .with_host(bridge()),
     );
     let responder = Arc::new(
         PermissionResponder::new(Arc::clone(&chat)).with_ignore_test_runs(ignore_test_runs),
@@ -1579,15 +1579,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     run_bridge().await
 }
 
-fn hc_terminal_id() -> Result<Option<TerminalId>, String> {
-    std::env::var_os(ENV_HC_TERMINAL_ID)
-        .map(|terminal| {
-            terminal
-                .into_string()
-                .map(TerminalId::from)
-                .map_err(|_| format!("{ENV_HC_TERMINAL_ID} is not valid UTF-8"))
-        })
-        .transpose()
+fn hook_terminal_id() -> Result<Option<TerminalId>, String> {
+    Ok(<Bridge as Host>::terminal_from_env()?.map(TerminalId::from))
 }
 
 async fn run_session(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -1596,7 +1589,7 @@ async fn run_session(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     }
     let mut input = Vec::new();
     tokio::io::stdin().read_to_end(&mut input).await?;
-    let Some(terminal) = hc_terminal_id()? else {
+    let Some(terminal) = <Hc as Host>::terminal_from_env()?.map(TerminalId::from) else {
         return Ok(());
     };
     let hook: serde_json::Value = serde_json::from_slice(&input)?;
@@ -1615,7 +1608,7 @@ async fn run_hook(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let (explicit_vendor, requested_sockets) = parse_hook_args(args)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     let session =
-        hc_terminal_id()?.map_or(HookSession::OutsideTerminal, HookSession::InsideTerminal);
+        hook_terminal_id()?.map_or(HookSession::OutsideTerminal, HookSession::InsideTerminal);
     let mut input = Vec::new();
     tokio::io::stdin().read_to_end(&mut input).await?;
     let Ok(interaction) = decode_hook_request(&input, explicit_vendor) else {
@@ -1795,7 +1788,7 @@ async fn run_activity(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     else {
         return Ok(());
     };
-    let Some(terminal_id) = hc_terminal_id()? else {
+    let Some(terminal_id) = hook_terminal_id()? else {
         return Ok(());
     };
     let frame = ActivityFrame {
@@ -1855,10 +1848,11 @@ fn broker_responder(
     token: String,
     guild: Id<GuildMarker>,
     owner_id: String,
-) -> Arc<PermissionResponder<Discord>> {
+) -> Arc<PermissionResponder<Discord<Bridge>>> {
     let topology_cache: TopologyCache = Arc::new(tokio::sync::Mutex::new(None));
-    let chat =
-        Discord::new(client, token, guild, owner_id, topology_cache).with_scope(ChatScope::Service);
+    let chat = Discord::new(client, token, guild, owner_id, topology_cache)
+        .with_scope(ChatScope::Service)
+        .with_host(bridge());
     Arc::new(PermissionResponder::new(Arc::new(chat)))
 }
 
@@ -2232,7 +2226,8 @@ async fn run_slack_bridge() -> Result<(), Box<dyn std::error::Error>> {
         Slack::from_env()
             .await?
             .with_ignore_test_runs(true)
-            .with_scope(ChatScope::Service),
+            .with_scope(ChatScope::Service)
+            .with_host(bridge()),
     );
     chat.connect_socket(std::env::var("SLACK_APP_TOKEN")?)
         .await?;

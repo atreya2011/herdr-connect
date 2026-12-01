@@ -143,6 +143,22 @@ impl Discord {
 
 impl<H: crate::Host> Discord<H> {
     #[must_use]
+    pub fn with_host<G: crate::Host>(self, host: G) -> Discord<G> {
+        Discord {
+            host,
+            client: self.client,
+            guild: self.guild,
+            owner_id: self.owner_id,
+            topology_cache: self.topology_cache,
+            webhooks: self.webhooks,
+            shard: self.shard,
+            ignore_test_runs: self.ignore_test_runs,
+            scope: self.scope,
+            renames: self.renames,
+        }
+    }
+
+    #[must_use]
     pub const fn with_ignore_test_runs(mut self, ignore_test_runs: bool) -> Self {
         self.ignore_test_runs = ignore_test_runs;
         self
