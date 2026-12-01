@@ -4157,8 +4157,9 @@ mod tests {
             .ok_or("settled pane has no session")?;
         while let Err(error) = capture_for_with_search_root(settled, session, Path::new(&home)) {
             if Instant::now() >= capture_deadline {
-                eprintln!("reply capture never became readable before settle: {error}");
-                break;
+                return Err(format!(
+                    "reply capture never became readable before settle: {error}"
+                ));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -4471,6 +4472,28 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn thread_messages_once_replied(
+        fixture: &TerminalPromptFixture<'_>,
+        guild: &BlockedCaptureGuild,
+        thread: Id<ChannelMarker>,
+        state: &mut BridgeState<Discord>,
+        reply: &str,
+    ) -> Result<Vec<twilight_model::channel::Message>, String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let messages = thread_full_messages(guild, thread).await?;
+            let replied = messages
+                .iter()
+                .any(|message| message.webhook_id.is_none() && message.content == reply);
+            if replied || Instant::now() >= deadline {
+                return Ok(messages);
+            }
+            handle_live_event(fixture.connection, fixture.terminal, state).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    #[cfg(unix)]
     async fn thread_full_messages(
         guild: &BlockedCaptureGuild,
         thread: Id<ChannelMarker>,
@@ -4589,7 +4612,8 @@ mod tests {
             &first_prompt,
         )
         .await?;
-        let first_messages = thread_full_messages(guild, thread).await?;
+        let first_messages =
+            thread_messages_once_replied(&fixture, guild, thread, &mut state, &first_reply).await?;
         assert_terminal_prompt_mirrored_before_reply(
             &first_messages,
             &first_prompt,
@@ -4607,7 +4631,9 @@ mod tests {
             &mirrored_prompt,
         )
         .await?;
-        let mirrored_messages = thread_full_messages(guild, thread).await?;
+        let mirrored_messages =
+            thread_messages_once_replied(&fixture, guild, thread, &mut state, &mirrored_reply)
+                .await?;
         assert_terminal_prompt_mirrored_before_reply(
             &mirrored_messages,
             &mirrored_prompt,
