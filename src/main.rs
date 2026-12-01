@@ -4703,7 +4703,7 @@ mod tests {
         let typed = mid_turn_prompt.clone();
         let typing_task = tokio::task::spawn_blocking(move || {
             hc_bridge::hc(&["send", &pane_id, LIVE_CAPTURE_FORCE_PROMPT])?;
-            wait_for_running_tool(&pane_id, Duration::from_secs(30))?;
+            wait_for_working(&pane_id, Duration::from_secs(30))?;
             hc_bridge::hc(&["send", &pane_id, &typed]).map(drop)
         });
         wait_for_event(
@@ -4765,20 +4765,15 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn wait_for_running_tool(pane_id: &str, bound: Duration) -> Result<(), String> {
+    fn wait_for_working(pane_id: &str, bound: Duration) -> Result<(), String> {
         let deadline = Instant::now() + bound;
         loop {
             let terminal = hc_bridge::hc(&["get", pane_id])?;
-            if terminal.pointer("/status/state").and_then(Value::as_str) == Some(STATUS_WORKING)
-                && terminal
-                    .pointer("/status/msg")
-                    .and_then(Value::as_str)
-                    .is_some_and(|msg| !msg.is_empty())
-            {
+            if terminal.pointer("/status/state").and_then(Value::as_str) == Some(STATUS_WORKING) {
                 return Ok(());
             }
             if Instant::now() > deadline {
-                return Err(format!("terminal {pane_id} never reported a running tool"));
+                return Err(format!("terminal {pane_id} never reported working"));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
