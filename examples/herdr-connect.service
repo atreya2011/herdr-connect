@@ -1,4 +1,5 @@
-# systemd user unit: copy to ~/.config/systemd/user/herdr-connect.service, then
+# systemd user unit: copy to ~/.config/systemd/user/herdr-connect.service, point
+#   WorkingDirectory and EnvironmentFile at your checkout and its .env, then
 #   systemctl --user daemon-reload && systemctl --user enable --now herdr-connect
 #   loginctl enable-linger $USER   # keeps the service running without a login session
 # Logs: journalctl --user -u herdr-connect -f
@@ -8,8 +9,8 @@ After=default.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/herdr-connect-publish
-EnvironmentFile=%h/herdr-connect-publish/.env
+WorkingDirectory=%h/herdr-connect
+EnvironmentFile=%h/herdr-connect/.env
 ExecStart=%h/.cargo/bin/herdr-connect-rs
 Restart=always
 RestartSec=5
