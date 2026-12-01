@@ -6387,8 +6387,10 @@ mod tests {
         agents: &[AgentSnapshot],
         tabs: &[herdr_connect_rs::HerdrTab],
     ) -> Result<(), String> {
-        let workspaces = space_list_result()?;
-        let live_tabs = tab_list_result()?;
+        let herdr_connect_rs::Layout {
+            spaces: workspaces,
+            tabs: live_tabs,
+        } = herdr_connect_rs::Host::layout(&herdr_connect_rs::bridge())?;
         let workspace_ids: HashSet<&str> = workspaces
             .iter()
             .map(|workspace| workspace.space_id.as_str())
