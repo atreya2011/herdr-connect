@@ -124,6 +124,7 @@ fn invoke_cursor_hook(payload: &str, socket: &Path, session: HookSession) -> std
         .arg(socket)
         .env_remove("HERDR_CLAUDE_BROKER_SOCKET")
         .env_remove(ENV_HC_TERMINAL_ID)
+        .env_remove("REX_BLOCK")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

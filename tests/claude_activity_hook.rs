@@ -33,7 +33,8 @@ fn invoke_activity_for_vendor(
     command
         .args(["activity", "--vendor", vendor, "--socket"])
         .arg(socket)
-        .env_remove(ENV_HC_TERMINAL_ID);
+        .env_remove(ENV_HC_TERMINAL_ID)
+        .env_remove("REX_BLOCK");
     if let Some(terminal) = terminal {
         command.env(ENV_HC_TERMINAL_ID, terminal);
     }
