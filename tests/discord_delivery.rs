@@ -17,10 +17,7 @@ mod real_guild {
     #[tokio::test]
     #[serial]
     async fn delivery_nonce_and_card() {
-        let Some(guild) = guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             cleanup(&guild).await.unwrap(),
             0,

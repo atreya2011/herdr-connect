@@ -270,10 +270,7 @@ mod real_guild {
     #[tokio::test]
     #[serial]
     async fn startup_and_later_syncs_carry_old_format_topology_over() {
-        let Some(guild) = guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             cleanup(&guild).await.unwrap(),
             0,

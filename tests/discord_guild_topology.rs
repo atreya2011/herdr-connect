@@ -12,10 +12,7 @@ mod real_guild {
     #[tokio::test]
     #[serial]
     async fn topology_sync_and_duplicate_guard() {
-        let Some(guild) = guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             cleanup(&guild).await.unwrap(),
             0,
@@ -122,10 +119,7 @@ mod real_guild {
     #[tokio::test]
     #[serial]
     async fn stale_active_list_double_counts_an_archived_thread() {
-        let Some(guild) = guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             cleanup(&guild).await.unwrap(),
             0,

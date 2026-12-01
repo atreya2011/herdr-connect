@@ -17,10 +17,7 @@ mod real_guild {
     #[tokio::test]
     #[serial]
     async fn typing_indicator_repeats_while_working_and_stops_once_settled() {
-        let Some(guild) = guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             cleanup(&guild).await.unwrap(),
             0,

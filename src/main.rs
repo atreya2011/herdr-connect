@@ -3826,10 +3826,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn run_live_capture_test(kind: &str) {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -4071,10 +4068,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn live_text_after_settle_posts_and_does_not_repeat() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -5207,10 +5201,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn run_activity_hook_test() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -5687,10 +5678,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn run_codex_activity_hook_test() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -5882,10 +5870,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn startup_topology_sync_creates_channel_and_thread() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -6027,10 +6012,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn startup_topology_prefetch_reuses_one_channel_across_two_tabs() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -6178,10 +6160,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn startup_and_delivery_sync_race_creates_one_thread() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -6314,10 +6293,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn startup_sweep_with_a_stale_cache_creates_one_channel_and_one_thread() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -6772,10 +6748,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn closed_topology_deletes_matching_threads_and_spares_live_ones() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -6828,10 +6801,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn a_new_tab_thread_adds_the_owner_as_a_member() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -6985,10 +6955,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn bot_token_thread_delete_leaves_the_herdr_tab_open() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -7108,10 +7075,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn bot_token_archived_thread_delete_leaves_the_herdr_tab_open() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -7215,10 +7179,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn bot_token_channel_delete_leaves_the_herdr_workspace_open() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -7639,10 +7600,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn startup_sweep_deletes_topology_absent_from_herdr() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -7791,10 +7749,7 @@ mod tests {
             },
         ];
 
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
 
         for case in cases {
             assert_eq!(
@@ -7901,10 +7856,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn session_less_pane_idle_working_done_posts_nothing() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -8030,10 +7982,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn startup_sweep_skips_session_less_agent_creates_for_session_carrying_agent() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -8100,10 +8049,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn late_session_idle_retry_syncs_topology_once_after_a_session_less_observation() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
@@ -8377,10 +8323,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn session_less_pane_stays_silent_while_session_pane_is_mirrored() {
-        let Some(guild) = blocked_capture_guild() else {
-            eprintln!("skipped: Discord real-guild environment is not configured");
-            return;
-        };
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
         assert_eq!(
             blocked_capture_cleanup(&guild).await.unwrap(),
             0,
