@@ -7,7 +7,7 @@ use twilight_model::id::marker::{ChannelMarker, GuildMarker, UserMarker};
 
 use crate::{
     Closed, OwnedTab, TopologyCache, delete_thread_created_message, forget_owned,
-    resolve_owner_deleted_tab, resolve_owner_deleted_workspace, tab_list_result,
+    resolve_owner_deleted_tab, resolve_owner_deleted_workspace,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +77,7 @@ pub fn decide_close(
 }
 
 pub async fn handle_guild_deletion<F>(
+    host: impl crate::Host,
     client: &twilight_http::Client,
     guild: Id<GuildMarker>,
     owner_id: &str,
@@ -121,7 +122,7 @@ where
     let guard = topology_cache.lock().await;
     let result = tokio::task::spawn_blocking(move || match close {
         Close::Tab(tab) => {
-            if tab.listed_elsewhere(&tab_list_result()?) {
+            if tab.listed_elsewhere(&crate::host::tabs(&host)?) {
                 return Ok(());
             }
             closer(Closed::Tab(tab.tab_id))
@@ -168,12 +169,13 @@ mod tests {
         for (name, deletion) in cases {
             assert_eq!(
                 handle_guild_deletion(
+                    crate::Hc,
                     &client,
                     Id::new(1),
                     &owner,
                     &cache,
                     deletion,
-                    close_in_herdr
+                    |closed| close_in_herdr(&crate::Hc, closed)
                 )
                 .await,
                 Ok(()),

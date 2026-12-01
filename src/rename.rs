@@ -5,8 +5,7 @@ use twilight_model::id::marker::{ChannelMarker, GuildMarker, UserMarker};
 
 use crate::{
     ChatScope, HerdrSpace, HerdrTab, Renamed, TEST_RUN_PREFIX, format_thread_name,
-    resolve_owner_deleted_tab, resolve_owner_deleted_workspace, space_list_result, tab_list_result,
-    workspace_channel_name,
+    resolve_owner_deleted_tab, resolve_owner_deleted_workspace, workspace_channel_name,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +133,7 @@ pub fn owner_renamed(rename: &GuildRename, entries: &[AuditLogEntry], owner_id: 
 }
 
 pub async fn handle_guild_rename<F>(
+    host: impl crate::Host,
     client: &twilight_http::Client,
     guild: Id<GuildMarker>,
     owner_id: &str,
@@ -144,10 +144,11 @@ pub async fn handle_guild_rename<F>(
 where
     F: FnOnce(Renamed) -> Result<(), String> + Send + 'static,
 {
-    let (workspaces, tabs) =
-        tokio::task::spawn_blocking(|| Ok::<_, String>((space_list_result()?, tab_list_result()?)))
-            .await
-            .map_err(|error| error.to_string())??;
+    let (workspaces, tabs) = tokio::task::spawn_blocking(move || {
+        Ok::<_, String>((crate::host::spaces(&host)?, crate::host::tabs(&host)?))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     let Some((renamed, test_run)) = herdr_rename(&rename, &workspaces, &tabs) else {
         return Ok(());
     };

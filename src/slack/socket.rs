@@ -67,7 +67,7 @@ async fn on_action(
     Ok(())
 }
 
-impl Slack {
+impl<H: crate::Host> Slack<H> {
     pub async fn connect_socket(&self, app_token: String) -> Result<(), ChatError> {
         let mut guard = self.listener.lock().await;
         if guard.is_some() {
@@ -218,9 +218,9 @@ impl Slack {
         if self.scope == crate::ChatScope::Service && !self.ignore_test_runs {
             return Ok(false);
         }
-        let (workspace, tab) = (workspace.to_owned(), tab.to_owned());
+        let (host, workspace, tab) = (self.host.clone(), workspace.to_owned(), tab.to_owned());
         let test_run =
-            tokio::task::spawn_blocking(move || crate::route_is_test_run(&workspace, &tab))
+            tokio::task::spawn_blocking(move || crate::route_is_test_run(&host, &workspace, &tab))
                 .await
                 .map_err(error)?
                 .map_err(error)?;
@@ -276,9 +276,9 @@ impl Slack {
         if self.excluded(workspace, tab).await? {
             return Ok(());
         }
-        let (workspace, tab) = (workspace.to_owned(), tab.to_owned());
+        let (host, workspace, tab) = (self.host.clone(), workspace.to_owned(), tab.to_owned());
         tokio::task::spawn_blocking(move || {
-            if crate::tab_list_result()?
+            if crate::host::tabs(&host)?
                 .iter()
                 .any(|listed| listed.tab_id == tab && listed.space_id != workspace)
             {
@@ -353,8 +353,9 @@ impl Slack {
     where
         F: FnOnce(Renamed) -> Result<(), String> + Send + 'static,
     {
+        let host = self.host.clone();
         let (workspace, tab) =
-            tokio::task::spawn_blocking(move || super::herdr_tab(&workspace, &tab))
+            tokio::task::spawn_blocking(move || super::herdr_tab(&host, &workspace, &tab))
                 .await
                 .map_err(error)??;
         let Some(label) = super::renamed_tab_label(&name, &workspace, &tab)? else {

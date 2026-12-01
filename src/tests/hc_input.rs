@@ -4,6 +4,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use herdr_connect_rs::Hc;
 use herdr_connect_rs::{
     ActivityFrame, Discord, PermissionResponder, Slack, SlackRoute, handle_owner_message, hc_call,
     list_agents, stop_agent, submit_owner_prompt,
@@ -310,7 +311,7 @@ async fn exercise_stop(fixture: &Fixture) -> Result<(), String> {
     )
     .await?;
     let terminal = fixture.terminal.clone();
-    tokio::task::spawn_blocking(move || stop_agent(&terminal))
+    tokio::task::spawn_blocking(move || stop_agent(&Hc, &terminal))
         .await
         .map_err(|error| error.to_string())??;
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -321,7 +322,7 @@ async fn exercise_stop(fixture: &Fixture) -> Result<(), String> {
     );
 
     let terminal = fixture.terminal.clone();
-    tokio::task::spawn_blocking(move || submit_owner_prompt(&terminal, ESSAY_PROMPT))
+    tokio::task::spawn_blocking(move || submit_owner_prompt(&Hc, &terminal, ESSAY_PROMPT))
         .await
         .map_err(|error| error.to_string())??;
     let (_, working_turn) = wait_state(
@@ -334,7 +335,7 @@ async fn exercise_stop(fixture: &Fixture) -> Result<(), String> {
     tokio::time::sleep(Duration::from_secs(3)).await;
     let terminal = fixture.terminal.clone();
     let stopped = Instant::now();
-    tokio::task::spawn_blocking(move || stop_agent(&terminal))
+    tokio::task::spawn_blocking(move || stop_agent(&Hc, &terminal))
         .await
         .map_err(|error| error.to_string())??;
     wait_state(
@@ -372,7 +373,7 @@ async fn exercise_long_prompt(fixture: &Fixture) -> Result<(), String> {
     .await?;
     let terminal = fixture.terminal.clone();
     tokio::task::spawn_blocking(move || {
-        submit_owner_prompt(&terminal, &LONG_SENTENCE.repeat(LONG_SENTENCE_REPEATS))
+        submit_owner_prompt(&Hc, &terminal, &LONG_SENTENCE.repeat(LONG_SENTENCE_REPEATS))
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -491,7 +492,8 @@ async fn exercise_draft_hold(fixture: &Fixture, client: &mut Child) -> Result<()
     tokio::time::sleep(Duration::from_secs(1)).await;
     let terminal = fixture.terminal.clone();
     let started = Instant::now();
-    let send = tokio::task::spawn_blocking(move || submit_owner_prompt(&terminal, BETA_PROMPT));
+    let send =
+        tokio::task::spawn_blocking(move || submit_owner_prompt(&Hc, &terminal, BETA_PROMPT));
     tokio::time::sleep(Duration::from_secs(2)).await;
     type_into(client, b" ")?;
     send.await.map_err(|error| error.to_string())??;
@@ -653,7 +655,7 @@ async fn exercise_question(
     .await?;
     let terminal = fixture.terminal.clone();
     let prompt = prompt.to_owned();
-    tokio::task::spawn_blocking(move || submit_owner_prompt(&terminal, &prompt))
+    tokio::task::spawn_blocking(move || submit_owner_prompt(&Hc, &terminal, &prompt))
         .await
         .map_err(|error| error.to_string())??;
     let responder = Arc::clone(&bridge.discord.connection.1);

@@ -4,10 +4,10 @@ use std::sync::mpsc::Sender;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use crate::Host;
 use crate::activity::ActivityFrame;
 use crate::broker::{PermissionResponder, handle_component};
 use crate::chat::{Chat, Closed, Inbound, Renamed};
-use crate::{space_close, space_rename, tab_close, tab_rename};
 
 struct OwnerPromptRequest<C: Chat> {
     responder: Arc<PermissionResponder<C>>,
@@ -47,17 +47,17 @@ async fn process_owner_prompt<C: Chat>(request: OwnerPromptRequest<C>) {
     }
 }
 
-pub fn close_in_herdr(closed: Closed) -> Result<(), String> {
+pub fn close_in_herdr(host: &impl Host, closed: Closed) -> Result<(), String> {
     match closed {
-        Closed::Tab(tab_id) => tab_close(&tab_id),
-        Closed::Space(space_id) => space_close(&space_id),
+        Closed::Tab(tab_id) => host.close_tab(&tab_id),
+        Closed::Space(space_id) => host.close_space(&space_id),
     }
 }
 
-pub fn rename_in_herdr(renamed: Renamed) -> Result<(), String> {
+pub fn rename_in_herdr(host: &impl Host, renamed: Renamed) -> Result<(), String> {
     match renamed {
-        Renamed::Tab { tab_id, label } => tab_rename(&tab_id, &label),
-        Renamed::Space { space_id, label } => space_rename(&space_id, &label),
+        Renamed::Tab { tab_id, label } => host.rename_tab(&tab_id, &label),
+        Renamed::Space { space_id, label } => host.rename_space(&space_id, &label),
     }
 }
 
@@ -111,10 +111,11 @@ fn spawn_deletion<C: Chat>(
 ) {
     let responder = Arc::clone(responder);
     let notices = notices.clone();
+    let host = responder.chat().host().clone();
     tokio::spawn(async move {
         if let Err(error) = responder
             .chat()
-            .handle_deletion(deletion, close_in_herdr)
+            .handle_deletion(deletion, move |closed| close_in_herdr(&host, closed))
             .await
         {
             let _ = notices.send(format!("chat owner deletion error: {error}"));
@@ -129,10 +130,11 @@ fn spawn_rename<C: Chat>(
 ) {
     let responder = Arc::clone(responder);
     let notices = notices.clone();
+    let host = responder.chat().host().clone();
     tokio::spawn(async move {
         if let Err(error) = responder
             .chat()
-            .handle_rename(rename, rename_in_herdr)
+            .handle_rename(rename, move |renamed| rename_in_herdr(&host, renamed))
             .await
         {
             let _ = notices.send(format!("chat owner rename error: {error}"));

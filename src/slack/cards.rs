@@ -41,7 +41,7 @@ fn question_content(
     )
 }
 
-impl Slack {
+impl<H: crate::Host> Slack<H> {
     pub async fn permission_card(
         &self,
         route: &SlackRoute,

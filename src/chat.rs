@@ -200,9 +200,11 @@ pub trait Chat: Send + Sync + Sized + 'static {
     type Posted: Send + 'static;
     type Deletion: Display + Send + 'static;
     type Rename: Send + 'static;
+    type Host: crate::Host;
     const DELETES_ACTIVITY: bool = false;
     const PROMPT_ACTIVITY: bool = false;
 
+    fn host(&self) -> &Self::Host;
     fn owner_id(&self) -> &str;
     fn scope(&self) -> ChatScope;
     fn accepts_herdr_route(
@@ -214,8 +216,9 @@ pub trait Chat: Send + Sync + Sized + 'static {
             if self.scope() == ChatScope::Service {
                 return Ok(true);
             }
-            let (workspace, tab) = (workspace.to_owned(), tab.to_owned());
-            tokio::task::spawn_blocking(move || crate::route_is_test_run(&workspace, &tab))
+            let (host, workspace, tab) =
+                (self.host().clone(), workspace.to_owned(), tab.to_owned());
+            tokio::task::spawn_blocking(move || crate::route_is_test_run(&host, &workspace, &tab))
                 .await
                 .map_err(|error| ChatError(error.to_string()))?
                 .map_err(ChatError)

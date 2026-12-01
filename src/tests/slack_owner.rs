@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use herdr_connect_rs::Hc;
 use herdr_connect_rs::{
     AgentSnapshot, Chat, ChatError, Closed, Inbound, LogPositions, PermissionResponder, Slack,
     SlackRoute, handle_component, handle_owner_message, space_close, space_list_result,
@@ -232,6 +233,7 @@ impl Owned {
             .map_err(String::from)?;
         let tab = matching_tab(&workspace.tab_id)?;
         let topology = route_topology(
+            &Hc,
             std::slice::from_ref(&snapshot),
             std::slice::from_ref(&tab),
             &snapshot.terminal_id,
@@ -1160,7 +1162,7 @@ impl Driver {
             .and_then(|action| action.strip_prefix("herdrstop:"))
             .ok_or("Stop action id lost its prefix")?
             .to_owned();
-        tokio::task::spawn_blocking(move || herdr_connect_rs::stop_agent(&pane))
+        tokio::task::spawn_blocking(move || herdr_connect_rs::stop_agent(&Hc, &pane))
             .await
             .map_err(|error| error.to_string())??;
         let stopped = tokio::time::Instant::now();

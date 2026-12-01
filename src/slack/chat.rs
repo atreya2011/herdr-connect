@@ -8,7 +8,7 @@ use crate::{
     PermissionVendor, Question, Renamed, TopologyClosure, TopologyRoute, TransitionMessage,
 };
 
-impl Slack {
+impl<H: crate::Host> Slack<H> {
     async fn component(
         &self,
         action: SlackInteractionBlockActionsEvent,
@@ -102,16 +102,20 @@ impl Slack {
     }
 }
 
-impl Chat for Slack {
+impl<H: crate::Host> Chat for Slack<H> {
     type Route = SlackRoute;
     type Message = SlackTs;
     type Interaction = SlackInteractionBlockActionsEvent;
     type Posted = SlackMessageEvent;
     type Deletion = SlackArchive;
     type Rename = SlackMessageEvent;
+    type Host = H;
     const DELETES_ACTIVITY: bool = true;
     const PROMPT_ACTIVITY: bool = true;
 
+    fn host(&self) -> &H {
+        &self.host
+    }
     fn owner_id(&self) -> &str {
         &self.owner.0
     }

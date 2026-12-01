@@ -495,18 +495,6 @@ pub fn agent_read_detection(terminal: &str) -> Result<String, String> {
         .ok_or_else(|| "hc terminal.read response did not contain text".to_owned())
 }
 
-pub fn route_is_test_run(space_id: &str, tab_id: &str) -> Result<bool, String> {
-    let layout = layout()?;
-    Ok(layout
-        .spaces
-        .iter()
-        .any(|space| space.space_id == space_id && space.label.starts_with(TEST_RUN_PREFIX))
-        || layout
-            .tabs
-            .iter()
-            .any(|tab| tab.tab_id == tab_id && tab.label.starts_with(TEST_RUN_PREFIX)))
-}
-
 pub fn retain_mirrored(
     agents: &mut Vec<AgentSnapshot>,
     tabs: &mut Vec<HerdrTab>,
@@ -680,16 +668,6 @@ pub fn terminal_turn(terminal: &str) -> Result<(Option<String>, u64), String> {
     ))
 }
 
-pub fn stop_agent(terminal_id: &str) -> Result<(), String> {
-    if !list_agents()?.iter().any(|agent| {
-        agent.terminal_id == terminal_id
-            && matches!(agent.agent_status.as_str(), STATUS_WORKING | STATUS_BLOCKED)
-    }) {
-        return Ok(());
-    }
-    interrupt(terminal_id)
-}
-
 #[derive(Deserialize)]
 struct Interrupted {
     outcome: String,
@@ -812,7 +790,7 @@ pub struct TabNamingState {
     sessions: Vec<(TerminalId, String)>,
 }
 
-fn tab_naming_state(agents: &[AgentSnapshot], tab: &HerdrTab) -> TabNamingState {
+pub fn tab_naming_state(agents: &[AgentSnapshot], tab: &HerdrTab) -> TabNamingState {
     let mut sessions: Vec<(TerminalId, String)> = agents
         .iter()
         .filter(|agent| agent.tab_id == tab.tab_id)
@@ -831,7 +809,7 @@ fn tab_naming_state(agents: &[AgentSnapshot], tab: &HerdrTab) -> TabNamingState 
 }
 
 #[must_use]
-fn tabs_needing_names<S: BuildHasher>(
+pub fn tabs_needing_names<S: BuildHasher>(
     agents: &[AgentSnapshot],
     tabs: &[HerdrTab],
     failed: &HashMap<String, TabNamingState, S>,
@@ -849,27 +827,69 @@ fn tabs_needing_names<S: BuildHasher>(
         .collect()
 }
 
-pub async fn name_unlabeled_tabs<S: BuildHasher>(
-    agents: &[AgentSnapshot],
-    tabs: &mut [HerdrTab],
-    failed: &mut HashMap<String, TabNamingState, S>,
-) -> Vec<String> {
-    let mut errors = Vec::new();
-    for (index, name) in tabs_needing_names(agents, tabs, failed) {
-        let tab_id = tabs[index].tab_id.clone();
-        let state = tab_naming_state(agents, &tabs[index]);
-        match herdr_app_within("tab.rename", &json!({"id": tab_id, "name": name})).await {
-            Ok(_) => {
-                failed.remove(tab_id.as_str());
-                tabs[index].label = name;
-            }
-            Err(error) => {
-                failed.insert(tab_id.to_string(), state);
-                errors.push(format!("naming tab {tab_id}: {error}"));
-            }
-        }
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Hc;
+
+impl crate::Host for Hc {
+    type Subscription = HerdrSubscription;
+
+    fn layout(&self) -> Result<Layout, String> {
+        layout()
     }
-    errors
+
+    fn topology(&self) -> Result<(Vec<AgentSnapshot>, Layout), String> {
+        topology()
+    }
+
+    fn read_screen(&self, terminal: &str) -> Result<String, String> {
+        agent_read_detection(terminal)
+    }
+
+    async fn subscribe(&self) -> Result<HerdrSubscription, String> {
+        subscribe_herdr_events().await
+    }
+
+    async fn next_doorbell(subscription: &mut HerdrSubscription) -> Result<(), String> {
+        subscription.next_doorbell().await
+    }
+
+    fn send(&self, terminal: &str, text: &str, force: bool) -> Result<Sent, String> {
+        terminal_send(terminal, text, force)
+    }
+
+    fn keys(&self, terminal: &str, keys: &[&str]) -> Result<(), String> {
+        terminal_keys(terminal, keys)
+    }
+
+    fn turn(&self, terminal: &str) -> Result<(Option<String>, u64), String> {
+        terminal_turn(terminal)
+    }
+
+    fn interrupt(&self, terminal: &str) -> Result<(), String> {
+        interrupt(terminal)
+    }
+
+    fn rename_tab(&self, tab_id: &str, label: &str) -> Result<(), String> {
+        tab_rename(tab_id, label)
+    }
+
+    fn rename_space(&self, space_id: &str, label: &str) -> Result<(), String> {
+        space_rename(space_id, label)
+    }
+
+    fn close_tab(&self, tab_id: &str) -> Result<(), String> {
+        tab_close(tab_id)
+    }
+
+    fn close_space(&self, space_id: &str) -> Result<(), String> {
+        space_close(space_id)
+    }
+
+    async fn name_tab(&self, tab_id: &str, name: &str) -> Result<(), String> {
+        herdr_app_within("tab.rename", &json!({"id": tab_id, "name": name}))
+            .await
+            .map(drop)
+    }
 }
 
 #[cfg(test)]
@@ -884,7 +904,7 @@ mod tests {
     use super::{
         AgentSession, AgentSnapshot, HerdrSpace, HerdrSubscription, HerdrTab, INTERRUPT_WATCH,
         Layout, NAME_WORDS, agents_in, codex_session_in, generated_tab_name, interrupt,
-        name_unlabeled_tabs, parse_layout, rings_doorbell, tabs_needing_names,
+        parse_layout, rings_doorbell, tabs_needing_names,
     };
 
     const INTERRUPT_TERMINAL: &str = "testrun-interrupt";
@@ -1264,7 +1284,8 @@ mod tests {
             let agents = [agent];
             let mut tabs = [tab(tab_id, label)];
             let selected = tabs_needing_names(&agents, &tabs, &failed).len();
-            let errors = name_unlabeled_tabs(&agents, &mut tabs, &mut failed).await;
+            let errors =
+                crate::host::name_unlabeled_tabs(&super::Hc, &agents, &mut tabs, &mut failed).await;
             assert_eq!(selected, usize::from(attempted), "{step}");
             assert_eq!(errors.len(), usize::from(attempted), "{step}: {errors:?}");
             assert_eq!(tabs[0].label, label, "{step}");

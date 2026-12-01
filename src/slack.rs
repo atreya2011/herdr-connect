@@ -1,7 +1,5 @@
-use crate::{
-    ChatError, ChatScope, HerdrSpace, HerdrTab, TopologyClosure, TopologyRoute, space_list_result,
-    tab_list_result,
-};
+use crate::host::{spaces, tabs};
+use crate::{ChatError, ChatScope, Hc, HerdrSpace, HerdrTab, Host, TopologyClosure, TopologyRoute};
 use slack_morphism::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
@@ -34,7 +32,8 @@ struct SlackState {
     loading: Arc<Mutex<HashMap<SlackChannelId, String>>>,
     renames: Mutex<RenameTasks>,
 }
-pub struct Slack {
+pub struct Slack<H: Host = Hc> {
+    host: H,
     state: Arc<SlackState>,
     owner: SlackUserId,
     owner_identity: crate::OwnerIdentity,
@@ -150,11 +149,12 @@ fn old_channel_name(
     Ok(format!("{workspace}-{parent}-{tab}-{short}"))
 }
 fn carried_over_channel(
+    host: &impl Host,
     tab_id: &str,
     candidates: &[(SlackChannelId, String, String, String)],
 ) -> Result<Option<SlackChannelId>, ChatError> {
-    let spaces = space_list_result().map_err(error)?;
-    let tabs = tab_list_result().map_err(error)?;
+    let spaces = spaces(host).map_err(error)?;
+    let tabs = tabs(host).map_err(error)?;
     let mut matching = candidates.iter().filter(|(_, name, old_space, old_tab)| {
         let mut named = tabs.iter().filter(|tab| {
             spaces
@@ -200,21 +200,25 @@ fn renamed_tab_label(
             .to_owned(),
     ))
 }
-fn herdr_tab(workspace: &str, tab: &str) -> Result<(HerdrSpace, HerdrTab), ChatError> {
-    let workspace = space_list_result()
+fn herdr_tab(
+    host: &impl Host,
+    workspace: &str,
+    tab: &str,
+) -> Result<(HerdrSpace, HerdrTab), ChatError> {
+    let workspace = spaces(host)
         .map_err(error)?
         .into_iter()
         .find(|entry| entry.space_id == workspace)
         .ok_or_else(|| error("Herdr workspace disappeared"))?;
-    let tab = tab_list_result()
+    let tab = tabs(host)
         .map_err(error)?
         .into_iter()
         .find(|entry| entry.tab_id == tab && entry.space_id == workspace.space_id)
         .ok_or_else(|| error("Herdr tab disappeared"))?;
     Ok((workspace, tab))
 }
-fn named_tab(workspace: &str, tab: &str) -> Result<(String, bool), ChatError> {
-    let (workspace, tab) = herdr_tab(workspace, tab)?;
+fn named_tab(host: &impl Host, workspace: &str, tab: &str) -> Result<(String, bool), ChatError> {
+    let (workspace, tab) = herdr_tab(host, workspace, tab)?;
     Ok((
         slack_channel_name(
             &workspace.label,
@@ -277,6 +281,7 @@ impl Slack {
         };
         let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
         Ok(Self {
+            host: Hc,
             state: Arc::new(SlackState {
                 client,
                 token,
@@ -306,6 +311,9 @@ impl Slack {
         )
         .await
     }
+}
+
+impl<H: Host> Slack<H> {
     #[must_use]
     pub const fn owner_identity(&self) -> &crate::OwnerIdentity {
         &self.owner_identity
@@ -451,10 +459,18 @@ impl Slack {
                 ))
             })
             .collect::<Vec<_>>();
-        let (workspace, tab) = (route.space_id.clone(), route.tab_id.clone());
+        let (host, workspace, tab) = (
+            self.host.clone(),
+            route.space_id.clone(),
+            route.tab_id.clone(),
+        );
         let (name, test_run, carried) = tokio::task::spawn_blocking(move || {
-            let (name, test_run) = named_tab(&workspace, &tab)?;
-            Ok::<_, ChatError>((name, test_run, carried_over_channel(&tab, &candidates)?))
+            let (name, test_run) = named_tab(&host, &workspace, &tab)?;
+            Ok::<_, ChatError>((
+                name,
+                test_run,
+                carried_over_channel(&host, &tab, &candidates)?,
+            ))
         })
         .await
         .map_err(error)??;
@@ -598,12 +614,12 @@ impl Slack {
         );
     }
     pub async fn refresh_names(&self) -> Result<(), ChatError> {
-        let (workspaces, tabs) = tokio::task::spawn_blocking(|| {
-            Ok::<_, String>((space_list_result()?, tab_list_result()?))
-        })
-        .await
-        .map_err(error)?
-        .map_err(error)?;
+        let host = self.host.clone();
+        let (workspaces, tabs) =
+            tokio::task::spawn_blocking(move || Ok::<_, String>((spaces(&host)?, tabs(&host)?)))
+                .await
+                .map_err(error)?
+                .map_err(error)?;
         let channels = self.state.topology.lock().await.channels.clone();
         for channel in channels {
             let Some((workspace, tab)) = identity(&channel) else {

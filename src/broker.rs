@@ -13,16 +13,15 @@ use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 
 use crate::activity::{ACTIVITY_KIND, ActivityFrame};
 use crate::chat::{Ack, Chat, Component};
-use crate::herdr::{
-    STATUS_BLOCKED, TerminalId, agent_read_detection, stop_agent, terminal_keys, terminal_send,
-};
+use crate::herdr::{STATUS_BLOCKED, TerminalId};
+use crate::host::{Host, agents, tabs};
 use crate::permission::{BrokerRequest, Decision, DecisionBehavior, Interaction};
 use crate::question::{Answer, AnswerStep, Question, answer_steps, dialog_shows_question};
 use crate::registry::{
     ApprovalRequest, InteractionRegistry, PendingQuestion, QuestionRegistry, ResolveError,
     generate_token,
 };
-use crate::{bridge_eprintln, list_agents, route_is_test_run, route_topology, tab_list_result};
+use crate::{bridge_eprintln, route_is_test_run, route_topology, stop_agent};
 
 const MAX_FRAME_BYTES: usize = 64 * 1024;
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(45);
@@ -188,7 +187,8 @@ impl<C: Chat> PermissionResponder<C> {
             pending.questions.clone(),
             pending.index,
         );
-        let shown = blocking(move || shown_question_index(&pane_id, &questions, from)).await;
+        let host = self.chat.host().clone();
+        let shown = blocking(move || shown_question_index(&host, &pane_id, &questions, from)).await;
         match shown {
             Ok(Some(index)) if index == pending.index => {}
             Ok(Some(index)) => {
@@ -205,8 +205,8 @@ impl<C: Chat> PermissionResponder<C> {
                 return Err(error);
             }
         }
-        let pane_id = pending.pane_id.clone();
-        if let Err(error) = blocking(move || type_steps(&pane_id, &steps)).await {
+        let (host, pane_id) = (self.chat.host().clone(), pending.pane_id.clone());
+        if let Err(error) = blocking(move || type_steps(&host, &pane_id, &steps)).await {
             self.fail_card(&pending).await;
             return Err(error);
         }
@@ -231,8 +231,12 @@ impl<C: Chat> PermissionResponder<C> {
         pending: &PendingQuestion<C::Route, C::Message>,
     ) -> Result<bool, String> {
         let next = pending.index + 1;
-        let (pane_id, question) = (pending.pane_id.clone(), pending.questions[next].clone());
-        if !blocking(move || wait_for_dialog(&pane_id, &question)).await? {
+        let (host, pane_id, question) = (
+            self.chat.host().clone(),
+            pending.pane_id.clone(),
+            pending.questions[next].clone(),
+        );
+        if !blocking(move || wait_for_dialog(&host, &pane_id, &question)).await? {
             return Ok(false);
         }
         self.move_card_to(pending, next).await?;
@@ -338,19 +342,20 @@ impl<C: Chat> PermissionResponder<C> {
     ) -> Option<crate::TopologyRoute> {
         let terminal_id = terminal_id.clone();
         let ignore_test_runs = self.ignore_test_runs;
+        let host = self.chat.host().clone();
         let route_task = tokio::task::spawn_blocking(move || {
-            let agents = list_agents()?;
-            let tabs = tab_list_result()?;
+            let agents = agents(&host)?;
+            let tabs = tabs(&host)?;
             let agent = agents
                 .iter()
                 .find(|agent| agent.terminal_id == terminal_id)
                 .ok_or_else(|| {
                     format!("permission request terminal {terminal_id} has no agent in hc")
                 })?;
-            if ignore_test_runs && route_is_test_run(&agent.space_id, &agent.tab_id)? {
+            if ignore_test_runs && route_is_test_run(&host, &agent.space_id, &agent.tab_id)? {
                 return Ok(None);
             }
-            route_topology(&agents, &tabs, &agent.terminal_id).map(Some)
+            route_topology(&host, &agents, &tabs, &agent.terminal_id).map(Some)
         });
         let route = tokio::select! {
             result = route_task => result.ok().and_then(|result| match result {
@@ -461,23 +466,24 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn shown_question_index(
+    host: &impl Host,
     pane_id: &str,
     questions: &[Question],
     from: usize,
 ) -> Result<Option<usize>, String> {
-    let blocked = list_agents()?
+    let blocked = agents(host)?
         .iter()
         .any(|agent| agent.terminal_id == pane_id && agent.agent_status == STATUS_BLOCKED);
     if !blocked {
         return Ok(None);
     }
-    let detection = agent_read_detection(pane_id)?;
+    let detection = host.read_screen(pane_id)?;
     Ok((from..questions.len()).find(|&index| dialog_shows_question(&detection, &questions[index])))
 }
 
-fn wait_for_dialog(pane_id: &str, question: &Question) -> Result<bool, String> {
+fn wait_for_dialog(host: &impl Host, pane_id: &str, question: &Question) -> Result<bool, String> {
     let deadline = Instant::now() + NEXT_QUESTION_WAIT;
-    while !dialog_shows_question(&agent_read_detection(pane_id)?, question) {
+    while !dialog_shows_question(&host.read_screen(pane_id)?, question) {
         if Instant::now() >= deadline {
             return Ok(false);
         }
@@ -486,7 +492,7 @@ fn wait_for_dialog(pane_id: &str, question: &Question) -> Result<bool, String> {
     Ok(true)
 }
 
-fn type_steps(pane_id: &str, steps: &[AnswerStep]) -> Result<(), String> {
+fn type_steps(host: &impl Host, pane_id: &str, steps: &[AnswerStep]) -> Result<(), String> {
     std::thread::sleep(DIALOG_SETTLE);
     let mut first = true;
     for step in steps {
@@ -500,9 +506,9 @@ fn type_steps(pane_id: &str, steps: &[AnswerStep]) -> Result<(), String> {
             }
             first = false;
             if is_key {
-                terminal_keys(pane_id, &[input])?;
+                host.keys(pane_id, &[input])?;
             } else {
-                terminal_send(pane_id, input, true)?;
+                host.send(pane_id, input, true)?;
             }
         }
     }
@@ -577,8 +583,8 @@ pub async fn handle_component<C: Chat>(
         answer_question_component(&responder, &component.interaction, token, vec![index]).await;
         return;
     } else if let Some(pane_id) = component.custom_id.strip_prefix("herdrstop:") {
-        let pane_id = pane_id.to_owned();
-        if let Err(error) = blocking(move || stop_agent(&pane_id)).await {
+        let (host, pane_id) = (responder.chat.host().clone(), pane_id.to_owned());
+        if let Err(error) = blocking(move || stop_agent(&host, &pane_id)).await {
             bridge_eprintln!("stop button failed: {error}");
         }
         return;

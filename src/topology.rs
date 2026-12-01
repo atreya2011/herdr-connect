@@ -8,7 +8,6 @@ use twilight_model::id::marker::{ChannelMarker, GuildMarker, UserMarker};
 
 use crate::{
     AgentSnapshot, HerdrSpace, HerdrTab, TEST_RUN_PREFIX, bridge_eprintln, format_thread_name,
-    space_list_result,
 };
 
 pub type TopologyCache = Arc<Mutex<Option<(Vec<Channel>, Vec<Channel>)>>>;
@@ -30,6 +29,7 @@ pub struct TopologyRoute {
 }
 
 pub fn route_topology(
+    host: &impl crate::Host,
     agents: &[AgentSnapshot],
     tabs: &[HerdrTab],
     terminal_id: &str,
@@ -59,7 +59,7 @@ pub fn route_topology(
     if tab.space_id != space_id {
         return Err(format!("herdr topology error: tab {tab_id} space mismatch"));
     }
-    let workspaces = space_list_result()?;
+    let workspaces = crate::host::spaces(host)?;
     let workspace = workspaces
         .iter()
         .find(|workspace| workspace.space_id == space_id)

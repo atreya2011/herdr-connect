@@ -17,6 +17,7 @@ mod real_guild {
 
     use super::fixture::{Fixture, add_tab, create_fixture, nonce, remove_fixture};
     use super::support::{Guild, cleanup, guild};
+    use herdr_connect_rs::Hc;
     use herdr_connect_rs::{
         AgentSnapshot, Chat, ChatScope, Discord, archived_threads, fetch_topology_lists,
         format_thread_name, herdr_names, route_topology, space_list_result, tab_list_result,
@@ -181,8 +182,8 @@ mod real_guild {
         } = old_topology(guild, label, &channel_name).await?;
         let (_, layout) = topology()?;
         let agents = agents(fixture, second_tab);
-        let first_route = route_topology(&agents, &layout.tabs, &fixture.terminals[0])?;
-        let second_route = route_topology(&agents, &layout.tabs, &fixture.terminals[1])?;
+        let first_route = route_topology(&Hc, &agents, &layout.tabs, &fixture.terminals[0])?;
+        let second_route = route_topology(&Hc, &agents, &layout.tabs, &fixture.terminals[1])?;
         chat.startup_sweep(vec![Ok(first_route.clone())], live)
             .await;
         let after_startup = fetched(guild, channel).await?;

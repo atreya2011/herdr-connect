@@ -35,8 +35,8 @@ use crate::{
     execute_terminal_prompt_webhook, expire_informational_card, fetch_owner_identity,
     fetch_topology_lists, herdr_names, is_test_run_name, owned_thread_is_test_run,
     production_topology_enabled, reconcile_topology_cache, register_archived_tab_threads,
-    resolve_terminal_prompt_webhook, should_handle_owner_message, space_list_result, sync_topology,
-    tab_list_result, update_activity_message, update_question_card, workspace_channel_id,
+    resolve_terminal_prompt_webhook, should_handle_owner_message, sync_topology,
+    update_activity_message, update_question_card, workspace_channel_id,
 };
 
 pub const TERMINAL_PROMPT_WEBHOOK_NAME: &str = "herdr-connect owner";
@@ -45,7 +45,8 @@ type RenameTasks = HashMap<Id<ChannelMarker>, (String, tokio::task::JoinHandle<(
 
 type WebhookCache = HashMap<Id<ChannelMarker>, (Id<WebhookMarker>, String)>;
 
-pub struct Discord {
+pub struct Discord<H: crate::Host = crate::Hc> {
+    host: H,
     client: Arc<Client>,
     guild: Id<GuildMarker>,
     owner_id: String,
@@ -126,6 +127,7 @@ impl Discord {
         let intents = Intents::GUILDS | Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT;
         let shard = Shard::with_config(ShardId::ONE, ConfigBuilder::new(token, intents).build());
         Self {
+            host: crate::Hc,
             client,
             guild,
             owner_id,
@@ -137,7 +139,9 @@ impl Discord {
             renames: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
+}
 
+impl<H: crate::Host> Discord<H> {
     #[must_use]
     pub const fn with_ignore_test_runs(mut self, ignore_test_runs: bool) -> Self {
         self.ignore_test_runs = ignore_test_runs;
@@ -290,8 +294,9 @@ impl Discord {
     }
 
     async fn refresh_names(&self) -> Result<(), ChatError> {
-        let (workspaces, tabs) = tokio::task::spawn_blocking(|| {
-            Ok::<_, String>((space_list_result()?, tab_list_result()?))
+        let host = self.host.clone();
+        let (workspaces, tabs) = tokio::task::spawn_blocking(move || {
+            Ok::<_, String>((crate::host::spaces(&host)?, crate::host::tabs(&host)?))
         })
         .await
         .map_err(chat_error)?
@@ -438,8 +443,8 @@ impl Discord {
         else {
             return Ok(false);
         };
-        let (tab_id, space_id) = (tab_id.to_owned(), space_id.to_owned());
-        tokio::task::spawn_blocking(move || crate::route_is_test_run(&space_id, &tab_id))
+        let (host, tab_id, space_id) = (self.host.clone(), tab_id.to_owned(), space_id.to_owned());
+        tokio::task::spawn_blocking(move || crate::route_is_test_run(&host, &space_id, &tab_id))
             .await
             .map_err(chat_error)?
             .map_err(chat_error)
@@ -456,25 +461,25 @@ impl Discord {
         if named_test_run {
             return Ok(true);
         }
-        let deletion = deletion.clone();
+        let (host, deletion) = (self.host.clone(), deletion.clone());
         tokio::task::spawn_blocking(move || match deletion {
             GuildDeletion::Channel(channel) => {
                 let Some(space_id) = crate::resolve_owner_deleted_workspace(&channel) else {
                     return Ok(false);
                 };
-                crate::route_is_test_run(&space_id, "")
+                crate::route_is_test_run(&host, &space_id, "")
             }
             GuildDeletion::Thread { id } => {
                 let Some(owned) = crate::resolve_owner_deleted_tab(id) else {
                     return Ok(false);
                 };
-                if !crate::tab_list_result()?
+                if !crate::host::tabs(&host)?
                     .iter()
                     .any(|tab| tab.tab_id == owned.tab_id && tab.space_id == owned.space_id)
                 {
                     return Ok(false);
                 }
-                crate::route_is_test_run(&owned.space_id, &owned.tab_id)
+                crate::route_is_test_run(&host, &owned.space_id, &owned.tab_id)
             }
         })
         .await
@@ -547,13 +552,18 @@ impl Discord {
     }
 }
 
-impl Chat for Discord {
+impl<H: crate::Host> Chat for Discord<H> {
     type Route = Id<ChannelMarker>;
     type Message = Id<MessageMarker>;
     type Interaction = DiscordInteraction;
     type Posted = twilight_model::channel::Message;
     type Deletion = GuildDeletion;
     type Rename = GuildRename;
+    type Host = H;
+
+    fn host(&self) -> &H {
+        &self.host
+    }
 
     fn owner_id(&self) -> &str {
         &self.owner_id
@@ -1178,6 +1188,7 @@ impl Chat for Discord {
             return Ok(());
         }
         Ok(handle_guild_deletion(
+            self.host.clone(),
             &self.client,
             self.guild,
             &self.owner_id,
@@ -1193,6 +1204,7 @@ impl Chat for Discord {
         F: FnOnce(Renamed) -> Result<(), String> + Send + 'static,
     {
         Ok(handle_guild_rename(
+            self.host.clone(),
             &self.client,
             self.guild,
             &self.owner_id,

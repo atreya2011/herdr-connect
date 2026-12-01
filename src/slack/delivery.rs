@@ -137,7 +137,7 @@ pub(super) fn activity_content(
         .with_blocks(vec![plan.into(), stop.into()])
 }
 
-impl Slack {
+impl<H: crate::Host> Slack<H> {
     pub async fn send(&self, route: &SlackRoute, text: &str) -> Result<SlackTs, ChatError> {
         self.send_content(route, SlackMessageContent::new().with_text(escape(text)))
             .await

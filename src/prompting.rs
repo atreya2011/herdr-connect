@@ -8,12 +8,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::activity::{ACTIVITY_KIND, ActivityFrame};
 use crate::broker::{PermissionResponder, QuestionOutcome};
-use crate::herdr::{
-    STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Sent, terminal_keys, terminal_send,
-    terminal_turn,
-};
+use crate::herdr::{STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Sent};
+use crate::host::{Host, agents};
 use crate::question::Answer;
-use crate::{AgentSnapshot, Chat, OwnerMessage, list_agents};
+use crate::{AgentSnapshot, Chat, OwnerMessage};
 
 const PROMPT_ACCEPTED_REPLY: &str = "accepted: prompt submitted; Herdr state may be unconfirmed";
 const TYPING_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(8);
@@ -46,7 +44,8 @@ pub async fn handle_owner_message<C: Chat>(
             .await?;
         return Ok(());
     }
-    let agents = match tokio::task::spawn_blocking(list_agents).await {
+    let host = chat.host().clone();
+    let agents = match tokio::task::spawn_blocking(move || agents(&host)).await {
         Ok(Ok(agents)) => agents,
         Ok(Err(error)) => {
             let response = terminal_list_failure_reply(&error);
@@ -86,10 +85,11 @@ pub async fn handle_owner_message<C: Chat>(
         route.clone(),
         pane_id.clone(),
     ));
-    let prompt_pane = pane_id.clone();
-    let result = tokio::task::spawn_blocking(move || submit_owner_prompt(&prompt_pane, &content))
-        .await
-        .map_err(|error| format!("terminal.send task failed: {error}"))?;
+    let (host, prompt_pane) = (chat.host().clone(), pane_id.clone());
+    let result =
+        tokio::task::spawn_blocking(move || submit_owner_prompt(&host, &prompt_pane, &content))
+            .await
+            .map_err(|error| format!("terminal.send task failed: {error}"))?;
     match result {
         Ok(()) if C::PROMPT_ACTIVITY => {
             accepted_status(chat.as_ref(), &route, &message).await;
@@ -185,19 +185,20 @@ fn resolve_prompt_pane(agent: &AgentSnapshot) -> Result<String, String> {
     }
 }
 
-pub fn submit_owner_prompt(target: &str, text: &str) -> Result<(), String> {
+pub fn submit_owner_prompt(host: &impl Host, target: &str, text: &str) -> Result<(), String> {
     record_owner_prompt_submission(target, text);
-    let sent = terminal_send(target, text, false)
+    let sent = host
+        .send(target, text, false)
         .inspect_err(|_| forget_owner_prompt_submission(target, text))?;
     if !stall_recovery_applies(text, &sent) {
         return Ok(());
     }
-    terminal_keys(target, &["enter"])?;
-    if terminal_started(target, sent.turn, STALL_RECOVERY_POLL_BOUND)? {
+    host.keys(target, &["enter"])?;
+    if terminal_started(host, target, sent.turn, STALL_RECOVERY_POLL_BOUND)? {
         return Ok(());
     }
-    terminal_keys(target, &["ctrl+u"])?;
-    terminal_send(target, text, false).map(drop)
+    host.keys(target, &["ctrl+u"])?;
+    host.send(target, text, false).map(drop)
 }
 
 fn stall_recovery_applies(text: &str, sent: &Sent) -> bool {
@@ -256,10 +257,15 @@ pub fn take_owner_prompt_suppression(pane_id: &str, text: &str) -> bool {
     true
 }
 
-fn terminal_started(target: &str, turn: u64, bound: Duration) -> Result<bool, String> {
+fn terminal_started(
+    host: &impl Host,
+    target: &str,
+    turn: u64,
+    bound: Duration,
+) -> Result<bool, String> {
     let start = Instant::now();
     loop {
-        let (status, now) = terminal_turn(target)?;
+        let (status, now) = host.turn(target)?;
         if status.as_deref() == Some(STATUS_WORKING) || now > turn {
             return Ok(true);
         }
@@ -292,20 +298,21 @@ pub async fn maintain_typing_until_settled<C, F, Fut>(
 }
 
 async fn keep_typing_while_working<C: Chat>(chat: Arc<C>, route: C::Route, pane_id: String) {
+    let host = chat.host().clone();
     maintain_typing_until_settled(
         chat.as_ref(),
         &route,
         TYPING_KEEPALIVE_INTERVAL,
         move || {
-            let pane_id = pane_id.clone();
-            async move { pane_still_working(&pane_id).await }
+            let (host, pane_id) = (host.clone(), pane_id.clone());
+            async move { pane_still_working(host, &pane_id).await }
         },
     )
     .await;
 }
 
-async fn pane_still_working(pane_id: &str) -> Result<bool, String> {
-    let agents = tokio::task::spawn_blocking(list_agents)
+async fn pane_still_working(host: impl Host, pane_id: &str) -> Result<bool, String> {
+    let agents = tokio::task::spawn_blocking(move || agents(&host))
         .await
         .map_err(|error| format!("hc terminal.list task failed: {error}"))?
         .map_err(|error| format!("terminal.list failed: {error}"))?;
