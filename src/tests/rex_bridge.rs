@@ -439,7 +439,7 @@ async fn renames(
     tab: &Tab,
     label: &str,
 ) -> Result<(), String> {
-    let chat = Arc::clone(&live.connection.0);
+    let (client, token) = bot_client()?;
     let (space_label, tab_label) = (format!("{label}-space"), format!("{label}-moved"));
     let (space, tab_id, renamed_space, renamed_tab) = (
         tab.space.clone(),
@@ -456,15 +456,18 @@ async fn renames(
     let expected = slack_channel_name(&space_label, &tab.space, &tab_label, &tab.window)
         .map_err(String::from)?;
     live.pump("the channel follows the host rename", || async {
-        Ok(tab_channel(&chat, tab)
-            .await?
-            .and_then(|channel| channel.name)
+        Ok(client
+            .open_session(&token)
+            .conversations_info(&SlackApiConversationsInfoRequest::new(channel.clone()))
+            .await
+            .map_err(|error| error.to_string())?
+            .channel
+            .name
             .as_deref()
             == Some(expected.as_str()))
     })
     .await?;
     let owner_name = format!("{label}-owner-{}", std::process::id());
-    let (client, token) = bot_client()?;
     client
         .open_session(&token)
         .conversations_rename(&SlackApiConversationsRenameRequest::new(
