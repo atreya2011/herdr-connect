@@ -3422,7 +3422,7 @@ mod tests {
 
     #[cfg(unix)]
     fn keep_tab_label(tab_id: &str, label: &str) -> Result<(), String> {
-        if matching_tab(tab_id)?.label == label {
+        if listed_tab(tab_id)?.label == label {
             return Ok(());
         }
         herdr_connect_rs::tab_rename(tab_id, label)?;
@@ -3558,7 +3558,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn matching_tab(tab_id: &str) -> Result<herdr_connect_rs::HerdrTab, String> {
+    fn listed_tab(tab_id: &str) -> Result<herdr_connect_rs::HerdrTab, String> {
         tab_list_result()?
             .into_iter()
             .find(|candidate| candidate.tab_id == tab_id)
@@ -3566,10 +3566,10 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn named_tab(tab_id: &str) -> Result<herdr_connect_rs::HerdrTab, String> {
+    fn matching_tab(tab_id: &str) -> Result<herdr_connect_rs::HerdrTab, String> {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let tab = matching_tab(tab_id)?;
+            let tab = listed_tab(tab_id)?;
             if !herdr_connect_rs::is_numeric_label(&tab.label) {
                 return Ok(tab);
             }
@@ -7120,8 +7120,8 @@ mod tests {
             snapshot_for_pane(&second_tab.pane_id)?,
         ];
         let tabs = [
-            named_tab(&workspace.tab_id)?,
-            named_tab(&second_tab.tab_id)?,
+            matching_tab(&workspace.tab_id)?,
+            matching_tab(&second_tab.tab_id)?,
         ];
         let setup = discord_tuple(guild);
         sync_test_routes(setup.0.as_ref(), &agents, &tabs).await?;
