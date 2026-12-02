@@ -3184,15 +3184,30 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn listed_space(space_id: &str) -> Result<String, String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(workspace) = space_list_result()?
+                .into_iter()
+                .find(|workspace| workspace.space_id == space_id)
+            {
+                return Ok(workspace.label);
+            }
+            if Instant::now() > deadline {
+                return Err(format!("the hc layout never listed space {space_id}"));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    #[cfg(unix)]
     fn create_agent_tab(
         label: &str,
         space_id: &str,
         cwd: &str,
         argv: &Value,
     ) -> Result<Tab, String> {
-        if !space_list_result()?.iter().any(|workspace| {
-            workspace.space_id == space_id && workspace.label.starts_with("testrun-")
-        }) {
+        if !listed_space(space_id)?.starts_with("testrun-") {
             return Err("test tabs are created only in a testrun space".to_owned());
         }
         let created = hc_bridge::herdr_app(
