@@ -3422,7 +3422,11 @@ mod tests {
 
     #[cfg(unix)]
     fn keep_tab_label(tab_id: &str, label: &str) -> Result<(), String> {
-        if matching_tab(tab_id)?.label == label {
+        let listed = tab_list_result()?
+            .into_iter()
+            .find(|candidate| candidate.tab_id == tab_id)
+            .ok_or_else(|| format!("the hc layout has no tab {tab_id}"))?;
+        if listed.label == label {
             return Ok(());
         }
         herdr_connect_rs::tab_rename(tab_id, label)?;
