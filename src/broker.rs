@@ -355,7 +355,13 @@ impl<C: Chat> PermissionResponder<C> {
             if ignore_test_runs && route_is_test_run(&host, &agent.space_id, &agent.tab_id)? {
                 return Ok(None);
             }
-            route_topology(&host, &agents, &tabs, &agent.terminal_id).map(Some)
+            route_topology(
+                &crate::host::spaces(&host)?,
+                &agents,
+                &tabs,
+                &agent.terminal_id,
+            )
+            .map(Some)
         });
         let route = tokio::select! {
             result = route_task => result.ok().and_then(|result| match result {

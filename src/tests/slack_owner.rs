@@ -232,7 +232,7 @@ impl Owned {
             .map_err(String::from)?;
         let tab = matching_tab(&workspace.tab_id)?;
         let topology = route_topology(
-            &Hc,
+            &herdr_connect_rs::space_list_result()?,
             std::slice::from_ref(&snapshot),
             std::slice::from_ref(&tab),
             &snapshot.terminal_id,

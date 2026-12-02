@@ -29,7 +29,7 @@ pub struct TopologyRoute {
 }
 
 pub fn route_topology(
-    host: &impl crate::Host,
+    workspaces: &[HerdrSpace],
     agents: &[AgentSnapshot],
     tabs: &[HerdrTab],
     terminal_id: &str,
@@ -59,7 +59,6 @@ pub fn route_topology(
     if tab.space_id != space_id {
         return Err(format!("herdr topology error: tab {tab_id} space mismatch"));
     }
-    let workspaces = crate::host::spaces(host)?;
     let workspace = workspaces
         .iter()
         .find(|workspace| workspace.space_id == space_id)

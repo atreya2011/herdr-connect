@@ -323,7 +323,7 @@ async fn restart(chat: &Slack<Bridge>, channel: &SlackChannelId, tab: &Tab) -> R
         .await
         .map_err(|error| error.to_string())??;
     let (agents, _, tabs) = scope_topology(agents, &layout, ChatScope::TestRuns, false);
-    sync_startup_topology(restarted.as_ref(), &agents, &tabs).await;
+    sync_startup_topology(restarted.as_ref(), &agents, &layout.spaces, &tabs).await;
     let kept = tab_channel(chat, tab).await?;
     println!(
         "observed: after a restart sweep the channel is {:?}, archived {:?}",

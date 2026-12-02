@@ -7,7 +7,6 @@ mod real_slack {
     use std::error::Error;
     use std::time::Duration;
 
-    use herdr_connect_rs::Hc;
     use herdr_connect_rs::{
         AgentSnapshot, CarryOver, Chat, Closed, Inbound, Renamed, Slack, SlackArchive, SlackRoute,
         TopologyRoute, layout, route_topology, slack_channel_name, tab_close, tab_rename,
@@ -443,7 +442,12 @@ mod real_slack {
             cwd: None,
             session: None,
         };
-        let route = route_topology(&Hc, &[agent], &layout()?.tabs, &fixture.terminals[0])?;
+        let route = route_topology(
+            &herdr_connect_rs::space_list_result()?,
+            &[agent],
+            &layout()?.tabs,
+            &fixture.terminals[0],
+        )?;
         let live = || {
             let layout = layout()?;
             Ok((

@@ -398,6 +398,7 @@ fn update_activity_eligibility<C: Chat>(
 async fn maybe_sync_fresh_session_topology<C: Chat>(
     snapshot: &AgentSnapshot,
     agents: &[AgentSnapshot],
+    spaces: &[HerdrSpace],
     tabs: &[HerdrTab],
     discord: &ChatConnection<C>,
     state: &mut BridgeState<C>,
@@ -414,7 +415,7 @@ async fn maybe_sync_fresh_session_topology<C: Chat>(
     {
         return;
     }
-    let route = match route_topology(discord.0.host(), agents, tabs, &snapshot.terminal_id) {
+    let route = match route_topology(spaces, agents, tabs, &snapshot.terminal_id) {
         Ok(route) => route,
         Err(error) => {
             if state
@@ -451,7 +452,13 @@ async fn process_snapshot<C: Chat>(
         .accepts_herdr_route(&snapshot.space_id, &snapshot.tab_id)
         .await
     {
-        Ok(true) => process_scoped_snapshot(snapshot, agents, tabs, discord, state).await,
+        Ok(true) => match discord.0.host().layout() {
+            Ok(layout) => {
+                process_scoped_snapshot(snapshot, agents, &layout.spaces, tabs, discord, state)
+                    .await;
+            }
+            Err(error) => bridge_eprintln!("herdr snapshot layout error: {error}"),
+        },
         Ok(false) => {}
         Err(error) => bridge_eprintln!("herdr snapshot scope error: {error}"),
     }
@@ -460,6 +467,7 @@ async fn process_snapshot<C: Chat>(
 async fn process_scoped_snapshot<C: Chat>(
     snapshot: &AgentSnapshot,
     agents: &[AgentSnapshot],
+    spaces: &[HerdrSpace],
     tabs: &[HerdrTab],
     discord: &ChatConnection<C>,
     state: &mut BridgeState<C>,
@@ -474,8 +482,8 @@ async fn process_scoped_snapshot<C: Chat>(
         (snapshot.space_id.clone(), snapshot.tab_id.clone()),
     );
     maybe_establish_terminal_prompt_baseline(snapshot, state);
-    ensure_live_watch_started(discord, snapshot, agents, tabs, state).await;
-    maybe_sync_fresh_session_topology(snapshot, agents, tabs, discord, state).await;
+    ensure_live_watch_started(discord, snapshot, agents, spaces, tabs, state).await;
+    maybe_sync_fresh_session_topology(snapshot, agents, spaces, tabs, discord, state).await;
     if let Some(watch) = state.live_watches.get(&terminal)
         && let Err(error) = discord
             .0
@@ -523,6 +531,7 @@ async fn process_scoped_snapshot<C: Chat>(
             PostableTransitionContext {
                 snapshot,
                 agents,
+                spaces,
                 tabs,
                 discord,
                 terminal: &terminal,
@@ -550,6 +559,7 @@ fn remember_previous_status<C: Chat>(state: &mut BridgeState<C>, terminal: &str,
 struct PostableTransitionContext<'a, C: Chat> {
     snapshot: &'a AgentSnapshot,
     agents: &'a [AgentSnapshot],
+    spaces: &'a [HerdrSpace],
     tabs: &'a [HerdrTab],
     discord: &'a ChatConnection<C>,
     terminal: &'a str,
@@ -564,6 +574,7 @@ async fn deliver_postable_transition<C: Chat>(
     let PostableTransitionContext {
         snapshot,
         agents,
+        spaces,
         tabs,
         discord,
         terminal,
@@ -574,7 +585,7 @@ async fn deliver_postable_transition<C: Chat>(
         bridge_println!("{terminal}: no reported session, not mirrored");
         return;
     };
-    let route = match route_topology(discord.0.host(), agents, tabs, terminal) {
+    let route = match route_topology(spaces, agents, tabs, terminal) {
         Ok(route) => route,
         Err(error) => {
             bridge_eprintln!("{error}");
@@ -935,6 +946,7 @@ async fn ensure_live_watch_started<C: Chat>(
     discord: &ChatConnection<C>,
     snapshot: &AgentSnapshot,
     agents: &[AgentSnapshot],
+    spaces: &[HerdrSpace],
     tabs: &[HerdrTab],
     state: &mut BridgeState<C>,
 ) {
@@ -953,7 +965,7 @@ async fn ensure_live_watch_started<C: Chat>(
     else {
         return;
     };
-    let route = match route_topology(discord.0.host(), agents, tabs, &terminal) {
+    let route = match route_topology(spaces, agents, tabs, &terminal) {
         Ok(route) => route,
         Err(error) => {
             if state
@@ -1441,13 +1453,18 @@ fn capture_for_blocked_with_search_root(
     }
 }
 
-async fn sync_startup_topology<C: Chat>(chat: &C, agents: &[AgentSnapshot], tabs: &[HerdrTab]) {
+async fn sync_startup_topology<C: Chat>(
+    chat: &C,
+    agents: &[AgentSnapshot],
+    spaces: &[HerdrSpace],
+    tabs: &[HerdrTab],
+) {
     let mut synced_tabs = HashSet::new();
     let routes = agents
         .iter()
         .filter(|agent| agent.session.is_some())
         .filter(|agent| synced_tabs.insert(agent.tab_id.clone()))
-        .map(|agent| route_topology(chat.host(), agents, tabs, &agent.terminal_id))
+        .map(|agent| route_topology(spaces, agents, tabs, &agent.terminal_id))
         .collect();
     let host = chat.host().clone();
     chat.startup_sweep(routes, move || {
@@ -2069,10 +2086,9 @@ async fn spawn_startup_topology_sweep<C: Chat>(
                 bridge_eprintln!("herdr startup topology error: {error}");
             }
             let chat = discord.1.chat().clone();
-            let startup_task =
-                tokio::spawn(
-                    async move { sync_startup_topology(chat.as_ref(), &agents, &tabs).await },
-                );
+            let startup_task = tokio::spawn(async move {
+                sync_startup_topology(chat.as_ref(), &agents, &layout.spaces, &tabs).await;
+            });
             tokio::spawn(async move {
                 if let Err(error) = startup_task.await {
                     bridge_eprintln!("herdr startup topology task error: {error}");
@@ -2238,7 +2254,7 @@ async fn apply_herdr_snapshot<C: Chat>(
         expire_departed_card(discord, &terminal, card).await;
     }
     for snapshot in &agents {
-        process_scoped_snapshot(snapshot, &agents, &tabs, discord, state).await;
+        process_scoped_snapshot(snapshot, &agents, &layout.spaces, &tabs, discord, state).await;
     }
     Ok(())
 }
@@ -3765,7 +3781,7 @@ mod tests {
         let connection = discord_tuple(guild);
 
         own(&idle, tabs, &connection, &mut state).await;
-        let route = route_topology(&Hc, agents, tabs, &terminal)?;
+        let route = route_topology(&space_list_result()?, agents, tabs, &terminal)?;
         let topology_cache = Arc::new(tokio::sync::Mutex::new(None));
         let thread = sync_route(
             guild.client.as_ref(),
@@ -4017,7 +4033,8 @@ mod tests {
         let connection = discord_tuple(guild);
 
         own(&idle, tabs, &connection, &mut state).await;
-        let route = route_topology(&Hc, std::slice::from_ref(&idle), tabs, &terminal)?;
+        let spaces = space_list_result()?;
+        let route = route_topology(&spaces, std::slice::from_ref(&idle), tabs, &terminal)?;
         let topology_cache = Arc::new(tokio::sync::Mutex::new(None));
         let thread = sync_route(
             guild.client.as_ref(),
@@ -4619,7 +4636,8 @@ mod tests {
         let mut connection = discord_tuple(guild);
         own(&idle, tabs, &connection, &mut state).await;
 
-        let route = route_topology(&Hc, std::slice::from_ref(&idle), tabs, &terminal)?;
+        let spaces = space_list_result()?;
+        let route = route_topology(&spaces, std::slice::from_ref(&idle), tabs, &terminal)?;
         let topology_cache = Arc::new(tokio::sync::Mutex::new(None));
         let thread = sync_route(
             guild.client.as_ref(),
@@ -5185,7 +5203,7 @@ mod tests {
         let (tabs, agents) = (std::slice::from_ref(&matching), std::slice::from_ref(&idle));
 
         own(&idle, tabs, &connection, &mut state).await;
-        let route = route_topology(&Hc, agents, tabs, &terminal)?;
+        let route = route_topology(&space_list_result()?, agents, tabs, &terminal)?;
         let thread = sync_route(
             guild.client.as_ref(),
             guild.id,
@@ -5661,7 +5679,7 @@ mod tests {
         let (tabs, agents) = (std::slice::from_ref(&matching), std::slice::from_ref(&idle));
 
         own(&idle, tabs, &connection, &mut state).await;
-        let route = route_topology(&Hc, agents, tabs, &terminal)?;
+        let route = route_topology(&space_list_result()?, agents, tabs, &terminal)?;
         let thread = connection.0.sync_route(&route).await?;
         let mut sub = subscribe_herdr_events().await?;
 
@@ -5864,7 +5882,7 @@ mod tests {
         let tabs = std::slice::from_ref(&matching);
         let agents = std::slice::from_ref(&listed);
 
-        let route = route_topology(&Hc, agents, tabs, &listed.terminal_id)?;
+        let route = route_topology(&space_list_result()?, agents, tabs, &listed.terminal_id)?;
         let topic = format!("herdr workspace [{}]", route.space_id);
         if !channel_with_topic_is_absent(guild, &topic).await? {
             return Err("the workspace channel existed before the startup sync".to_owned());
@@ -5987,8 +6005,8 @@ mod tests {
         ];
         let agents = [agent_a.clone(), agent_b.clone()];
 
-        let route_a = route_topology(&Hc, &agents, &tabs, &agent_a.terminal_id)?;
-        let route_b = route_topology(&Hc, &agents, &tabs, &agent_b.terminal_id)?;
+        let route_a = route_topology(&space_list_result()?, &agents, &tabs, &agent_a.terminal_id)?;
+        let route_b = route_topology(&space_list_result()?, &agents, &tabs, &agent_b.terminal_id)?;
         let topic = format!("herdr workspace [{}]", route_a.space_id);
         if !channel_with_topic_is_absent(guild, &topic).await? {
             return Err("the workspace channel existed before the startup sync".to_owned());
@@ -6151,7 +6169,7 @@ mod tests {
         let matching = matching_tab(&tab.tab_id)?;
         let tabs = std::slice::from_ref(&matching);
         let agents = std::slice::from_ref(&listed);
-        let route = route_topology(&Hc, agents, tabs, &listed.terminal_id)?;
+        let route = route_topology(&space_list_result()?, agents, tabs, &listed.terminal_id)?;
 
         let shared_cache: herdr_connect_rs::TopologyCache = Arc::new(tokio::sync::Mutex::new(None));
         let connection = discord_tuple_with_cache(guild, Arc::clone(&shared_cache));
@@ -6263,7 +6281,7 @@ mod tests {
         let matching = matching_tab(&workspace.tab_id)?;
         let tabs = std::slice::from_ref(&matching);
         let agents = std::slice::from_ref(&listed);
-        let route = route_topology(&Hc, agents, tabs, &listed.terminal_id)?;
+        let route = route_topology(&space_list_result()?, agents, tabs, &listed.terminal_id)?;
         let topic = format!("herdr workspace [{}]", route.space_id);
         if !channel_with_topic_is_absent(guild, &topic).await? {
             return Err("the workspace channel existed before the stale fetch".to_owned());
@@ -6414,7 +6432,8 @@ mod tests {
         let mut synced = HashSet::new();
         for agent in agents.iter().filter(|agent| agent.session.is_some()) {
             if synced.insert(&agent.tab_id) {
-                let route = route_topology(&Hc, agents, tabs, &agent.terminal_id)?;
+                let route =
+                    route_topology(&space_list_result()?, agents, tabs, &agent.terminal_id)?;
                 chat.sync_route(&route).await?;
             }
         }
@@ -6462,7 +6481,7 @@ mod tests {
                 "startup sweep refused before deletion of non-testrun topology: {protected:?}"
             ));
         }
-        sync_startup_topology(chat, agents, tabs).await;
+        sync_startup_topology(chat, agents, &space_list_result()?, tabs).await;
         Ok(())
     }
 
@@ -6943,8 +6962,18 @@ mod tests {
         let production = production_topology(guild).await?;
         sync_test_routes(connection.1.chat().as_ref(), &agents, &tabs).await?;
         expect_production_topology_survives(guild, &production).await?;
-        let second_route = route_topology(&Hc, &agents, &tabs, &second_agent.terminal_id)?;
-        let root_route = route_topology(&Hc, &agents, &tabs, &root_agent.terminal_id)?;
+        let second_route = route_topology(
+            &space_list_result()?,
+            &agents,
+            &tabs,
+            &second_agent.terminal_id,
+        )?;
+        let root_route = route_topology(
+            &space_list_result()?,
+            &agents,
+            &tabs,
+            &root_agent.terminal_id,
+        )?;
         let topic = format!("herdr workspace [{}]", second_route.space_id);
         let channel = guild_channel_with_topic(guild, &topic).await?;
         let second_suffix = format!(" [{}]", second_route.tab_id);
@@ -7196,7 +7225,7 @@ mod tests {
         let production = production_topology(guild).await?;
         sync_test_routes(connection.1.chat().as_ref(), &agents, &tabs).await?;
         expect_production_topology_survives(guild, &production).await?;
-        let route = route_topology(&Hc, &agents, &tabs, &agent.terminal_id)?;
+        let route = route_topology(&space_list_result()?, &agents, &tabs, &agent.terminal_id)?;
         let topic = format!("herdr workspace [{}]", route.space_id);
         let channel = guild_channel_with_topic(guild, &topic).await?;
 
@@ -7548,7 +7577,7 @@ mod tests {
         let matching = matching_tab(&workspace.tab_id)?;
         let tabs = std::slice::from_ref(&matching);
         let agents = std::slice::from_ref(&listed);
-        let route = route_topology(&Hc, agents, tabs, &listed.terminal_id)?;
+        let route = route_topology(&space_list_result()?, agents, tabs, &listed.terminal_id)?;
 
         let connection = discord_tuple(guild);
         let production = production_topology(guild).await?;
@@ -7864,7 +7893,12 @@ mod tests {
         let idle = wait_for_status(&workspace.pane_id, &["idle"], Duration::from_secs(60)).await?;
         let matching = matching_tab(&workspace.tab_id)?;
         let tabs = std::slice::from_ref(&matching);
-        let route = route_topology(&Hc, std::slice::from_ref(&idle), tabs, &idle.terminal_id)?;
+        let route = route_topology(
+            &space_list_result()?,
+            std::slice::from_ref(&idle),
+            tabs,
+            &idle.terminal_id,
+        )?;
         process_snapshot(&idle, std::slice::from_ref(&idle), tabs, connection, state).await;
 
         let settled = drive_working_then_settled(workspace, tabs, connection, state).await?;
@@ -7995,8 +8029,18 @@ mod tests {
         checked_startup_topology(guild, connection.1.chat().as_ref(), &agents, &tabs).await?;
         expect_production_topology_survives(guild, &production).await?;
 
-        let no_session_route = route_topology(&Hc, &agents, &tabs, &no_session_agent.terminal_id)?;
-        let session_route = route_topology(&Hc, &agents, &tabs, &session_agent.terminal_id)?;
+        let no_session_route = route_topology(
+            &space_list_result()?,
+            &agents,
+            &tabs,
+            &no_session_agent.terminal_id,
+        )?;
+        let session_route = route_topology(
+            &space_list_result()?,
+            &agents,
+            &tabs,
+            &session_agent.terminal_id,
+        )?;
         let no_session_suffix = format!(" [{}]", no_session_route.tab_id);
         let session_suffix = format!(" [{}]", session_route.tab_id);
 
@@ -8166,8 +8210,12 @@ mod tests {
                         ));
                     }
 
-                    let route =
-                        route_topology(&Hc, std::slice::from_ref(&idle), tabs, &idle.terminal_id)?;
+                    let route = route_topology(
+                        &space_list_result()?,
+                        std::slice::from_ref(&idle),
+                        tabs,
+                        &idle.terminal_id,
+                    )?;
                     let topic = format!("herdr workspace [{}]", route.space_id);
                     if !channel_with_topic_is_absent(&guild, &topic).await? {
                         return Err(
@@ -8272,7 +8320,7 @@ mod tests {
         let silent_matching = matching_tab(&silent_workspace.tab_id)?;
         let silent_snapshot = snapshot_for_pane(&silent_workspace.pane_id)?;
         let silent_route = route_topology(
-            &Hc,
+            &space_list_result()?,
             std::slice::from_ref(&silent_snapshot),
             std::slice::from_ref(&silent_matching),
             &silent_snapshot.terminal_id,
@@ -8303,7 +8351,8 @@ mod tests {
         let claude_matching = matching_tab(&claude_workspace.tab_id)?;
         let claude_tabs = std::slice::from_ref(&claude_matching);
         let claude_agents = std::slice::from_ref(&with_session);
-        let claude_route = route_topology(&Hc, claude_agents, claude_tabs, &claude_terminal)?;
+        let spaces = space_list_result()?;
+        let claude_route = route_topology(&spaces, claude_agents, claude_tabs, &claude_terminal)?;
         let claude_topic = format!("herdr workspace [{}]", claude_route.space_id);
         let claude_suffix = format!(" [{}]", claude_route.tab_id);
 
