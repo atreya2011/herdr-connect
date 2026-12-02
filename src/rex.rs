@@ -13,7 +13,7 @@ use crate::herdr::{
 };
 
 const REX: &str = "rex";
-const TERMINAL: &str = "com.superlogical.terminal";
+const TOPOLOGY_SCRIPT: &str = include_str!("rex_topology.lua");
 const APP_CLAUDE: &str = "claude-code";
 const APP_CODEX: &str = "codex";
 const START_WAIT: Duration = Duration::from_secs(10);
@@ -75,43 +75,6 @@ fn block_call<T: for<'de> Deserialize<'de>>(
 }
 
 #[derive(Deserialize)]
-struct Sessions {
-    sessions: Vec<SessionEntry>,
-}
-
-#[derive(Deserialize)]
-struct SessionEntry {
-    session_id: String,
-    label: String,
-}
-
-#[derive(Deserialize)]
-struct SessionView {
-    #[serde(default)]
-    windows: Vec<Window>,
-}
-
-#[derive(Deserialize)]
-struct Window {
-    #[serde(rename = "window_id")]
-    id: String,
-    #[serde(default)]
-    label: String,
-    layers: Vec<Layer>,
-}
-
-#[derive(Deserialize)]
-struct Layer {
-    blocks: Vec<Block>,
-}
-
-#[derive(Deserialize)]
-struct Block {
-    block_id: String,
-    creator_name: String,
-}
-
-#[derive(Deserialize)]
 struct ProgramStatus {
     records: Vec<StatusRecord>,
 }
@@ -123,11 +86,6 @@ struct StatusRecord {
     state: String,
     #[serde(default)]
     app: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Process {
-    foreground: Option<Foreground>,
 }
 
 #[derive(Deserialize)]
@@ -158,10 +116,31 @@ struct Inspected {
     session_id: String,
 }
 
+#[derive(Deserialize)]
 struct Terminal {
+    #[serde(rename = "session_id")]
     session: String,
+    #[serde(rename = "window_id")]
     window: String,
+    #[serde(rename = "block_id")]
     block: String,
+    status: Option<StatusRecord>,
+    foreground: Option<Foreground>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Entry {
+    Session {
+        session_id: String,
+        label: String,
+    },
+    Window {
+        session_id: String,
+        window_id: String,
+        label: String,
+    },
+    Terminal(Terminal),
 }
 
 fn program_state(session: &str, block: &str) -> Result<Option<StatusRecord>, String> {
@@ -183,41 +162,46 @@ fn session_of(block: &str) -> Result<String, String> {
 }
 
 fn view() -> Result<(Layout, Vec<Terminal>), String> {
+    let output = run(&["do", "-e", TOPOLOGY_SCRIPT])?;
     let mut layout = Layout::default();
     let mut terminals = Vec::new();
-    for session in json::<Sessions>(&["ls", "--json"])?.sessions {
-        if session.label.trim().is_empty() {
-            return Err(format!("rex session {} has no label", session.session_id));
+    let mut window_index = 0;
+    for line in output
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let entry: Entry = serde_json::from_slice(line)
+            .map_err(|error| format!("rex topology script printed unexpected JSON: {error}"))?;
+        match entry {
+            Entry::Session { session_id, label } => {
+                if label.trim().is_empty() {
+                    return Err(format!("rex session {session_id} has no label"));
+                }
+                window_index = 0;
+                layout.spaces.push(HerdrSpace {
+                    space_id: session_id.into(),
+                    label,
+                });
+            }
+            Entry::Window {
+                session_id,
+                window_id,
+                label,
+            } => {
+                window_index += 1;
+                let label = label.trim();
+                layout.tabs.push(HerdrTab {
+                    tab_id: window_id.into(),
+                    space_id: session_id.into(),
+                    label: if label.is_empty() {
+                        window_index.to_string()
+                    } else {
+                        label.to_owned()
+                    },
+                });
+            }
+            Entry::Terminal(terminal) => terminals.push(terminal),
         }
-        let view: SessionView = json(&["session", "inspect", &session.session_id, "--json"])?;
-        for (index, window) in view.windows.into_iter().enumerate() {
-            let label = window.label.trim();
-            layout.tabs.push(HerdrTab {
-                tab_id: window.id.as_str().into(),
-                space_id: session.session_id.as_str().into(),
-                label: if label.is_empty() {
-                    (index + 1).to_string()
-                } else {
-                    label.to_owned()
-                },
-            });
-            terminals.extend(
-                window
-                    .layers
-                    .into_iter()
-                    .flat_map(|layer| layer.blocks)
-                    .filter(|block| block.creator_name == TERMINAL)
-                    .map(|block| Terminal {
-                        session: session.session_id.clone(),
-                        window: window.id.clone(),
-                        block: block.block_id,
-                    }),
-            );
-        }
-        layout.spaces.push(HerdrSpace {
-            space_id: session.session_id.into(),
-            label: session.label,
-        });
     }
     Ok((layout, terminals))
 }
@@ -261,7 +245,7 @@ fn claude_session(pid: u32) -> Result<Option<String>, String> {
 }
 
 fn agent(terminal: Terminal) -> Result<Option<AgentSnapshot>, String> {
-    let Some(record) = program_state(&terminal.session, &terminal.block)? else {
+    let Some(record) = terminal.status else {
         return Ok(None);
     };
     let vendor = match record.app.as_deref() {
@@ -269,8 +253,7 @@ fn agent(terminal: Terminal) -> Result<Option<AgentSnapshot>, String> {
         Some(APP_CODEX) => crate::VENDOR_CODEX,
         _ => return Ok(None),
     };
-    let process: Process = block_call(&terminal.session, &terminal.block, "process")?;
-    let (session, cwd) = match process.foreground {
+    let (session, cwd) = match terminal.foreground {
         Some(foreground) => (
             if vendor == crate::VENDOR_CLAUDE {
                 claude_session(foreground.pid)?
