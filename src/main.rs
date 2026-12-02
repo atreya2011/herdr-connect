@@ -902,21 +902,30 @@ fn initial_terminal_prompt_position(start: Follower, path: &Path) -> Result<Foll
 fn read_new_terminal_prompts(
     path: &Path,
     position: Follower,
-) -> Result<(Vec<String>, Follower), String> {
+) -> Result<(Vec<(String, Follower)>, Follower), String> {
     match position {
         Follower::Claude(offset) => {
             let (prompts, checkpoint) = read_claude_prompts_incremental(path, offset)?;
-            let prompts = prompts.into_iter().map(|(text, _)| text).collect();
+            let prompts = prompts
+                .into_iter()
+                .map(|(text, end)| (text, Follower::Claude(end)))
+                .collect();
             Ok((prompts, Follower::Claude(checkpoint)))
         }
         Follower::Codex(offset) => {
             let (prompts, checkpoint) = read_codex_prompts_incremental(path, offset)?;
-            let prompts = prompts.into_iter().map(|(text, _)| text).collect();
+            let prompts = prompts
+                .into_iter()
+                .map(|(text, end)| (text, Follower::Codex(end)))
+                .collect();
             Ok((prompts, Follower::Codex(checkpoint)))
         }
         Follower::Cursor(last_rowid) => {
             let (prompts, new_rowid) = read_cursor_prompts_incremental(path, last_rowid)?;
-            let prompts = prompts.into_iter().map(|(text, _)| text).collect();
+            let prompts = prompts
+                .into_iter()
+                .map(|(text, rowid)| (text, Follower::Cursor(rowid)))
+                .collect();
             Ok((prompts, Follower::Cursor(new_rowid)))
         }
     }
@@ -1128,54 +1137,92 @@ fn terminal_prompt_baseline_is_current(
         .is_some_and(|(existing_path, _, _)| existing_path == path)
 }
 
-async fn mirror_terminal_prompts<C: Chat>(
+const fn log_rank(position: Follower) -> i128 {
+    match position {
+        Follower::Claude(offset) | Follower::Codex(offset) => offset as i128,
+        Follower::Cursor(rowid) => rowid as i128,
+    }
+}
+
+enum LiveItem {
+    Prompt(String),
+    Reply(String),
+}
+
+fn report_live_error<C: Chat>(state: &mut BridgeState<C>, terminal: &str, error: &str) {
+    if state
+        .live_errors_reported
+        .insert((terminal.to_owned(), error.to_owned()))
+    {
+        bridge_eprintln!("live capture error for {terminal}: {error}");
+    }
+}
+
+async fn deliver_live_items<C: Chat>(
     connection: &ChatConnection<C>,
     terminal: &str,
     route: &TopologyRoute,
+    items: Vec<(Follower, LiveItem)>,
     state: &mut BridgeState<C>,
-) {
-    let Some((path, prompt_position, live_position)) =
-        state.terminal_prompt_positions.get(terminal).cloned()
-    else {
-        return;
-    };
-    let (prompts, new_position) = match read_new_terminal_prompts(&path, prompt_position) {
-        Ok(result) => result,
-        Err(error) => {
-            bridge_eprintln!("terminal prompt read error for {terminal}: {error}");
-            return;
-        }
-    };
-    state
-        .terminal_prompt_positions
-        .insert(terminal.to_owned(), (path, new_position, live_position));
-    if prompts.is_empty() {
-        return;
-    }
+) -> (Option<Follower>, Option<Follower>, bool) {
     let (_, responder, identity) = connection;
-    let (workspace_channel, thread) = match responder.chat().sync_route_with_parent(route).await {
-        Ok(channels) => channels,
-        Err(error) => {
-            bridge_eprintln!("terminal prompt route error for {terminal}: {error}");
-            return;
-        }
-    };
-    for text in prompts {
-        if take_owner_prompt_suppression(&route.pane_id, &text) {
-            continue;
-        }
-        if let Err(error) = mirror_one_terminal_prompt(
-            responder.chat().as_ref(),
-            &workspace_channel,
-            &thread,
-            identity,
-            &text,
-        )
-        .await
-        {
-            bridge_eprintln!("terminal prompt delivery error for {terminal}: {error}");
+    let chat = responder.chat();
+    let mut owner_routes = None;
+    let mut reply_route = None;
+    let mut prompt_done = None;
+    let mut reply_done = None;
+    let mut stopped = false;
+    for (position, item) in items {
+        match item {
+            LiveItem::Prompt(text) => {
+                if owner_routes.is_none() {
+                    owner_routes = Some(chat.sync_route_with_parent(route).await);
+                }
+                let delivered = match owner_routes.as_ref() {
+                    Some(Ok((parent, thread))) => {
+                        mirror_one_terminal_prompt(chat.as_ref(), parent, thread, identity, &text)
+                            .await
+                            .map_err(|error| format!("terminal prompt delivery error: {error}"))
+                    }
+                    Some(Err(error)) => Err(format!("terminal prompt route error: {error}")),
+                    None => Ok(()),
+                };
+                if let Err(error) = delivered {
+                    report_live_error(state, terminal, &error);
+                }
+                prompt_done = Some(position);
+            }
+            LiveItem::Reply(text) => {
+                if reply_route.is_none() {
+                    reply_route = Some(chat.sync_route(route).await);
+                }
+                let delivered = match reply_route.as_ref() {
+                    Some(Ok(channel)) => {
+                        let mut result = Ok(());
+                        for (part_index, part) in split_live_message(&text).into_iter().enumerate()
+                        {
+                            let nonce =
+                                live_message_nonce(terminal, log_rank(position), part_index);
+                            if let Err(error) = chat.post_live(channel, &part, &nonce).await {
+                                result = Err(format!("delivery error: {error}"));
+                                break;
+                            }
+                        }
+                        result
+                    }
+                    Some(Err(error)) => Err(format!("route error: {error}")),
+                    None => Ok(()),
+                };
+                if let Err(error) = delivered {
+                    report_live_error(state, terminal, &error);
+                    stopped = true;
+                    break;
+                }
+                reply_done = Some(position);
+            }
         }
     }
+    (prompt_done, reply_done, stopped)
 }
 
 async fn handle_live_event<C: Chat>(
@@ -1183,7 +1230,6 @@ async fn handle_live_event<C: Chat>(
     terminal: &str,
     state: &mut BridgeState<C>,
 ) {
-    let (_, responder, _) = connection;
     let Some(watch) = state.live_watches.get(terminal) else {
         return;
     };
@@ -1195,67 +1241,63 @@ async fn handle_live_event<C: Chat>(
     {
         return;
     }
-    mirror_terminal_prompts(connection, terminal, &route, state).await;
+    let prompt_state = state.terminal_prompt_positions.get(terminal).cloned();
+    let (prompts, prompt_checkpoint) = match &prompt_state {
+        Some((prompt_path, prompt_position, _)) => {
+            match read_new_terminal_prompts(prompt_path, *prompt_position) {
+                Ok((prompts, checkpoint)) => (prompts, Some(checkpoint)),
+                Err(error) => {
+                    report_live_error(
+                        state,
+                        terminal,
+                        &format!("terminal prompt read error: {error}"),
+                    );
+                    (Vec::new(), None)
+                }
+            }
+        }
+        None => (Vec::new(), None),
+    };
     let (texts, read_position) = match read_new_live_texts(&path, start_position) {
         Ok(result) => result,
         Err(error) => {
-            if state
-                .live_errors_reported
-                .insert((terminal.to_owned(), error.clone()))
-            {
-                bridge_eprintln!("live capture read error for {terminal}: {error}");
-            }
+            report_live_error(state, terminal, &format!("read error: {error}"));
             return;
         }
     };
-    let channel = match responder.chat().sync_route(&route).await {
-        Ok(channel) => channel,
-        Err(error) => {
-            if state
-                .live_errors_reported
-                .insert((terminal.to_owned(), error.to_string()))
-            {
-                bridge_eprintln!("live capture route error for {terminal}: {error}");
-            }
-            return;
-        }
-    };
-    let mut delivered_position = start_position;
-    let mut all_delivered = true;
-    for (text, position) in texts {
-        let mut posted_all = true;
-        let nonce_position = match position {
-            Follower::Claude(offset) | Follower::Codex(offset) => i128::from(offset),
-            Follower::Cursor(rowid) => i128::from(rowid),
-        };
-        for (part_index, part) in split_live_message(&text).into_iter().enumerate() {
-            let nonce = live_message_nonce(terminal, nonce_position, part_index);
-            if let Err(error) = responder.chat().post_live(&channel, &part, &nonce).await {
-                let error = error.to_string();
-                if state
-                    .live_errors_reported
-                    .insert((terminal.to_owned(), error.clone()))
-                {
-                    bridge_eprintln!("live capture delivery error for {terminal}: {error}");
-                }
-                posted_all = false;
-                break;
-            }
-        }
-        if !posted_all {
-            all_delivered = false;
-            break;
-        }
-        delivered_position = position;
-    }
-    if all_delivered {
-        delivered_position = read_position;
+    let mut items: Vec<(Follower, LiveItem)> = prompts
+        .into_iter()
+        .filter(|(text, _)| !take_owner_prompt_suppression(&route.pane_id, text))
+        .map(|(text, position)| (position, LiveItem::Prompt(text)))
+        .chain(
+            texts
+                .into_iter()
+                .map(|(text, position)| (position, LiveItem::Reply(text))),
+        )
+        .collect();
+    items.sort_by_key(|(position, _)| log_rank(*position));
+    let (prompt_done, reply_done, stopped) =
+        deliver_live_items(connection, terminal, &route, items, state).await;
+    let (prompt_position, live_position) = if stopped {
+        (
+            prompt_done.or_else(|| prompt_state.as_ref().map(|(_, position, _)| *position)),
+            reply_done.unwrap_or(start_position),
+        )
+    } else {
         state
             .live_errors_reported
             .retain(|(reported_terminal, _)| reported_terminal != terminal);
+        (prompt_checkpoint, read_position)
+    };
+    if let (Some((prompt_path, _, initial)), Some(prompt_position)) =
+        (prompt_state, prompt_position)
+    {
+        state
+            .terminal_prompt_positions
+            .insert(terminal.to_owned(), (prompt_path, prompt_position, initial));
     }
     if let Some(watch) = state.live_watches.get_mut(terminal) {
-        watch.follower = delivered_position;
+        watch.follower = live_position;
     }
 }
 
@@ -4404,7 +4446,9 @@ mod tests {
             let path = resolve_session_path(Path::new(&home), &snapshot, session)
                 .map_err(|error| error.to_string())?;
             let (prompts, _) = read_new_terminal_prompts(&path, Follower::Codex(0))?;
-            let logged = prompts.iter().any(|prompt| prompt.trim() == queued_prompt);
+            let logged = prompts
+                .iter()
+                .any(|(prompt, _)| prompt.trim() == queued_prompt);
             if logged != submitted {
                 return Err(format!(
                     "working Codex prompt submitted={submitted}, native prompt logged={logged}"

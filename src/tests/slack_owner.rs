@@ -1252,7 +1252,7 @@ impl Driver {
         let path = resolve_session_path(Path::new(&home), &self.snapshot, session)
             .map_err(|error| error.to_string())?;
         let (prompts, _) = read_new_terminal_prompts(&path, Follower::Claude(0))?;
-        if !prompts.iter().any(|prompt| prompt == decoded) {
+        if !prompts.iter().any(|(prompt, _)| prompt == decoded) {
             return Err(
                 "native Claude transcript does not contain the decoded owner prompt".into(),
             );
