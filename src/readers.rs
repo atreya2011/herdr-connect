@@ -87,7 +87,7 @@ fn positioned_complete_lines(text: &str, start_offset: u64) -> Vec<PositionedLin
 fn extract_tolerant(
     lines: &[PositionedLine<'_>],
     start_offset: u64,
-    extract: impl Fn(&Value) -> Vec<String>,
+    mut extract: impl FnMut(&Value) -> Vec<String>,
 ) -> (Vec<(String, u64)>, u64) {
     let mut texts = Vec::new();
     let mut new_offset = start_offset;
@@ -227,34 +227,36 @@ fn unwrap_claude_pastes(text: &str) -> String {
     unwrapped
 }
 
-const QUEUED_PROMPT_LOOKBACK: u64 = 1 << 20;
+const PROMPT_LOOKBACK: u64 = 1 << 20;
 
-fn queued_prompt_keys<'a>(
-    lines: impl Iterator<Item = &'a str>,
-    keys: &mut std::collections::HashSet<(String, String)>,
-) {
-    for line in lines.filter(|line| line.contains("\"queued_command\"")) {
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if let (Some(Value::String(prompt)), Some(parent)) = (
-            owner_queued_claude_prompt(&record),
-            record.get("parentUuid").and_then(Value::as_str),
-        ) {
-            keys.insert((parent.to_owned(), prompt.clone()));
-        }
-    }
+fn owner_claude_user_content(record: &Value) -> Option<&Value> {
+    (is_qualifying_claude_user_record(record)
+        && record.get(COMPACT_SUMMARY_KEY) != Some(&Value::Bool(true))
+        && (record.get("origin").is_none()
+            || record.pointer("/origin/kind").and_then(Value::as_str) == Some("human")))
+    .then(|| record.get(MESSAGE_KEY)?.get(CONTENT_KEY))
+    .flatten()
 }
 
-fn queued_prompts_before(
+fn owner_claude_prompt(record: &Value) -> Option<&Value> {
+    owner_claude_user_content(record).or_else(|| owner_queued_claude_prompt(record))
+}
+
+fn submission_key(record: &Value, prompt: &Value) -> Option<(String, String)> {
+    Some((
+        record.get("parentUuid")?.as_str()?.to_owned(),
+        prompt.as_str()?.to_owned(),
+    ))
+}
+
+fn submissions_before(
     path: &Path,
     offset: u64,
 ) -> Result<std::collections::HashSet<(String, String)>, String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut keys = std::collections::HashSet::new();
-    let start = offset.saturating_sub(QUEUED_PROMPT_LOOKBACK);
+    let start = offset.saturating_sub(PROMPT_LOOKBACK);
     if start == offset {
-        return Ok(keys);
+        return Ok(std::collections::HashSet::new());
     }
     let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     file.seek(SeekFrom::Start(start))
@@ -264,12 +266,12 @@ fn queued_prompts_before(
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
     let text = String::from_utf8_lossy(&bytes);
-    let mut lines = text.split('\n');
-    if start > 0 {
-        lines.next();
-    }
-    queued_prompt_keys(lines, &mut keys);
-    Ok(keys)
+    Ok(text
+        .split('\n')
+        .skip(usize::from(start > 0))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|record| submission_key(&record, owner_claude_prompt(&record)?))
+        .collect())
 }
 
 pub fn read_claude_prompts_incremental(
@@ -279,30 +281,14 @@ pub fn read_claude_prompts_incremental(
     let (bytes, complete_len) = read_new_bytes(path, offset)?;
     let text = std::str::from_utf8(&bytes[..complete_len]).map_err(|error| error.to_string())?;
     let lines = positioned_complete_lines(text, offset);
-    let mut queued = queued_prompts_before(path, offset)?;
-    queued_prompt_keys(lines.iter().map(|line| line.text), &mut queued);
+    let mut submitted = submissions_before(path, offset)?;
     Ok(extract_tolerant(&lines, offset, |record| {
-        let content = if is_qualifying_claude_user_record(record)
-            && record.get(COMPACT_SUMMARY_KEY) != Some(&Value::Bool(true))
-            && (record.get("origin").is_none()
-                || record.pointer("/origin/kind").and_then(Value::as_str) == Some("human"))
-        {
-            let content = record
-                .get(MESSAGE_KEY)
-                .and_then(|message| message.get(CONTENT_KEY));
-            let already_queued = match (content, record.get("parentUuid")) {
-                (Some(Value::String(text)), Some(Value::String(parent))) => {
-                    queued.contains(&(parent.clone(), text.clone()))
-                }
-                _ => false,
-            };
-            if already_queued { None } else { content }
-        } else {
-            owner_queued_claude_prompt(record)
-        };
-        let Some(content) = content else {
+        let Some(content) = owner_claude_prompt(record) else {
             return Vec::new();
         };
+        if submission_key(record, content).is_some_and(|key| !submitted.insert(key)) {
+            return Vec::new();
+        }
         let texts: Vec<String> = match content {
             Value::String(text) if !text.is_empty() => vec![text.clone()],
             Value::Array(parts) => parts
@@ -808,34 +794,41 @@ mod tests {
     }
 
     #[test]
-    fn claude_prompt_logged_as_queued_and_then_typed_is_read_once_across_reads() {
-        let prompt = "So I want you to be completely autonomous. You get that?";
+    fn claude_prompt_logged_twice_from_the_same_parent_is_read_once_across_reads() {
+        let prompt = "why are you checking nonsense and not fixing the problem";
+        let parent = "3aef66c7-b6a2-4278-8581-2d4f97c0ef9c";
         let queued = serde_json::json!({
-            "parentUuid": "077a6a42-3216-43c8-beb1-7797566272a5",
+            "parentUuid": parent,
             "type": "attachment",
             "attachment": {"type": "queued_command", "prompt": prompt, "commandMode": "prompt",
                 "origin": {"kind": "human"}, "humanTurn": true},
         });
         let typed = serde_json::json!({
-            "parentUuid": "077a6a42-3216-43c8-beb1-7797566272a5",
+            "parentUuid": parent,
             "type": "user", "promptSource": "typed", "origin": {"kind": "human"},
             "message": {"role": "user", "content": prompt},
         });
-        let path = std::env::temp_dir().join(format!(
-            "herdr-connect-claude-queued-then-typed-{}.jsonl",
-            std::process::id()
-        ));
-        let first = format!("{queued}\n");
-        let text = format!("{first}{typed}\n");
-        std::fs::write(&path, &text).expect("write log");
-        let whole = read_claude_prompts_incremental(&path, 0);
-        let second_read = read_claude_prompts_incremental(&path, first.len() as u64);
-        std::fs::remove_file(&path).expect("remove log");
-        let (prompts, _) = whole.expect("read whole log");
-        assert_eq!(prompts, vec![(prompt.to_owned(), first.len() as u64)]);
-        let (prompts, checkpoint) = second_read.expect("read after the queued record");
-        assert_eq!(prompts, Vec::new());
-        assert_eq!(checkpoint, text.len() as u64);
+        for (name, first) in [("queued then typed", &queued), ("typed then typed", &typed)] {
+            let path = std::env::temp_dir().join(format!(
+                "herdr-connect-claude-logged-twice-{}.jsonl",
+                std::process::id()
+            ));
+            let first = format!("{first}\n");
+            let text = format!("{first}{typed}\n");
+            std::fs::write(&path, &text).expect("write log");
+            let whole = read_claude_prompts_incremental(&path, 0);
+            let second_read = read_claude_prompts_incremental(&path, first.len() as u64);
+            std::fs::remove_file(&path).expect("remove log");
+            let (prompts, _) = whole.expect("read whole log");
+            assert_eq!(
+                prompts,
+                vec![(prompt.to_owned(), first.len() as u64)],
+                "{name}"
+            );
+            let (prompts, checkpoint) = second_read.expect("read after the first record");
+            assert_eq!(prompts, Vec::new(), "{name}");
+            assert_eq!(checkpoint, text.len() as u64, "{name}");
+        }
     }
 
     #[test]
