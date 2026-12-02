@@ -3559,10 +3559,21 @@ mod tests {
 
     #[cfg(unix)]
     fn matching_tab(tab_id: &str) -> Result<herdr_connect_rs::HerdrTab, String> {
-        tab_list_result()?
-            .into_iter()
-            .find(|candidate| candidate.tab_id == tab_id)
-            .ok_or_else(|| format!("the hc layout has no tab {tab_id}"))
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let found = tab_list_result()?
+                .into_iter()
+                .find(|candidate| candidate.tab_id == tab_id);
+            match found {
+                Some(tab) if !herdr_connect_rs::is_numeric_label(&tab.label) => return Ok(tab),
+                _ if Instant::now() > deadline => {
+                    return Err(format!(
+                        "the hc layout never showed tab {tab_id} with its name"
+                    ));
+                }
+                _ => std::thread::sleep(Duration::from_millis(250)),
+            }
+        }
     }
 
     #[cfg(unix)]
