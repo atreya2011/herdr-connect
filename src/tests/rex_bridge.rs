@@ -317,6 +317,52 @@ async fn mirror_and_prompt(
     Ok(channel.id)
 }
 
+fn timestamps(messages: &[(String, String)], needle: &str) -> Result<Vec<f64>, String> {
+    messages
+        .iter()
+        .filter(|(_, json)| json.to_lowercase().contains(needle))
+        .map(|(ts, _)| {
+            ts.parse::<f64>()
+                .map_err(|error| format!("ts {ts}: {error}"))
+        })
+        .collect()
+}
+
+async fn terminal_prompt(
+    live: &mut Driver,
+    channel: &SlackChannelId,
+    tab: &Tab,
+) -> Result<(), String> {
+    let chat = Arc::clone(&live.connection.0);
+    live.pump("the agent idle before the terminal prompt", || async {
+        Ok(matches!(
+            agent_status(&tab.terminal)?.as_deref(),
+            Some("idle" | "done")
+        ))
+    })
+    .await?;
+    let reply = format!("bravo{}", std::process::id());
+    let prompt = format!("reply with exactly the single word {reply} and nothing else.");
+    rex(&["send", "-s", &tab.space, "-b", &tab.terminal, "--", &prompt])?;
+    rex(&["send-key", "-s", &tab.space, "-b", &tab.terminal, "enter"])?;
+    let quoted = format!("\"{reply}\"");
+    live.pump("the terminal prompt and its reply in Slack", || async {
+        let listed = messages(&chat, channel).await?;
+        Ok(!timestamps(&listed, &prompt)?.is_empty() && !timestamps(&listed, &quoted)?.is_empty())
+    })
+    .await?;
+    let listed = messages(&chat, channel).await?;
+    let prompts = timestamps(&listed, &prompt)?;
+    let replies = timestamps(&listed, &quoted)?;
+    println!("observed: terminal prompt at {prompts:?}, reply at {replies:?}");
+    match (prompts.as_slice(), replies.as_slice()) {
+        ([asked], [answered]) if asked < answered => Ok(()),
+        _ => Err(format!(
+            "expected the terminal prompt once before one reply, got prompts {prompts:?} and replies {replies:?}"
+        )),
+    }
+}
+
 async fn restart(chat: &Slack<Bridge>, channel: &SlackChannelId, tab: &Tab) -> Result<(), String> {
     let restarted = live_chat().await?;
     let (agents, layout) = tokio::task::spawn_blocking(|| bridge().topology())
@@ -547,6 +593,7 @@ async fn exercise(
     );
     let result = async {
         let channel = mirror_and_prompt(&mut live, &tab, label).await?;
+        terminal_prompt(&mut live, &channel, &tab).await?;
         restart(chat, &channel, &tab).await?;
         permission(&mut live, &channel, cwd).await?;
         question(&mut live, &channel, &tab).await?;
