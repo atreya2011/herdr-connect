@@ -187,11 +187,10 @@ async fn handle_blocked_card<C: Chat>(context: BlockedCardContext<'_, C>) {
         .then(|| responder.chat().host().read_screen(&route.pane_id).ok())
         .flatten();
     let question = shown_question(
-        responder.chat().host(),
-        snapshot,
-        session,
         detection.as_deref(),
         state_change_seq.is_some(),
+        || responder.chat().host().read_screen(&snapshot.terminal_id),
+        || pending_questions(snapshot, session),
     )
     .await;
     if question.is_none() && state_change_seq.is_none() {
@@ -256,11 +255,10 @@ const PENDING_QUESTION_WAIT: Duration = Duration::from_secs(3);
 const PENDING_QUESTION_POLL: Duration = Duration::from_millis(500);
 
 async fn shown_question(
-    host: &impl Host,
-    snapshot: &AgentSnapshot,
-    session: &AgentSession,
     detection: Option<&str>,
     wait_for_pending: bool,
+    read_screen: impl Fn() -> Result<String, String>,
+    pending_questions: impl Fn() -> Result<Vec<Question>, String>,
 ) -> Option<(Vec<Question>, usize)> {
     let mut detection = detection?.to_owned();
     let question_dialog = |text: &str| {
@@ -268,24 +266,26 @@ async fn shown_question(
     };
     let deadline = tokio::time::Instant::now() + PENDING_QUESTION_WAIT;
     let mut last_error = None;
-    while question_dialog(&detection) {
-        match pending_questions(snapshot, session) {
-            Ok(questions) => {
-                last_error = None;
-                if let Some(index) = questions
-                    .iter()
-                    .position(|question| dialog_shows_question(&detection, question))
-                {
-                    return Some((questions, index));
+    loop {
+        if question_dialog(&detection) {
+            match pending_questions() {
+                Ok(questions) => {
+                    last_error = None;
+                    if let Some(index) = questions
+                        .iter()
+                        .position(|question| dialog_shows_question(&detection, question))
+                    {
+                        return Some((questions, index));
+                    }
                 }
+                Err(error) => last_error = Some(error),
             }
-            Err(error) => last_error = Some(error),
         }
         if !wait_for_pending || tokio::time::Instant::now() >= deadline {
             break;
         }
         tokio::time::sleep(PENDING_QUESTION_POLL).await;
-        match host.read_screen(&snapshot.terminal_id) {
+        match read_screen() {
             Ok(current) => detection = current,
             Err(error) => {
                 last_error = Some(error);
@@ -2426,6 +2426,39 @@ mod tests {
         read_claude_incremental, read_codex_incremental, space_list_result, submit_owner_prompt,
         subscribe_herdr_events, sync_route, tab_list_result, transition_card_nonce,
     };
+
+    #[tokio::test]
+    async fn question_dialog_drawn_after_the_blocked_status_still_yields_its_card() {
+        let question = herdr_connect_rs::Question {
+            question: "Which color?".to_owned(),
+            header: "Color".to_owned(),
+            options: ["Red", "Blue"]
+                .map(|label| herdr_connect_rs::QuestionOption {
+                    label: label.to_owned(),
+                    description: format!("Pick {label}"),
+                })
+                .to_vec(),
+            multi_select: false,
+        };
+        let rule = "─".repeat(40);
+        let before = format!("❯ ask me a color\n{rule}\n  ⏵⏵ auto mode on\n");
+        let dialog = format!(
+            "❯ ask me a color\n{rule}\n ☐ Color\n\n│ Which color?\n\n❯ 1. Red\n     Pick Red\n  2. Blue\n     Pick Blue\n  3. Type something.\n{rule}\n  4. Chat about this\n"
+        );
+        let reads = std::cell::Cell::new(0);
+        let shown = super::shown_question(
+            Some(&before),
+            true,
+            || {
+                reads.set(reads.get() + 1);
+                Ok(dialog.clone())
+            },
+            || Ok(vec![question.clone()]),
+        )
+        .await;
+        assert_eq!(shown, Some((vec![question], 0)));
+        assert_eq!(reads.get(), 1);
+    }
 
     #[test]
     #[serial]
