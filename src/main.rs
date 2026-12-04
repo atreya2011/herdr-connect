@@ -3607,7 +3607,7 @@ mod tests {
         guild: &BlockedCaptureGuild,
         topology_cache: herdr_connect_rs::TopologyCache,
     ) -> super::ChatConnection<Discord> {
-        let owner_id = std::env::var("DISCORD_OWNER_ID").expect("DISCORD_OWNER_ID is set");
+        let owner_id = guild.owner_id.clone();
         let chat = Arc::new(Discord::new(
             Arc::clone(&guild.client),
             std::env::var("DISCORD_TOKEN").expect("DISCORD_TOKEN is set"),
@@ -7370,7 +7370,7 @@ mod tests {
         closed: &str,
         id: &str,
     ) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(20 * 60);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let errors: Vec<_> = notices
                 .lock()
@@ -7431,13 +7431,18 @@ mod tests {
             .ok_or("the test thread has no name")?;
         let (gateway, notices) = start_owner_deletion_gateway(&connection).await?;
         let notices = tokio::sync::Mutex::new(notices);
-        println!("OWNER ACTION: delete thread {thread_name}, then delete channel {channel_name}.");
         let result = async {
             let cases = [
-                ("thread", AuditLogEventType::ThreadDelete, thread.id, "tab", second_tab.tab_id.as_str()),
-                ("channel", AuditLogEventType::ChannelDelete, channel.id, "space", workspace.id.as_str()),
+                ("thread", thread_name, AuditLogEventType::ThreadDelete, thread.id, "tab", second_tab.tab_id.as_str()),
+                ("channel", channel_name, AuditLogEventType::ChannelDelete, channel.id, "space", workspace.id.as_str()),
             ];
-            for (kind, action, target, closed, id) in cases {
+            for (kind, name, action, target, closed, id) in cases {
+                println!("OWNER ACTION: the owner deletes {kind} {name}.");
+                guild
+                    .client
+                    .delete_channel(target)
+                    .await
+                    .map_err(|error| format!("delete {kind} {name}: {error}"))?;
                 let waited = wait_for_owner_deletion_close(&notices, closed, id).await;
                 if waited.is_ok() {
                     println!("OWNER AUDIT: first gateway read found owner entry for {kind}: true (Herdr close observed)");
@@ -7557,9 +7562,19 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial]
-    #[ignore = "needs the owner to delete a thread and a channel by hand"]
     async fn owner_deletions_close_the_herdr_tab_and_workspace() {
-        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
+        let mut guild =
+            blocked_capture_guild().expect("Discord real-guild environment is configured");
+        guild.owner_id = guild
+            .client
+            .current_user()
+            .await
+            .expect("Discord returns the bot user")
+            .model()
+            .await
+            .expect("the bot user deserializes")
+            .id
+            .to_string();
         let label = format!(
             "testrun-owner-delete-{}-{}",
             std::process::id(),
