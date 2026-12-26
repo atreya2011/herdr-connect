@@ -211,19 +211,16 @@ mod tests {
     #[test]
     fn registry_state_machine_rejects_invalid_taps() {
         let now = Instant::now();
-        let cases = [("wrong channel", 8_u64, ResolveError::WrongChannel)];
-        for (_, channel, expected) in cases {
-            let registry = InteractionRegistry::default();
-            let issued = registry.issue_with_token(
-                "token".to_owned(),
-                request(7, "session"),
-                now + Duration::from_secs(30),
-            );
-            assert_eq!(
-                registry.resolve(&issued.token, &channel, Decision::allow(), now,),
-                Err(expected)
-            );
-        }
+        let registry = InteractionRegistry::default();
+        let issued = registry.issue_with_token(
+            "token".to_owned(),
+            request(7, "session"),
+            now + Duration::from_secs(30),
+        );
+        assert_eq!(
+            registry.resolve(&issued.token, &8, Decision::allow(), now),
+            Err(ResolveError::WrongChannel)
+        );
     }
     #[test]
     fn pending_lookup_is_scoped_to_the_vendor_session() {

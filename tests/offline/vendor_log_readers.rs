@@ -43,30 +43,27 @@ fn unreadable_cursor_row_fails_the_read() {
 
 #[test]
 fn missing_cursor_store_is_not_created() {
-    let cases = [("cursor", "vendor-log")];
-    for (agent, suffix) in cases {
-        let path = std::env::temp_dir().join(format!(
-            "herdr-connect-rs-missing-cursor-store-{}-{suffix}.db",
-            std::process::id(),
-        ));
-        let _ = fs::remove_file(&path);
+    let path = std::env::temp_dir().join(format!(
+        "herdr-connect-rs-missing-cursor-store-{}.db",
+        std::process::id(),
+    ));
+    let _ = fs::remove_file(&path);
 
-        let result = read_agent_log(
-            &AgentSession {
-                agent: agent.into(),
-                value: "session".into(),
-            },
-            &path,
-        );
-        let created = path.exists();
-        let _ = fs::remove_file(&path);
+    let result = read_agent_log(
+        &AgentSession {
+            agent: "cursor".into(),
+            value: "session".into(),
+        },
+        &path,
+    );
+    let created = path.exists();
+    let _ = fs::remove_file(&path);
 
-        let error = result.expect_err("a missing store should fail");
-        assert!(
-            error.contains(path.to_str().expect("utf-8 temp path"))
-                && error.contains("unable to open database file"),
-            "{agent}: the error must name the store and the SQLite failure, got {error:?}"
-        );
-        assert!(!created, "{agent} missing store should not be created");
-    }
+    let error = result.expect_err("a missing store should fail");
+    assert!(
+        error.contains(path.to_str().expect("utf-8 temp path"))
+            && error.contains("unable to open database file"),
+        "the error must name the store and the SQLite failure, got {error:?}"
+    );
+    assert!(!created, "missing store should not be created");
 }

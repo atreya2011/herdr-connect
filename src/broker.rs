@@ -989,20 +989,13 @@ mod tests {
     #[test]
     fn mismatched_session_or_prompt_is_rejected() {
         let request = interaction();
-        let mut response = BrokerResponse {
-            session_id: request.session_id.clone(),
-            prompt_id: request.prompt_id.clone(),
-            decision: crate::permission::Decision::allow(),
-        };
         for (session_id, prompt_id) in [("other", "prompt"), ("session", "other")] {
-            response.session_id = session_id.to_owned();
-            response.prompt_id = prompt_id.to_owned();
-            assert!(correlate_decision(&request, response).is_err());
-            response = BrokerResponse {
-                session_id: request.session_id.clone(),
-                prompt_id: request.prompt_id.clone(),
-                decision: crate::permission::Decision::allow(),
+            let response = BrokerResponse {
+                session_id: session_id.to_owned(),
+                prompt_id: prompt_id.to_owned(),
+                decision: Decision::allow(),
             };
+            assert!(correlate_decision(&request, response).is_err());
         }
     }
 
