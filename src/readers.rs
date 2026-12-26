@@ -281,12 +281,17 @@ pub fn read_claude_prompts_incremental(
     let (bytes, complete_len) = read_new_bytes(path, offset)?;
     let text = std::str::from_utf8(&bytes[..complete_len]).map_err(|error| error.to_string())?;
     let lines = positioned_complete_lines(text, offset);
-    let mut submitted = submissions_before(path, offset)?;
-    Ok(extract_tolerant(&lines, offset, |record| {
+    let mut submitted = None;
+    let extracted = extract_tolerant(&lines, offset, |record| {
         let Some(content) = owner_claude_prompt(record) else {
             return Vec::new();
         };
-        if submission_key(record, content).is_some_and(|key| !submitted.insert(key)) {
+        if let Some(key) = submission_key(record, content)
+            && !submitted
+                .get_or_insert_with(|| submissions_before(path, offset))
+                .as_mut()
+                .is_ok_and(|seen| seen.insert(key))
+        {
             return Vec::new();
         }
         let texts: Vec<String> = match content {
@@ -308,7 +313,9 @@ pub fn read_claude_prompts_incremental(
             .filter(|text| is_owner_typed_claude_text(text))
             .map(|text| unwrap_claude_pastes(&text))
             .collect()
-    }))
+    });
+    submitted.transpose()?;
+    Ok(extracted)
 }
 
 const INJECTED_CODEX_TEXT_PREFIXES: &[&str] = &[
@@ -808,6 +815,16 @@ mod tests {
             "type": "user", "promptSource": "typed", "origin": {"kind": "human"},
             "message": {"role": "user", "content": prompt},
         });
+        let reply = serde_json::json!({
+            "parentUuid": parent,
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Fixing it."}]},
+        });
+        let next = serde_json::json!({
+            "parentUuid": "b1f0c1de-5d0e-4c39-9f43-0c6a2f7d9e11",
+            "type": "user", "promptSource": "typed", "origin": {"kind": "human"},
+            "message": {"role": "user", "content": prompt},
+        });
         for (name, first) in [("queued then typed", &queued), ("typed then typed", &typed)] {
             let path = std::env::temp_dir().join(format!(
                 "herdr-connect-claude-logged-twice-{}.jsonl",
@@ -818,6 +835,9 @@ mod tests {
             std::fs::write(&path, &text).expect("write log");
             let whole = read_claude_prompts_incremental(&path, 0);
             let second_read = read_claude_prompts_incremental(&path, first.len() as u64);
+            let grown = format!("{text}{reply}\n{typed}\n{next}\n");
+            std::fs::write(&path, &grown).expect("grow log");
+            let third_read = read_claude_prompts_incremental(&path, text.len() as u64);
             std::fs::remove_file(&path).expect("remove log");
             let (prompts, _) = whole.expect("read whole log");
             assert_eq!(
@@ -828,6 +848,13 @@ mod tests {
             let (prompts, checkpoint) = second_read.expect("read after the first record");
             assert_eq!(prompts, Vec::new(), "{name}");
             assert_eq!(checkpoint, text.len() as u64, "{name}");
+            let (prompts, checkpoint) = third_read.expect("read after the second record");
+            assert_eq!(
+                prompts,
+                vec![(prompt.to_owned(), grown.len() as u64)],
+                "{name}"
+            );
+            assert_eq!(checkpoint, grown.len() as u64, "{name}");
         }
     }
 
