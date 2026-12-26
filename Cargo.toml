@@ -40,3 +40,6 @@ pulldown-cmark = { version = "0.13", default-features = false }
 hex = "0.4.3"
 serial_test = "3.2.0"
 sha2 = "0.11.1"
+
+[profile.dev]
+debug = "line-tables-only"
