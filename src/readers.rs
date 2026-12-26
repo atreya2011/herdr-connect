@@ -36,17 +36,58 @@ pub fn read_agent_log(session: &AgentSession, path: &Path) -> Result<AgentLog, S
     if session.agent == VENDOR_CURSOR {
         return parse_cursor_path(path).map_err(|error| failed(&error));
     }
-    let bytes = std::fs::read(path).map_err(|error| failed(&error))?;
-    let text = String::from_utf8(bytes).map_err(|error| failed(&error))?;
     match session.agent.as_str() {
-        VENDOR_CLAUDE => parse_claude(&text),
-        VENDOR_CODEX => parse_codex(&text),
-        _ => Err(serde_json::Error::custom(format!(
-            "unsupported vendor {}",
-            session.agent
-        ))),
+        VENDOR_CLAUDE => last_turn(path, is_qualifying_claude_user_record)
+            .map_err(|error| failed(&error))
+            .and_then(|turn| parse_claude(&turn).map_err(|error| failed(&error))),
+        VENDOR_CODEX => last_turn(path, is_codex_turn_boundary_record)
+            .map_err(|error| failed(&error))
+            .and_then(|turn| parse_codex(&turn).map_err(|error| failed(&error))),
+        agent => Err(failed(&format!("unsupported vendor {agent}"))),
     }
-    .map_err(|error| failed(&error))
+}
+
+const FIRST_TAIL_CHUNK: u64 = 1 << 16;
+
+fn last_turn(path: &Path, is_boundary: fn(&Value) -> bool) -> std::io::Result<Vec<Value>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let mut end = file.seek(SeekFrom::End(0))?;
+    let mut chunk = FIRST_TAIL_CHUNK;
+    let mut cut_line = Vec::new();
+    let mut records = Vec::new();
+    while end > 0 {
+        let start = end.saturating_sub(chunk);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        (&mut file).take(end - start).read_to_end(&mut bytes)?;
+        bytes.append(&mut cut_line);
+        let first_line = if start == 0 {
+            0
+        } else {
+            bytes
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(bytes.len(), |index| index + 1)
+        };
+        for line in bytes[first_line..].rsplit(|&byte| byte == b'\n') {
+            let line = std::str::from_utf8(line).map_err(std::io::Error::other)?;
+            let Ok(record) = serde_json::from_str(line) else {
+                continue;
+            };
+            if is_boundary(&record) {
+                records.reverse();
+                return Ok(records);
+            }
+            records.push(record);
+        }
+        bytes.truncate(first_line);
+        cut_line = bytes;
+        end = start;
+        chunk *= 2;
+    }
+    records.reverse();
+    Ok(records)
 }
 
 fn read_new_bytes(path: &Path, offset: u64) -> Result<(Vec<u8>, usize), String> {
@@ -522,12 +563,6 @@ fn parse_cursor_path(path: &Path) -> Result<AgentLog, String> {
     parse_cursor_rows(&rows).map_err(|error| error.to_string())
 }
 
-fn lines(text: &str) -> Vec<Value> {
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
-}
 fn is_qualifying_claude_user_record(record: &Value) -> bool {
     if record.get(RECORD_TYPE_KEY).and_then(Value::as_str) != Some(USER_RECORD_TYPE_VALUE)
         || record.get("isMeta") == Some(&Value::Bool(true))
@@ -546,13 +581,7 @@ fn is_qualifying_claude_user_record(record: &Value) -> bool {
     })
 }
 
-fn parse_claude(text: &str) -> Result<AgentLog, serde_json::Error> {
-    let records = lines(text);
-    let start = records
-        .iter()
-        .rposition(is_qualifying_claude_user_record)
-        .map_or(0, |i| i + 1);
-    let tail = &records[start..];
+fn parse_claude(tail: &[Value]) -> Result<AgentLog, serde_json::Error> {
     let answered: std::collections::HashSet<&str> = tail
         .iter()
         .flat_map(|record| {
@@ -638,13 +667,7 @@ fn is_codex_turn_boundary_record(record: &Value) -> bool {
                 == Some("task_started"))
 }
 
-fn parse_codex(text: &str) -> Result<AgentLog, serde_json::Error> {
-    let records = lines(text);
-    let start = records
-        .iter()
-        .rposition(is_codex_turn_boundary_record)
-        .map_or(0, |i| i + 1);
-    let tail = &records[start..];
+fn parse_codex(tail: &[Value]) -> Result<AgentLog, serde_json::Error> {
     let message = tail
         .iter()
         .rev()
@@ -780,7 +803,8 @@ fn format_question(input: Option<&Value>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_claude, read_claude_prompts_incremental, read_log_end};
+    use super::{AgentLog, read_agent_log, read_claude_prompts_incremental, read_log_end};
+    use crate::herdr::AgentSession;
     use crate::question::{Question, QuestionOption};
 
     const PENDING_QUESTION_LOG: &str = concat!(
@@ -789,6 +813,57 @@ mod tests {
         r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"AskUserQuestion","id":"t1","input":{"questions":[{"question":"Which toppings?","header":"Toppings","options":[{"label":"Cheese","description":"Add cheese"},{"label":"Olives","description":"Add olives"}],"multiSelect":true}]}}]}}"#,
         "\n",
     );
+
+    fn read_log(agent: &str, name: &str, text: &str) -> AgentLog {
+        let path = std::env::temp_dir().join(format!(
+            "herdr-connect-{agent}-{name}-{}.jsonl",
+            std::process::id()
+        ));
+        std::fs::write(&path, text).expect("write log");
+        let session = AgentSession {
+            agent: agent.to_owned(),
+            value: "session".to_owned(),
+        };
+        let result = read_agent_log(&session, &path);
+        std::fs::remove_file(&path).expect("remove log");
+        result.expect("read log")
+    }
+
+    #[test]
+    fn a_last_turn_of_several_hundred_kilobytes_is_read_from_its_first_record() {
+        let output = "ログ".repeat(20_000);
+        let claude_result = serde_json::json!({"type": "user", "message": {"role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t2", "content": output}]}});
+        let failed_turn = serde_json::json!({"type": "user", "message": {"role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t0", "is_error": true, "content": "exit 1"}]}});
+        let claude_turn = vec![claude_result.to_string(); 4].join("\n");
+        let claude = read_log(
+            "claude",
+            "long-turn",
+            &format!("{failed_turn}\n{PENDING_QUESTION_LOG}{claude_turn}"),
+        );
+        assert_eq!(claude.message, "Which toppings?\n1. Cheese\n2. Olives");
+        assert_eq!(claude.pending_questions.len(), 1);
+        assert_eq!(claude.failure, None);
+
+        let codex_output = serde_json::json!({"type": "response_item",
+            "payload": {"type": "function_call_output", "call_id": "c1", "output": output}});
+        let codex_turn = vec![codex_output.to_string(); 4].join("\n");
+        let codex_start = concat!(
+            r#"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"task_started"}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"調査します"}}"#,
+        );
+        let codex = read_log(
+            "codex",
+            "long-turn",
+            &format!("{codex_start}\n{codex_turn}"),
+        );
+        assert_eq!(codex.message, "調査します");
+        assert_eq!(codex.failure, None);
+    }
 
     #[test]
     fn claude_prompt_origins_keep_human_and_legacy_records_and_skip_plugin_records() {
@@ -938,7 +1013,7 @@ mod tests {
 
     #[test]
     fn a_pending_ask_user_question_yields_its_structured_questions() {
-        let log = parse_claude(PENDING_QUESTION_LOG).expect("log parses");
+        let log = read_log("claude", "pending-question", PENDING_QUESTION_LOG);
         assert_eq!(
             log.pending_questions,
             vec![Question {
@@ -965,11 +1040,14 @@ mod tests {
             "{PENDING_QUESTION_LOG}{}\n",
             r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#
         );
-        let log = parse_claude(&format!(
-            "{answered}{}\n",
-            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}"#
-        ))
-        .expect("log parses");
+        let log = read_log(
+            "claude",
+            "answered-question",
+            &format!(
+                "{answered}{}\n",
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}"#
+            ),
+        );
         assert_eq!(log.pending_questions, Vec::new());
     }
 
