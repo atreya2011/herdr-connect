@@ -106,6 +106,36 @@ fn extract_tolerant(
     (texts, new_offset)
 }
 
+const LOG_END_WINDOW: u64 = 1 << 16;
+
+pub fn read_log_end(path: &Path) -> Result<u64, String> {
+    let len = std::fs::metadata(path)
+        .map_err(|error| error.to_string())?
+        .len();
+    let mut window = LOG_END_WINDOW;
+    loop {
+        let start = len.saturating_sub(window);
+        let (bytes, complete_len) = read_new_bytes(path, start)?;
+        let complete = &bytes[..complete_len];
+        let skipped = if start == 0 {
+            0
+        } else {
+            complete
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(complete_len, |index| index + 1)
+        };
+        let text = std::str::from_utf8(&complete[skipped..]).map_err(|error| error.to_string())?;
+        let lines = positioned_complete_lines(text, start + skipped as u64);
+        let last_two = &lines[lines.len().saturating_sub(2)..];
+        let (_, end) = extract_tolerant(last_two, start, |_| Vec::new());
+        if start == 0 || end > start {
+            return Ok(end);
+        }
+        window *= 2;
+    }
+}
+
 pub fn read_claude_incremental(
     path: &Path,
     offset: u64,
@@ -750,7 +780,7 @@ fn format_question(input: Option<&Value>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_claude, read_claude_prompts_incremental};
+    use super::{parse_claude, read_claude_prompts_incremental, read_log_end};
     use crate::question::{Question, QuestionOption};
 
     const PENDING_QUESTION_LOG: &str = concat!(
@@ -941,5 +971,41 @@ mod tests {
         ))
         .expect("log parses");
         assert_eq!(log.pending_questions, Vec::new());
+    }
+
+    #[test]
+    fn log_end_is_the_last_complete_record_before_a_cut_line_or_blank_lines() {
+        let prompt = format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "message": {"role": "user", "content": "run the checks"},
+            })
+        );
+        let output = serde_json::json!({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "ok ".repeat(100_000)},
+            ]},
+        })
+        .to_string();
+        let cut = &output[..output.len() - 100];
+        let whole = format!("{prompt}{output}\n");
+        let cases = [
+            ("whole", whole.clone(), whole.len()),
+            ("cut", format!("{prompt}{cut}"), prompt.len()),
+            ("cut-newline", format!("{prompt}{cut}\n"), prompt.len()),
+            ("blank-lines", format!("{whole}\n\n"), whole.len()),
+        ];
+        for (name, text, expected) in cases {
+            let path = std::env::temp_dir().join(format!(
+                "herdr-connect-log-end-{}-{name}.jsonl",
+                std::process::id()
+            ));
+            std::fs::write(&path, &text).expect("write log");
+            let end = read_log_end(&path);
+            std::fs::remove_file(&path).expect("remove log");
+            assert_eq!(end, Ok(expected as u64), "{name}");
+        }
     }
 }

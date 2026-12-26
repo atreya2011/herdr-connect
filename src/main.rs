@@ -26,8 +26,9 @@ use herdr_connect_rs::{
     format_detection_question, hook_timeout, is_postable_transition, label_terminal,
     live_message_nonce, load_discord_config, name_unlabeled_tabs, read_claude_incremental,
     read_claude_prompts_incremental, read_codex_incremental, read_codex_prompts_incremental,
-    read_cursor_incremental, read_cursor_prompts_incremental, retain_mirrored, retain_test_runs,
-    route_topology, split_live_message, take_owner_prompt_suppression, transition_card_nonce,
+    read_cursor_incremental, read_cursor_prompts_incremental, read_log_end, retain_mirrored,
+    retain_test_runs, route_topology, split_live_message, take_owner_prompt_suppression,
+    transition_card_nonce,
 };
 use herdr_connect_rs::{
     BrokerRequest, Decision, HookSession, Interaction, PermissionResponder, PermissionVendor,
@@ -893,26 +894,11 @@ fn start_notify_watcher(
 
 fn initial_live_position(start: Follower, path: &Path) -> Result<Follower, String> {
     match start {
-        Follower::Claude(offset) => {
-            read_claude_incremental(path, offset).map(|(_, end)| Follower::Claude(end))
-        }
-        Follower::Codex(offset) => {
-            read_codex_incremental(path, offset).map(|(_, end)| Follower::Codex(end))
-        }
+        Follower::Claude(_) => read_log_end(path).map(Follower::Claude),
+        Follower::Codex(_) => read_log_end(path).map(Follower::Codex),
         Follower::Cursor(rowid) => {
             read_cursor_incremental(path, rowid).map(|(_, end)| Follower::Cursor(end))
         }
-    }
-}
-
-fn initial_terminal_prompt_position(start: Follower, path: &Path) -> Result<Follower, String> {
-    match start {
-        Follower::Claude(offset) => read_claude_prompts_incremental(path, offset)
-            .map(|(_, checkpoint)| Follower::Claude(checkpoint)),
-        Follower::Codex(offset) => read_codex_prompts_incremental(path, offset)
-            .map(|(_, checkpoint)| Follower::Codex(checkpoint)),
-        Follower::Cursor(rowid) => read_cursor_prompts_incremental(path, rowid)
-            .map(|(_, checkpoint)| Follower::Cursor(checkpoint)),
     }
 }
 
@@ -1129,10 +1115,12 @@ fn maybe_establish_terminal_prompt_baseline<C: Chat>(
         || {
             if was_awaiting_this_session || created_after_first_sighting {
                 initial_live_position(zero, &path).map(|_| (zero, zero))
-            } else {
-                initial_terminal_prompt_position(zero, &path).and_then(|prompt| {
-                    initial_live_position(zero, &path).map(|live| (prompt, live))
+            } else if let Follower::Cursor(rowid) = zero {
+                read_cursor_prompts_incremental(&path, rowid).and_then(|(_, prompt)| {
+                    initial_live_position(zero, &path).map(|live| (Follower::Cursor(prompt), live))
                 })
+            } else {
+                initial_live_position(zero, &path).map(|end| (end, end))
             }
         },
         Ok,

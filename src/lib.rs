@@ -85,7 +85,7 @@ pub use question::{Answer, Question, QuestionOption, dialog_shows_question};
 pub use readers::{
     AgentLog, format_detection_question, read_agent_log, read_claude_incremental,
     read_claude_prompts_incremental, read_codex_incremental, read_codex_prompts_incremental,
-    read_cursor_incremental, read_cursor_prompts_incremental,
+    read_cursor_incremental, read_cursor_prompts_incremental, read_log_end,
 };
 pub use rename::{GuildRename, handle_guild_rename};
 pub use rex::Rex;
