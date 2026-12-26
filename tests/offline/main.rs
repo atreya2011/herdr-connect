@@ -1,0 +1,9 @@
+mod bridge_startup;
+mod claude_activity_hook;
+mod claude_permission_request;
+mod config_loading;
+mod cursor_permission_request;
+mod live_capture_readers;
+mod owner_prompt_refusal;
+mod thread_naming;
+mod vendor_log_readers;

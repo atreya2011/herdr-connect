@@ -132,6 +132,8 @@ Carry-over runs wherever the bridge would otherwise create a channel or thread, 
 
 ## Tests
 
+Run the offline integration suite with `cargo test --test offline`. The live integration suites are `discord_live` and `slack_live`.
+
 The suite runs against the real hc server, a running herdr-app window, the real Discord guild, and the Slack test app. Run a hidden herdr-app window for tests so their `testrun-` spaces stay out of the window you use, and point `HERDR_APP_HOME` at its home; tests that create spaces refuse to start when `HERDR_APP_HOME` is unset.
 
 ```bash

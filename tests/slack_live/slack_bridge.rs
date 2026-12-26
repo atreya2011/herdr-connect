@@ -1,7 +1,4 @@
-#[path = "support/herdr.rs"]
-mod fixture;
-
-use fixture::{
+use crate::fixture::{
     Fixture, add_tab, create_fixture, herdr_app, nonce, remove_fixture, wait_for_layout,
 };
 use herdr_connect_rs::{
@@ -25,6 +22,7 @@ async fn test_slack() -> Result<Slack, Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn slack_topology_real_workspace() -> Result<(), Box<dyn std::error::Error>> {
     let token = test_env("SLACK_TEST_BOT_TOKEN")?;
     let slack = test_slack().await?;
@@ -232,6 +230,7 @@ async fn create_route() -> Result<(TopologyRoute, Fixture), Box<dyn std::error::
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn slack_delivery_real_channel() -> Result<(), Box<dyn std::error::Error>> {
     let token = test_env("SLACK_TEST_BOT_TOKEN")?;
     let slack = test_slack().await?;
@@ -291,6 +290,7 @@ async fn slack_delivery_real_channel() -> Result<(), Box<dyn std::error::Error>>
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn slack_working_status_loading_text_follows_the_newest_plan_task()
 -> Result<(), Box<dyn std::error::Error>> {
     let slack = test_slack().await?;
@@ -357,6 +357,7 @@ async fn slack_working_status_loading_text_follows_the_newest_plan_task()
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn slack_socket_real_events() -> Result<(), Box<dyn std::error::Error>> {
     let slack = test_slack().await?;
     let (route, fixture) = create_route().await?;
@@ -394,6 +395,7 @@ async fn slack_socket_real_events() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn slack_cards_real_channel() -> Result<(), Box<dyn std::error::Error>> {
     let slack = test_slack().await?;
     let (route, fixture) = create_route().await?;
@@ -629,6 +631,7 @@ async fn preserve_service_orphan(
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn slack_sweep_real_topology() -> Result<(), Box<dyn std::error::Error>> {
     let token = test_env("SLACK_TEST_BOT_TOKEN")?;
     let slack = test_slack().await?;

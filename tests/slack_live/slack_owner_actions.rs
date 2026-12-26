@@ -1,8 +1,4 @@
 #[cfg(unix)]
-#[path = "support/herdr.rs"]
-mod fixture;
-
-#[cfg(unix)]
 mod real_slack {
     use std::error::Error;
     use std::time::Duration;
@@ -14,7 +10,7 @@ mod real_slack {
     use serde_json::json;
     use slack_morphism::prelude::*;
 
-    use super::fixture::{
+    use crate::fixture::{
         Fixture, add_tab, create_fixture, herdr_app, nonce, remove_fixture, wait_for_layout,
     };
 
@@ -504,6 +500,7 @@ mod real_slack {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn startup_carries_an_old_format_slack_channel_over() -> Result<(), Box<dyn Error>> {
         let owner = owner().await?;
         let label = format!("testrun-sco-{}", nonce()?);
@@ -523,6 +520,7 @@ mod real_slack {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn owner_archive_of_a_channel_naming_another_spaces_tab_leaves_that_tab_alone()
     -> Result<(), Box<dyn Error>> {
         let owner = owner().await?;
@@ -555,6 +553,7 @@ mod real_slack {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn owner_renames_and_archives_in_slack_reach_herdr() -> Result<(), Box<dyn Error>> {
         let owner = owner().await?;
         let label = format!("testrun-chat-{}", nonce()?);

@@ -1,12 +1,4 @@
 #[cfg(unix)]
-#[path = "support/discord.rs"]
-mod support;
-
-#[cfg(unix)]
-#[path = "support/herdr.rs"]
-mod fixture;
-
-#[cfg(unix)]
 mod real_guild {
     use std::collections::HashSet;
     use std::sync::Arc;
@@ -15,8 +7,8 @@ mod real_guild {
     use twilight_model::channel::{Channel, ChannelType};
     use twilight_model::id::{Id, marker::ChannelMarker};
 
-    use super::fixture::{Fixture, add_tab, create_fixture, nonce, remove_fixture};
-    use super::support::{Guild, cleanup, guild};
+    use crate::fixture::{Fixture, add_tab, create_fixture, nonce, remove_fixture};
+    use crate::support::{Guild, cleanup, guild};
     use herdr_connect_rs::{
         AgentSnapshot, Chat, ChatScope, Discord, archived_threads, fetch_topology_lists,
         format_thread_name, herdr_names, route_topology, space_list_result, tab_list_result,

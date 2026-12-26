@@ -1,14 +1,10 @@
 #[cfg(unix)]
-#[path = "support/discord.rs"]
-mod support;
-
-#[cfg(unix)]
 mod real_guild {
     use serial_test::serial;
     use twilight_model::channel::message::component::Component::{ActionRow, Button};
     use twilight_model::id::{Id, marker::UserMarker};
 
-    use super::support::{Guild, channel, cleanup, guild};
+    use crate::support::{Guild, channel, cleanup, guild};
     use herdr_connect_rs::{
         AgentLogCapture, PermissionVendor, Transition, create_transition_messages,
         deliver_permission_card, deliver_transition_card, transition_card_nonce,

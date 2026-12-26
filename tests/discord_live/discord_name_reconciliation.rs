@@ -1,12 +1,4 @@
 #[cfg(unix)]
-#[path = "support/discord.rs"]
-mod support;
-
-#[cfg(unix)]
-#[path = "support/herdr.rs"]
-mod fixture;
-
-#[cfg(unix)]
 mod real_guild {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -19,10 +11,10 @@ mod real_guild {
         marker::{ChannelMarker, MessageMarker},
     };
 
-    use super::fixture::{
+    use crate::fixture::{
         Fixture, add_tab, create_fixture, herdr_app, nonce, remove_fixture, wait_for_layout,
     };
-    use super::support::{Guild, channel, cleanup, guild};
+    use crate::support::{Guild, channel, cleanup, guild};
     use herdr_connect_rs::{
         CarryOver, Chat, ChatScope, Closed, Discord, GuildDeletion, GuildRename, Inbound, Renamed,
         TopologyCache, TopologyRoute, format_thread_name, layout, space_close, space_list_result,

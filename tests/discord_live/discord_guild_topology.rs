@@ -1,12 +1,8 @@
 #[cfg(unix)]
-#[path = "support/discord.rs"]
-mod support;
-
-#[cfg(unix)]
 mod real_guild {
     use serial_test::serial;
 
-    use super::support::{Guild, channel, cleanup, guild};
+    use crate::support::{Guild, channel, cleanup, guild};
     use herdr_connect_rs::{CarryOver, TopologyRoute, fetch_topology_lists, sync_topology};
 
     #[tokio::test]

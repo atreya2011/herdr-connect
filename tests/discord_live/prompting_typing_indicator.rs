@@ -1,8 +1,4 @@
 #[cfg(unix)]
-#[path = "support/discord.rs"]
-mod support;
-
-#[cfg(unix)]
 mod real_guild {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,7 +7,7 @@ mod real_guild {
     use serial_test::serial;
     use twilight_gateway::{Event, EventTypeFlags, Intents, Shard, ShardId, StreamExt as _};
 
-    use super::support::{Guild, channel, cleanup, guild};
+    use crate::support::{Guild, channel, cleanup, guild};
     use herdr_connect_rs::{Discord, maintain_typing_until_settled};
 
     #[tokio::test]
