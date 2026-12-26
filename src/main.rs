@@ -672,20 +672,10 @@ fn resolve_session_path(
                         "claude session has no cwd for log resolution".to_owned(),
                     )
                 })?;
-            let cwd_slug = cwd
-                .chars()
-                .map(|character| {
-                    if character.is_ascii_alphanumeric() {
-                        character
-                    } else {
-                        '-'
-                    }
-                })
-                .collect::<String>();
-            let session_file = format!("{}.jsonl", session.value);
+            let log = claude_log_under_root(cwd, session);
             let candidates = claude_config_roots(search_root)?
                 .into_iter()
-                .map(|root| root.join("projects").join(&cwd_slug).join(&session_file))
+                .map(|root| root.join(&log))
                 .filter(|path| path.is_file())
                 .collect::<Vec<_>>();
             unique_existing_path(&candidates, "claude session log")
@@ -748,6 +738,22 @@ fn resolve_session_path(
             "unsupported vendor session agent: {agent}"
         ))),
     }
+}
+
+fn claude_log_under_root(cwd: &str, session: &AgentSession) -> PathBuf {
+    let cwd_slug = cwd
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    Path::new("projects")
+        .join(cwd_slug)
+        .join(format!("{}.jsonl", session.value))
 }
 
 fn claude_config_roots(search_root: &Path) -> Result<Vec<PathBuf>, SessionPathError> {
@@ -1072,6 +1078,10 @@ fn maybe_establish_terminal_prompt_baseline<C: Chat>(
         VENDOR_CURSOR => Follower::Cursor(0),
         _ => return,
     };
+    if follows_claude_session_log(&state.terminal_prompt_positions, snapshot, session) {
+        state.seen_without_session.remove(terminal);
+        return;
+    }
     let path = match live_log_path(snapshot, session) {
         Ok(Some(path)) => path,
         Ok(None) => {
@@ -1137,6 +1147,20 @@ fn maybe_establish_terminal_prompt_baseline<C: Chat>(
         }
         Err(error) => bridge_eprintln!("terminal prompt baseline error for {terminal}: {error}"),
     }
+}
+
+fn follows_claude_session_log(
+    positions: &HashMap<String, (PathBuf, Follower, Follower)>,
+    snapshot: &AgentSnapshot,
+    session: &AgentSession,
+) -> bool {
+    session.agent == VENDOR_CLAUDE
+        && positions
+            .get(&snapshot.terminal_id.to_string())
+            .zip(snapshot.cwd.as_deref())
+            .is_some_and(|((path, _, _), cwd)| {
+                path.ends_with(claude_log_under_root(cwd, session)) && path.is_file()
+            })
 }
 
 fn terminal_prompt_baseline_is_current(
@@ -2415,10 +2439,11 @@ mod tests {
     use super::{
         BridgeState, Client, Discord, Follower, PermissionResponder, SessionPathError,
         TopologyClosure, TopologyRoute, capture_for_with_search_root, fetch_startup_owner_identity,
-        handle_live_event, live_log_path, maybe_establish_terminal_prompt_baseline,
-        next_state_change_sequence, process_snapshot, prune_departed_state,
-        read_new_terminal_prompts, resolve_session_path, route_topology, state_dir,
-        sync_startup_topology, terminal_prompt_baseline_is_current, unique_existing_path,
+        follows_claude_session_log, handle_live_event, live_log_path,
+        maybe_establish_terminal_prompt_baseline, next_state_change_sequence, process_snapshot,
+        prune_departed_state, read_new_terminal_prompts, resolve_session_path, route_topology,
+        state_dir, sync_startup_topology, terminal_prompt_baseline_is_current,
+        unique_existing_path,
     };
     use herdr_connect_rs::{
         AgentSession, AgentSnapshot, Chat, SESSION_LABEL, STATUS_DONE, STATUS_IDLE, STATUS_WORKING,
@@ -2723,6 +2748,95 @@ mod tests {
                     Some(&(log_path.clone(), follower(end), follower(end))),
                     "{vendor}: one malformed complete line must not stop the baseline"
                 );
+            }
+        });
+
+        match original_home {
+            Some(value) => unsafe { std::env::set_var("HOME", value) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        let _ = fs::remove_dir_all(&temp_home);
+        if let Err(payload) = test_result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn followed_session_moves_to_its_new_log_when_the_directory_or_the_codex_rollout_changes() {
+        let original_home = std::env::var_os("HOME");
+        let temp_home =
+            std::env::temp_dir().join(format!("testrun-followed-session-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_home);
+        fs::create_dir_all(&temp_home).expect("create temp HOME");
+        unsafe {
+            std::env::set_var("HOME", &temp_home);
+        }
+
+        let test_result = std::panic::catch_unwind(|| {
+            let rollouts = temp_home.join(".codex/sessions/2026/10/29");
+            let cases = [
+                (
+                    VENDOR_CLAUDE,
+                    ["/srv/bridge", "/srv/bridge/docs"],
+                    [
+                        claude_project_dir(&temp_home, ".claude", "/srv/bridge")
+                            .join("moved.jsonl"),
+                        claude_project_dir(&temp_home, ".claude", "/srv/bridge/docs")
+                            .join("moved.jsonl"),
+                    ],
+                    r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"history"}]}}"#,
+                    true,
+                ),
+                (
+                    VENDOR_CODEX,
+                    ["/srv/bridge", "/srv/bridge"],
+                    [
+                        rollouts.join("rollout-2026-10-29T13-27-25-moved.jsonl"),
+                        rollouts.join("rollout-2026-10-29T13-33-46-moved_continued.jsonl"),
+                    ],
+                    r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"history"}]}}"#,
+                    false,
+                ),
+            ];
+            for (vendor, directories, logs, record, skips_search) in cases {
+                let session = AgentSession {
+                    agent: vendor.to_owned(),
+                    value: "moved".to_owned(),
+                };
+                let mut state = BridgeState::<Discord>::default();
+                for (cwd, log) in directories.into_iter().zip(logs) {
+                    let snapshot = AgentSnapshot {
+                        agent: Some(vendor.to_owned()),
+                        terminal_id: vendor.into(),
+                        agent_status: STATUS_IDLE.to_owned(),
+                        tab_id: "w1:t1".into(),
+                        space_id: "w1".into(),
+                        cwd: Some(cwd.to_owned()),
+                        session: Some(session.clone()),
+                    };
+                    fs::create_dir_all(log.parent().expect("log has a parent"))
+                        .expect("create session log dir");
+                    fs::write(&log, format!("{record}\n")).expect("write session log");
+                    let follows = |state: &BridgeState<Discord>| {
+                        follows_claude_session_log(
+                            &state.terminal_prompt_positions,
+                            &snapshot,
+                            &session,
+                        )
+                    };
+                    assert!(!follows(&state), "{vendor}: a new log must be searched for");
+                    maybe_establish_terminal_prompt_baseline(&snapshot, &mut state);
+                    assert_eq!(
+                        state
+                            .terminal_prompt_positions
+                            .get(vendor)
+                            .map(|(path, _, _)| path),
+                        Some(&log),
+                        "{vendor}: the terminal must follow the newest log of its session"
+                    );
+                    assert_eq!(follows(&state), skips_search, "{vendor}");
+                }
             }
         });
 
