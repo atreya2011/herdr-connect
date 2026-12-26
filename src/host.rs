@@ -3,8 +3,8 @@ use std::future::Future;
 use std::hash::BuildHasher;
 
 use crate::herdr::{
-    AgentSnapshot, HerdrSpace, HerdrTab, Layout, STATUS_BLOCKED, STATUS_WORKING, Sent,
-    TEST_RUN_PREFIX, TabNamingState, tab_naming_state, tabs_needing_names,
+    AgentSnapshot, HerdrTab, Layout, STATUS_BLOCKED, STATUS_WORKING, Sent, TEST_RUN_PREFIX,
+    TabNamingState, tab_naming_state, tabs_needing_names,
 };
 
 pub trait Host: Clone + Send + Sync + 'static {
@@ -35,10 +35,6 @@ pub trait Host: Clone + Send + Sync + 'static {
     -> impl Future<Output = Result<(), String>> + Send;
 }
 
-pub fn spaces<H: Host>(host: &H) -> Result<Vec<HerdrSpace>, String> {
-    host.layout().map(|layout| layout.spaces)
-}
-
 pub fn tabs<H: Host>(host: &H) -> Result<Vec<HerdrTab>, String> {
     host.layout().map(|layout| layout.tabs)
 }
@@ -48,15 +44,18 @@ pub fn agents<H: Host>(host: &H) -> Result<Vec<AgentSnapshot>, String> {
 }
 
 pub fn route_is_test_run<H: Host>(host: &H, space_id: &str, tab_id: &str) -> Result<bool, String> {
-    let layout = host.layout()?;
-    Ok(layout
+    Ok(layout_route_is_test_run(&host.layout()?, space_id, tab_id))
+}
+
+pub fn layout_route_is_test_run(layout: &Layout, space_id: &str, tab_id: &str) -> bool {
+    layout
         .spaces
         .iter()
         .any(|space| space.space_id == space_id && space.label.starts_with(TEST_RUN_PREFIX))
         || layout
             .tabs
             .iter()
-            .any(|tab| tab.tab_id == tab_id && tab.label.starts_with(TEST_RUN_PREFIX)))
+            .any(|tab| tab.tab_id == tab_id && tab.label.starts_with(TEST_RUN_PREFIX))
 }
 
 pub fn stop_agent<H: Host>(host: &H, terminal_id: &str) -> Result<(), String> {

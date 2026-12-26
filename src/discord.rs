@@ -311,12 +311,10 @@ impl<H: crate::Host> Discord<H> {
 
     async fn refresh_names(&self) -> Result<(), ChatError> {
         let host = self.host.clone();
-        let (workspaces, tabs) = tokio::task::spawn_blocking(move || {
-            Ok::<_, String>((crate::host::spaces(&host)?, crate::host::tabs(&host)?))
-        })
-        .await
-        .map_err(chat_error)?
-        .map_err(chat_error)?;
+        let layout = tokio::task::spawn_blocking(move || host.layout())
+            .await
+            .map_err(chat_error)?
+            .map_err(chat_error)?;
         let changes = {
             let mut guard = self.topology_cache.lock().await;
             if guard.is_none() {
@@ -324,7 +322,7 @@ impl<H: crate::Host> Discord<H> {
                 reconcile_topology_cache(&mut guard, fetched);
             }
             guard.as_ref().map_or_else(Vec::new, |(channels, threads)| {
-                herdr_names(channels, threads, &workspaces, &tabs)
+                herdr_names(channels, threads, &layout.spaces, &layout.tabs)
             })
         };
         for change in changes {
@@ -489,13 +487,16 @@ impl<H: crate::Host> Discord<H> {
                 let Some(owned) = crate::resolve_owner_deleted_tab(id) else {
                     return Ok(false);
                 };
-                if !crate::host::tabs(&host)?
+                let layout = host.layout()?;
+                Ok(layout
+                    .tabs
                     .iter()
                     .any(|tab| tab.tab_id == owned.tab_id && tab.space_id == owned.space_id)
-                {
-                    return Ok(false);
-                }
-                crate::route_is_test_run(&host, &owned.space_id, &owned.tab_id)
+                    && crate::host::layout_route_is_test_run(
+                        &layout,
+                        &owned.space_id,
+                        &owned.tab_id,
+                    ))
             }
         })
         .await

@@ -14,14 +14,14 @@ use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use crate::activity::{ACTIVITY_KIND, ActivityFrame};
 use crate::chat::{Ack, Chat, Component};
 use crate::herdr::{STATUS_BLOCKED, TerminalId};
-use crate::host::{Host, agents, tabs};
+use crate::host::{Host, agents, layout_route_is_test_run};
 use crate::permission::{BrokerRequest, Decision, DecisionBehavior, Interaction};
 use crate::question::{Answer, AnswerStep, Question, answer_steps, dialog_shows_question};
 use crate::registry::{
     ApprovalRequest, InteractionRegistry, PendingQuestion, QuestionRegistry, ResolveError,
     generate_token,
 };
-use crate::{bridge_eprintln, route_is_test_run, route_topology, stop_agent};
+use crate::{bridge_eprintln, route_topology, stop_agent};
 
 const MAX_FRAME_BYTES: usize = 64 * 1024;
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(45);
@@ -344,24 +344,18 @@ impl<C: Chat> PermissionResponder<C> {
         let ignore_test_runs = self.ignore_test_runs;
         let host = self.chat.host().clone();
         let route_task = tokio::task::spawn_blocking(move || {
-            let agents = agents(&host)?;
-            let tabs = tabs(&host)?;
+            let (agents, layout) = host.topology()?;
             let agent = agents
                 .iter()
                 .find(|agent| agent.terminal_id == terminal_id)
                 .ok_or_else(|| {
                     format!("permission request terminal {terminal_id} has no agent in hc")
                 })?;
-            if ignore_test_runs && route_is_test_run(&host, &agent.space_id, &agent.tab_id)? {
+            if ignore_test_runs && layout_route_is_test_run(&layout, &agent.space_id, &agent.tab_id)
+            {
                 return Ok(None);
             }
-            route_topology(
-                &crate::host::spaces(&host)?,
-                &agents,
-                &tabs,
-                &agent.terminal_id,
-            )
-            .map(Some)
+            route_topology(&layout.spaces, &agents, &layout.tabs, &agent.terminal_id).map(Some)
         });
         let route = tokio::select! {
             result = route_task => result.ok().and_then(|result| match result {

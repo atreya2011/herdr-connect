@@ -1,5 +1,6 @@
-use crate::host::{spaces, tabs};
-use crate::{ChatError, ChatScope, Hc, HerdrSpace, HerdrTab, Host, TopologyClosure, TopologyRoute};
+use crate::{
+    ChatError, ChatScope, Hc, HerdrSpace, HerdrTab, Host, Layout, TopologyClosure, TopologyRoute,
+};
 use slack_morphism::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
@@ -148,15 +149,14 @@ fn old_channel_name(
     Ok(format!("{workspace}-{parent}-{tab}-{short}"))
 }
 fn carried_over_channel(
-    host: &impl Host,
+    layout: &Layout,
     tab_id: &str,
     candidates: &[(SlackChannelId, String, String, String)],
-) -> Result<Option<SlackChannelId>, ChatError> {
-    let spaces = spaces(host).map_err(error)?;
-    let tabs = tabs(host).map_err(error)?;
+) -> Option<SlackChannelId> {
     let mut matching = candidates.iter().filter(|(_, name, old_space, old_tab)| {
-        let mut named = tabs.iter().filter(|tab| {
-            spaces
+        let mut named = layout.tabs.iter().filter(|tab| {
+            layout
+                .spaces
                 .iter()
                 .find(|space| space.space_id == tab.space_id)
                 .is_some_and(|space| {
@@ -169,11 +169,11 @@ fn carried_over_channel(
             .is_some_and(|tab| tab.tab_id == tab_id && named.next().is_none())
     });
     let found = matching.next().map(|(id, ..)| id.clone());
-    Ok(if matching.next().is_some() {
+    if matching.next().is_some() {
         None
     } else {
         found
-    })
+    }
 }
 fn renamed_tab_label(
     name: &str,
@@ -199,25 +199,25 @@ fn renamed_tab_label(
             .to_owned(),
     ))
 }
-fn herdr_tab(
-    host: &impl Host,
+fn herdr_tab<'a>(
+    layout: &'a Layout,
     workspace: &str,
     tab: &str,
-) -> Result<(HerdrSpace, HerdrTab), ChatError> {
-    let workspace = spaces(host)
-        .map_err(error)?
-        .into_iter()
+) -> Result<(&'a HerdrSpace, &'a HerdrTab), ChatError> {
+    let workspace = layout
+        .spaces
+        .iter()
         .find(|entry| entry.space_id == workspace)
         .ok_or_else(|| error("Herdr workspace disappeared"))?;
-    let tab = tabs(host)
-        .map_err(error)?
-        .into_iter()
+    let tab = layout
+        .tabs
+        .iter()
         .find(|entry| entry.tab_id == tab && entry.space_id == workspace.space_id)
         .ok_or_else(|| error("Herdr tab disappeared"))?;
     Ok((workspace, tab))
 }
-fn named_tab(host: &impl Host, workspace: &str, tab: &str) -> Result<(String, bool), ChatError> {
-    let (workspace, tab) = herdr_tab(host, workspace, tab)?;
+fn named_tab(layout: &Layout, workspace: &str, tab: &str) -> Result<(String, bool), ChatError> {
+    let (workspace, tab) = herdr_tab(layout, workspace, tab)?;
     Ok((
         slack_channel_name(
             &workspace.label,
@@ -481,11 +481,12 @@ impl<H: Host> Slack<H> {
             route.tab_id.clone(),
         );
         let (name, test_run, carried) = tokio::task::spawn_blocking(move || {
-            let (name, test_run) = named_tab(&host, &workspace, &tab)?;
+            let layout = host.layout().map_err(error)?;
+            let (name, test_run) = named_tab(&layout, &workspace, &tab)?;
             Ok::<_, ChatError>((
                 name,
                 test_run,
-                carried_over_channel(&host, &tab, &candidates)?,
+                carried_over_channel(&layout, &tab, &candidates),
             ))
         })
         .await
@@ -631,21 +632,24 @@ impl<H: Host> Slack<H> {
     }
     pub async fn refresh_names(&self) -> Result<(), ChatError> {
         let host = self.host.clone();
-        let (workspaces, tabs) =
-            tokio::task::spawn_blocking(move || Ok::<_, String>((spaces(&host)?, tabs(&host)?)))
-                .await
-                .map_err(error)?
-                .map_err(error)?;
+        let layout = tokio::task::spawn_blocking(move || host.layout())
+            .await
+            .map_err(error)?
+            .map_err(error)?;
         let channels = self.state.topology.lock().await.channels.clone();
         for channel in channels {
             let Some((workspace, tab)) = identity(&channel) else {
                 continue;
             };
-            let Some(workspace) = workspaces.iter().find(|entry| entry.space_id == workspace)
+            let Some(workspace) = layout
+                .spaces
+                .iter()
+                .find(|entry| entry.space_id == workspace)
             else {
                 continue;
             };
-            let Some(tab) = tabs
+            let Some(tab) = layout
+                .tabs
                 .iter()
                 .find(|entry| entry.tab_id == tab && entry.space_id == workspace.space_id)
             else {

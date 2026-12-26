@@ -144,12 +144,10 @@ pub async fn handle_guild_rename<F>(
 where
     F: FnOnce(Renamed) -> Result<(), String> + Send + 'static,
 {
-    let (workspaces, tabs) = tokio::task::spawn_blocking(move || {
-        Ok::<_, String>((crate::host::spaces(&host)?, crate::host::tabs(&host)?))
-    })
-    .await
-    .map_err(|error| error.to_string())??;
-    let Some((renamed, test_run)) = herdr_rename(&rename, &workspaces, &tabs) else {
+    let layout = tokio::task::spawn_blocking(move || host.layout())
+        .await
+        .map_err(|error| error.to_string())??;
+    let Some((renamed, test_run)) = herdr_rename(&rename, &layout.spaces, &layout.tabs) else {
         return Ok(());
     };
     let (chat_scope, ignore_test_runs) = scope;

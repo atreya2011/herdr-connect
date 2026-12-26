@@ -354,11 +354,15 @@ impl<H: crate::Host> Slack<H> {
         F: FnOnce(Renamed) -> Result<(), String> + Send + 'static,
     {
         let host = self.host.clone();
-        let (workspace, tab) =
-            tokio::task::spawn_blocking(move || super::herdr_tab(&host, &workspace, &tab))
-                .await
-                .map_err(error)??;
-        let Some(label) = super::renamed_tab_label(&name, &workspace, &tab)? else {
+        let (name, renamed) = tokio::task::spawn_blocking(move || {
+            let layout = host.layout().map_err(error)?;
+            let (workspace, tab) = super::herdr_tab(&layout, &workspace, &tab)?;
+            let label = super::renamed_tab_label(&name, workspace, tab)?;
+            Ok::<_, ChatError>((name, label.map(|label| (tab.tab_id.clone(), label))))
+        })
+        .await
+        .map_err(error)??;
+        let Some((tab_id, label)) = renamed else {
             return Ok(());
         };
         {
@@ -373,7 +377,7 @@ impl<H: crate::Host> Slack<H> {
         }
         tokio::task::spawn_blocking(move || {
             apply(Renamed::Tab {
-                tab_id: tab.tab_id.into(),
+                tab_id: tab_id.into(),
                 label,
             })
         })
