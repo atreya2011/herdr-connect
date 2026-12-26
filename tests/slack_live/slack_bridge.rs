@@ -196,7 +196,8 @@ async fn cleanup(
         }
         Ok::<(), Box<dyn std::error::Error>>(())
     }
-    .await;
+    .await
+    .map_err(|error| error.to_string());
     let removed = remove_fixture(fixture).await;
     archived?;
     removed?;
