@@ -1537,8 +1537,7 @@ async fn run_owner_exercise(exercise: Exercise) -> Result<(), String> {
     }
     .await;
     let cleanup = owned.cleanup().await;
-    cleanup?;
-    outcome
+    outcome.and(cleanup)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

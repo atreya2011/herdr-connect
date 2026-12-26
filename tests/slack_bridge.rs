@@ -181,21 +181,27 @@ async fn cleanup(
     label: &str,
     fixture: &Fixture,
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    for channel in slack.channels().await? {
-        if channel
-            .name
-            .as_deref()
-            .is_some_and(|name| name.starts_with(label))
-        {
-            let client = SlackClient::new(SlackClientHyperConnector::new()?);
-            let token = SlackApiToken::new(test_env("SLACK_TEST_BOT_TOKEN")?.into());
-            client
-                .open_session(&token)
-                .conversations_archive(&SlackApiConversationsArchiveRequest::new(channel.id))
-                .await?;
+    let archived = async {
+        for channel in slack.channels().await? {
+            if channel
+                .name
+                .as_deref()
+                .is_some_and(|name| name.starts_with(label))
+            {
+                let client = SlackClient::new(SlackClientHyperConnector::new()?);
+                let token = SlackApiToken::new(test_env("SLACK_TEST_BOT_TOKEN")?.into());
+                client
+                    .open_session(&token)
+                    .conversations_archive(&SlackApiConversationsArchiveRequest::new(channel.id))
+                    .await?;
+            }
         }
+        Ok::<(), Box<dyn std::error::Error>>(())
     }
-    remove_fixture(fixture).await?;
+    .await;
+    let removed = remove_fixture(fixture).await;
+    archived?;
+    removed?;
     let leftovers = slack
         .channels()
         .await?

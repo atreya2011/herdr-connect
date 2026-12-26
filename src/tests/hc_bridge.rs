@@ -402,10 +402,10 @@ impl Bridge {
     }
 }
 
-fn mentions_alpha(texts: &[String]) -> bool {
+fn is_alpha_reply(texts: &[String]) -> bool {
     texts
         .iter()
-        .any(|text| text.to_lowercase().contains("alpha"))
+        .any(|text| text.trim().eq_ignore_ascii_case("alpha"))
 }
 
 async fn reply_mirrored(
@@ -431,7 +431,7 @@ async fn reply_mirrored(
         .into_iter()
         .filter_map(|message| message.content.text)
         .collect();
-    Ok(mentions_alpha(&discord_texts) && mentions_alpha(&slack_texts))
+    Ok(is_alpha_reply(&discord_texts) && is_alpha_reply(&slack_texts))
 }
 
 async fn names_renamed(

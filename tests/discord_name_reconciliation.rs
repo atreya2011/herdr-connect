@@ -529,13 +529,17 @@ mod real_guild {
                     .sync_route(&stale_route)
                     .await
                     .map_err(|error| error.to_string())?;
-                assert_eq!(
-                    names(&guild, thread).await?,
-                    (
+                let before = names(&guild, thread).await?;
+                if before
+                    != (
                         format!("testrun-stale-{n}"),
-                        stale_route.thread_name.clone()
+                        stale_route.thread_name.clone(),
                     )
-                );
+                {
+                    return Err(format!(
+                        "unexpected names before startup reconciliation: {before:?}"
+                    ));
+                }
                 let restarted = discord(&guild)?;
                 restarted
                     .startup_sweep(vec![Ok(route(&fixture, &label, &tab)?)], || {
@@ -602,10 +606,9 @@ mod real_guild {
                 chat.post_live(&thread, "delivered while the rename waits", &n)
                     .await
                     .map_err(|error| error.to_string())?;
-                assert!(
-                    started.elapsed() < Duration::from_secs(5),
-                    "delivery waited"
-                );
+                if started.elapsed() >= Duration::from_secs(5) {
+                    return Err("delivery waited".into());
+                }
                 let delivered = guild
                     .client
                     .channel_messages(thread)
@@ -616,13 +619,14 @@ mod real_guild {
                     .map_err(|error| error.to_string())?
                     .iter()
                     .any(|message| message.content == "delivered while the rename waits");
-                assert!(delivered, "message did not arrive");
+                if !delivered {
+                    return Err("message did not arrive".into());
+                }
                 tokio::time::sleep(Duration::from_secs(3)).await;
-                assert_eq!(
-                    names(&guild, thread).await?.1,
-                    format!("testrun-three-{n} [{}]", fixture.tab_id),
-                    "the third rename is still waiting"
-                );
+                let actual = names(&guild, thread).await?.1;
+                if actual != format!("testrun-three-{n} [{}]", fixture.tab_id) {
+                    return Err(format!("the pending rename ran early: {actual}"));
+                }
                 Ok(())
             }
             .await;
@@ -671,11 +675,12 @@ mod real_guild {
                     .await
                     .map_err(|error| error.to_string())?;
                 tokio::time::sleep(Duration::from_secs(630)).await;
-                assert_eq!(
-                    names(&guild, thread).await?.1,
-                    format!("{kept} [{}]", fixture.tab_id),
-                    "the abandoned rename ran after the limit reset"
-                );
+                let actual = names(&guild, thread).await?.1;
+                if actual != format!("{kept} [{}]", fixture.tab_id) {
+                    return Err(format!(
+                        "the abandoned rename ran after the limit reset: {actual}"
+                    ));
+                }
                 Ok(())
             }
             .await;

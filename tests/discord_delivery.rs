@@ -56,7 +56,9 @@ mod real_guild {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(labels, ["Allow", "Deny"]);
+        if labels != ["Allow", "Deny"] {
+            return Err(format!("unexpected permission buttons: {labels:?}"));
+        }
         Ok(())
     }
 

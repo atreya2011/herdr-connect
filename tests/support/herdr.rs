@@ -129,6 +129,9 @@ async fn remove_terminal(terminal: &str) -> Result<(), String> {
             });
         match state {
             None => return Ok(()),
+            Some(_) if Instant::now() > deadline => {
+                return Err(format!("hc terminal {terminal} did not finish"));
+            }
             Some(Some(state)) if state == "finished" => {
                 let output = Command::new("hc")
                     .args(["rm", terminal])
@@ -141,11 +144,9 @@ async fn remove_terminal(terminal: &str) -> Result<(), String> {
                     ));
                 }
             }
-            Some(_) if Instant::now() > deadline => {
-                return Err(format!("hc terminal {terminal} did not finish"));
-            }
-            Some(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+            Some(_) => {}
         }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 

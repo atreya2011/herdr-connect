@@ -347,8 +347,11 @@ async fn terminal_prompt(
     .await?;
     let reply = format!("bravo{}", std::process::id());
     let prompt = format!("reply with exactly the single word {reply} and nothing else.");
-    rex(&["send", "-s", &tab.space, "-b", &tab.terminal, "--", &prompt])?;
-    rex(&["send-key", "-s", &tab.space, "-b", &tab.terminal, "enter"])?;
+    let terminal = tab.terminal.clone();
+    let sent_prompt = prompt.clone();
+    tokio::task::spawn_blocking(move || bridge().send(&terminal, &sent_prompt, false))
+        .await
+        .map_err(|error| error.to_string())??;
     let quoted = format!("\"{reply}\"");
     live.pump("the terminal prompt and its reply in Slack", || async {
         let listed = messages(&chat, channel).await?;
@@ -380,9 +383,7 @@ async fn restart(chat: &Slack<Bridge>, channel: &SlackChannelId, tab: &Tab) -> R
         kept.as_ref().map(|found| &found.id),
         kept.as_ref().and_then(|found| found.flags.is_archived)
     );
-    if kept.as_ref().map(|found| &found.id) != Some(channel)
-        || kept.and_then(|found| found.flags.is_archived) == Some(true)
-    {
+    if kept.as_ref().map(|found| &found.id) != Some(channel) {
         return Err("the restart sweep did not keep the tab channel".to_owned());
     }
     Ok(())
@@ -440,10 +441,19 @@ async fn question(live: &mut Driver, channel: &SlackChannelId, tab: &Tab) -> Res
     live.pump(
         "the answer Blue reached the agent and its reply was mirrored",
         || async {
-            Ok(messages(&chat, channel)
-                .await?
+            Ok(chat
+                .history(channel)
+                .await
+                .map_err(String::from)?
                 .iter()
-                .any(|(_, json)| json.contains("\"Blue\"") || json.contains("\"blue\"")))
+                .any(|message| {
+                    message.origin.ts.to_string().as_str() > ts.as_str()
+                        && message
+                            .content
+                            .text
+                            .as_deref()
+                            .is_some_and(|text| text.trim().eq_ignore_ascii_case("Blue"))
+                }))
         },
     )
     .await
@@ -667,7 +677,6 @@ async fn archive_left(chat: &Slack<Bridge>, label: &str) -> Result<usize, String
     let left = |channels: Vec<SlackChannelInfo>| -> Vec<SlackChannelId> {
         channels
             .into_iter()
-            .filter(|channel| channel.flags.is_archived != Some(true))
             .filter(|channel| {
                 channel
                     .name

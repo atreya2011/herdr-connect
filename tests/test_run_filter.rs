@@ -391,14 +391,15 @@ impl Fixture {
                 .map(|listed| listed["state"].as_str().unwrap_or_default().to_owned());
             match state {
                 None => return Ok(()),
-                Some(state) if state == "finished" => {
-                    hc(&["rm", terminal])?;
-                }
                 Some(_) if tokio::time::Instant::now() > deadline => {
                     return Err(format!("hc terminal {terminal} did not finish").into());
                 }
-                Some(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+                Some(state) if state == "finished" => {
+                    hc(&["rm", terminal])?;
+                }
+                Some(_) => {}
             }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 

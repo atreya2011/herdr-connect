@@ -2548,6 +2548,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn resumed_session_with_existing_log_is_never_replayed_after_a_fresh_session_was_pending() {
         let original_home = std::env::var_os("HOME");
         let temp_home = std::env::temp_dir().join(format!(
@@ -5355,12 +5356,21 @@ mod tests {
         let late_started = Instant::now();
         herdr_connect_rs::send_activity_frame(&late_frame, broker_socket, Duration::from_secs(1))
             .await;
-        let received = tokio::time::timeout(Duration::from_secs(2), activity_rx.recv())
-            .await
-            .map_err(|_| "late synthetic frame was not forwarded by the broker".to_owned())?
-            .ok_or_else(|| "activity channel closed before the late frame arrived".to_owned())?;
-        frames.push(activity_frame_line(late_started, &received, &state));
-        super::handle_activity_event(&connection, received, &mut state).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let received = tokio::time::timeout_at(deadline, activity_rx.recv())
+                .await
+                .map_err(|_| "late synthetic frame was not forwarded by the broker".to_owned())?
+                .ok_or_else(|| {
+                    "activity channel closed before the late frame arrived".to_owned()
+                })?;
+            frames.push(activity_frame_line(late_started, &received, &state));
+            let is_synthetic = received.session_id == late_frame.session_id;
+            super::handle_activity_event(&connection, received, &mut state).await;
+            if is_synthetic {
+                break;
+            }
+        }
         let after_late_frame = thread_messages(guild, thread).await?;
         if after_late_frame != after_first_turn {
             return Err(format!(
@@ -7825,6 +7835,9 @@ mod tests {
         let shared_cache: herdr_connect_rs::TopologyCache = Arc::new(tokio::sync::Mutex::new(None));
         let connection = discord_tuple_with_cache(guild, Arc::clone(&shared_cache));
 
+        let production = production_topology(guild).await?;
+        let agents = list_agents()?;
+        let tabs = tab_list_result()?;
         let racer = if race_the_clear {
             let done = Arc::new(AtomicBool::new(false));
             let handle = tokio::spawn({
@@ -7840,19 +7853,15 @@ mod tests {
         } else {
             None
         };
-
-        let production = production_topology(guild).await?;
-        let agents = list_agents()?;
-        let tabs = tab_list_result()?;
         let startup_result =
             checked_startup_topology(guild, connection.1.chat().as_ref(), &agents, &tabs).await;
-        expect_production_topology_survives(guild, &production).await?;
 
         if let Some((handle, done)) = racer {
             done.store(true, Ordering::Relaxed);
             handle.await.map_err(|error| error.to_string())?;
         }
 
+        expect_production_topology_survives(guild, &production).await?;
         startup_result?;
         let channels_after = guild_channels_for_guild(guild).await?;
         if channels_after
@@ -8155,20 +8164,20 @@ mod tests {
         fs::create_dir_all(&cwd_dir).expect("create startup-session-skip test cwd");
         let cwd = cwd_dir.to_str().expect("temp cwd is valid UTF-8");
 
-        let created =
-            create_session_less_workspace(STARTUP_SESSION_SKIP_LABEL, cwd).and_then(|workspace| {
-                create_tab(STARTUP_SESSION_SKIP_LABEL, &workspace.id, cwd)
-                    .map(|second_tab| (workspace, second_tab))
-            });
-        let (space_id, result) = match created {
-            Ok((workspace, second_tab)) => {
-                let space_id = workspace.id.clone();
-                let outcome =
-                    startup_topology_session_skip_exercise(&guild, &workspace, &second_tab).await;
-                (Some(space_id), outcome)
-            }
-            Err(error) => (None, Err(error)),
-        };
+        let (space_id, result) =
+            match create_session_less_workspace(STARTUP_SESSION_SKIP_LABEL, cwd) {
+                Ok(workspace) => {
+                    let outcome = match create_tab(STARTUP_SESSION_SKIP_LABEL, &workspace.id, cwd) {
+                        Ok(second_tab) => {
+                            startup_topology_session_skip_exercise(&guild, &workspace, &second_tab)
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    (Some(workspace.id), outcome)
+                }
+                Err(error) => (None, Err(error)),
+            };
         let closed = space_id.as_deref().map_or(Ok(()), close_workspace);
         let _ = fs::remove_dir_all(&cwd_dir);
 
