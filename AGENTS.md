@@ -11,6 +11,8 @@ cargo test --test offline
 set -a; . ./.env >/dev/null 2>&1; set +a; HERDR_APP_HOME=/tmp/herdr-app-test cargo test -- --test-threads=1
 ```
 
+While you work, run only the tests that cover your change, and run the full suite once at the end. When several agents or worktrees build at once, start each cargo command with `flock /tmp/herdr-connect-cargo.lock`; parallel builds overloaded the machine and made every one of them slower.
+
 The full test run needs the hc server and a herdr-app window at `HERDR_APP_HOME`; [README.md](README.md#tests) shows how to run a hidden one with `xvfb-run`. Never print or commit `.env`. Live tests create only `testrun-` spaces and chat channels, clean up on every path, and end with a named zero-leftover check.
 
 ## Laws
