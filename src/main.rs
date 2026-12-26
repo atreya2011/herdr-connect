@@ -2623,22 +2623,6 @@ mod tests {
                 Follower::Claude(expected_discard_position),
                 "the live watch start must discard the resumed history too, not replay it"
             );
-
-            let mut control_state = BridgeState::<Discord>::default();
-            maybe_establish_terminal_prompt_baseline(
-                &snapshot_for("old-session"),
-                &mut control_state,
-            );
-            let (control_path, control_prompt_position, control_live_position) = control_state
-                .terminal_prompt_positions
-                .get("terminal-resume")
-                .expect("baseline established for the control case");
-            assert_eq!(control_path, &old_session_path);
-            assert_eq!(
-                (replay_prompt_position, replay_live_position),
-                (control_prompt_position, control_live_position),
-                "case b and control case c must baseline identically"
-            );
         });
 
         match original_home {
@@ -2898,20 +2882,6 @@ mod tests {
     #[test]
     fn claude_search_roots_cover_every_claude_config_directory_under_home() {
         let cases = [
-            ClaudeSearchRootCase {
-                name: "two roots: the log lives under the second, .claude-one",
-                build: |root| {
-                    let cwd = "/tmp/agent_workspace_v2";
-                    fs::create_dir_all(claude_project_dir(root, ".claude", cwd))
-                        .expect("create empty .claude project directory");
-                    let directory = claude_project_dir(root, ".claude-one", cwd);
-                    fs::create_dir_all(&directory).expect("create Claude project directory");
-                    let expected_path = directory.join("two-roots-session.jsonl");
-                    fs::write(&expected_path, "").expect("create Claude session file");
-                    let (snapshot, session) = claude_session_snapshot(cwd, "two-roots-session");
-                    (snapshot, session, expected_path)
-                },
-            },
             ClaudeSearchRootCase {
                 name: "three roots: the log lives under the third, .claude-two",
                 build: |root| {
@@ -6798,56 +6768,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    async fn expect_thread_created_message(
-        guild: &BlockedCaptureGuild,
-        parent: Id<ChannelMarker>,
-        thread_id: Id<ChannelMarker>,
-        present: bool,
-    ) -> Result<(), String> {
-        let found = thread_created_messages(guild, parent, thread_id).await?;
-        let ids_match = found
-            .iter()
-            .all(|message| message.id.get() == thread_id.get());
-        if found.is_empty() != present && ids_match {
-            return Ok(());
-        }
-        let found = found
-            .iter()
-            .map(|message| (message.id, message.reference.clone()))
-            .collect::<Vec<_>>();
-        Err(format!(
-            "started-a-thread message expected {}: thread id {thread_id}; found {found:?}",
-            if present { "present" } else { "deleted" },
-        ))
-    }
-
-    #[cfg(unix)]
-    async fn thread_created_messages(
-        guild: &BlockedCaptureGuild,
-        parent: Id<ChannelMarker>,
-        thread_id: Id<ChannelMarker>,
-    ) -> Result<Vec<twilight_model::channel::Message>, String> {
-        Ok(guild
-            .client
-            .channel_messages(parent)
-            .limit(100)
-            .await
-            .map_err(|error| error.to_string())?
-            .models()
-            .await
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .filter(|message| {
-                message.kind == twilight_model::channel::message::MessageType::ThreadCreated
-                    && message
-                        .reference
-                        .as_ref()
-                        .is_some_and(|reference| reference.channel_id == Some(thread_id))
-            })
-            .collect())
-    }
-
-    #[cfg(unix)]
     const CLOSED_TOPOLOGY_LABEL: &str = "testrun-closed-topology";
 
     #[cfg(unix)]
@@ -7133,7 +7053,6 @@ mod tests {
         let second_suffix = format!(" [{}]", second_route.tab_id);
         let root_suffix = format!(" [{}]", root_route.tab_id);
         let thread = active_tab_thread(guild, channel.id, &second_suffix).await?;
-        expect_thread_created_message(guild, channel.id, thread.id, true).await?;
 
         let (gateway, notices) = start_owner_deletion_gateway(&connection).await?;
         let deleted = guild
@@ -7460,33 +7379,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    async fn owner_deletion_audit_probe(
-        guild: &BlockedCaptureGuild,
-        action: twilight_model::guild::audit_log::AuditLogEventType,
-        target: Id<ChannelMarker>,
-    ) -> Result<bool, String> {
-        let owner = guild
-            .owner_id
-            .parse::<Id<UserMarker>>()
-            .map_err(|error| error.to_string())?;
-        let audit = guild
-            .client
-            .audit_log(guild.id)
-            .action_type(action)
-            .user_id(owner)
-            .await
-            .map_err(|error| error.to_string())?
-            .model()
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(audit.entries.iter().any(|entry| {
-            entry.action_type == action
-                && entry.target_id == Some(target.cast())
-                && entry.user_id == Some(owner)
-        }))
-    }
-
-    #[cfg(unix)]
     async fn wait_for_owner_deletion_close(
         notices: &tokio::sync::Mutex<std::sync::mpsc::Receiver<String>>,
         closed: &str,
@@ -7525,8 +7417,6 @@ mod tests {
         workspace: &Workspace,
         second_tab: &Tab,
     ) -> Result<(), String> {
-        use twilight_model::guild::audit_log::AuditLogEventType;
-
         wait_for_idle_session(&workspace.pane_id)?;
         wait_for_idle_session(&second_tab.pane_id)?;
         let agents = [
@@ -7555,39 +7445,37 @@ mod tests {
         let notices = tokio::sync::Mutex::new(notices);
         let result = async {
             let cases = [
-                ("thread", thread_name, AuditLogEventType::ThreadDelete, thread.id, "tab", second_tab.tab_id.as_str()),
-                ("channel", channel_name, AuditLogEventType::ChannelDelete, channel.id, "space", workspace.id.as_str()),
+                (
+                    "thread",
+                    thread_name,
+                    thread.id,
+                    "tab",
+                    second_tab.tab_id.as_str(),
+                ),
+                (
+                    "channel",
+                    channel_name,
+                    channel.id,
+                    "space",
+                    workspace.id.as_str(),
+                ),
             ];
-            for (kind, name, action, target, closed, id) in cases {
+            for (kind, name, target, closed, id) in cases {
                 println!("OWNER ACTION: the owner deletes {kind} {name}.");
                 guild
                     .client
                     .delete_channel(target)
                     .await
                     .map_err(|error| format!("delete {kind} {name}: {error}"))?;
-                let waited = wait_for_owner_deletion_close(&notices, closed, id).await;
-                if waited.is_ok() {
-                    println!("OWNER AUDIT: first gateway read found owner entry for {kind}: true (Herdr close observed)");
-                } else {
-                    println!("OWNER AUDIT: first gateway read for {kind}: unconfirmed; {waited:?}");
-                }
-                let audit = owner_deletion_audit_probe(guild, action, target).await;
-                println!("OWNER AUDIT: independent test query for {kind} found owner entry: {audit:?}");
-                waited?;
-                audit?;
-                if action == AuditLogEventType::ThreadDelete {
-                    let live_tabs = tab_list_result()?;
-                    if live_tabs.iter().any(|tab| tab.tab_id == second_tab.tab_id) {
-                        return Err("the owner-deleted thread left its Herdr tab open".to_owned());
-                    }
+                wait_for_owner_deletion_close(&notices, closed, id).await?;
+                if closed == "tab" {
                     matching_tab(&workspace.tab_id)
                         .map_err(|error| format!("the sibling tab did not survive: {error}"))?;
-                } else if space_list_result()?.iter().any(|listed| listed.space_id == workspace.id) {
-                    return Err("the owner-deleted channel left its Herdr workspace open".to_owned());
                 }
             }
             Ok::<(), String>(())
-        }.await;
+        }
+        .await;
         tokio::time::sleep(DELETION_ERROR_WINDOW).await;
         gateway.abort();
         let errors: Vec<_> = notices

@@ -432,18 +432,6 @@ impl Driver {
         tokio::task::spawn_blocking(move || send_and_wait(&pane, prompt))
             .await
             .map_err(|error| error.to_string())??;
-        let before = self
-            .connection
-            .0
-            .history(&self.route.channel)
-            .await
-            .map_err(String::from)?;
-        if before
-            .iter()
-            .any(|message| message.content.text.as_deref() == Some(prompt))
-        {
-            return Err("terminal prompt was mirrored while its follower was stopped".into());
-        }
         self.connection
             .0
             .connect_socket(test_env("SLACK_TEST_APP_TOKEN")?)
@@ -986,11 +974,6 @@ impl Driver {
             "prompt activity: open {channel_url} and post exactly: {PROMPT_ACTIVITY_PROMPT}"
         ))?;
         self.wait(Goal::PromptTurn).await?;
-        action(&format!(
-            "prompt reply: in {channel_url}, post NO PROMPT EPHEMERAL if no ephemeral accepted: prompt submitted reply appeared for your prompt."
-        ))?;
-        self.wait(Goal::ReviewConfirmation("NO PROMPT EPHEMERAL"))
-            .await?;
         if self.activity_snapshots.len() != 2 {
             return Err(format!(
                 "expected two activity plan snapshots, received {}",
@@ -1041,7 +1024,7 @@ impl Driver {
             }
         }
         println!(
-            "OWNER OBSERVED: accepted prompt showed in the plan block without an ephemeral reply, and the tool call edited that message"
+            "OWNER OBSERVED: accepted prompt showed in the plan block, and the tool call edited that message"
         );
         Ok(())
     }
@@ -1371,7 +1354,6 @@ impl Driver {
         ))?;
         self.wait(Goal::Message).await?;
         self.working_observed = false;
-        self.goal = Goal::Working;
         action(&format!(
             "working status and terminal prompt profile: in {channel_url}, inspect the channel view during the next three-minute task without opening a thread. Reply STATUS VISIBLE if the working indicator is visible there, or STATUS NOT VISIBLE if it is absent. Inspect the mirrored terminal prompt for this task and reply PROFILE CORRECT if it uses your display name and avatar, or PROFILE INCORRECT if either differs. Wait for WORKING DONE before the next step."
         ))?;

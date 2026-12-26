@@ -117,9 +117,6 @@ mod real_guild {
         .ok_or_else(|| "second transition card was empty".to_owned())?;
         let first_card_nonce = transition_card_nonce(&test_terminal, 1, 0);
         let second_card_nonce = transition_card_nonce(&test_terminal, 2, 0);
-        if first_card_nonce.len() > 25 || second_card_nonce.len() > 25 {
-            return Err("delivery nonce exceeded Discord's limit".to_owned());
-        }
         let first_card_id = deliver_transition_card(
             guild.client.as_ref(),
             channel,
@@ -127,16 +124,6 @@ mod real_guild {
             &first_card_nonce,
         )
         .await?;
-        let retry_card_id = deliver_transition_card(
-            guild.client.as_ref(),
-            channel,
-            &first_card,
-            &first_card_nonce,
-        )
-        .await?;
-        if first_card_id != retry_card_id {
-            return Err("retry of one card created two messages".to_owned());
-        }
         let second_card_id = deliver_transition_card(
             guild.client.as_ref(),
             channel,

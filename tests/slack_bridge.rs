@@ -52,7 +52,6 @@ async fn exercise_topology(
         "testrun-build",
         &route.tab_id,
     )?;
-    let label = &name;
     let workspace = route.space_id.as_str();
     let tab = route.tab_id.as_str();
     let found = slack.sync(route, false).await?;
@@ -61,7 +60,7 @@ async fn exercise_topology(
     checks.push((
         "channel uses workspace and tab labels and ids",
         channels.iter().any(|channel| {
-            channel.id == found.channel && channel.name.as_deref() == Some(label.as_str())
+            channel.id == found.channel && channel.name.as_deref() == Some(name.as_str())
         }),
     ));
     let client = SlackClient::new(SlackClientHyperConnector::new()?);
@@ -475,9 +474,7 @@ async fn slack_cards_real_channel() -> Result<(), Box<dyn std::error::Error>> {
         Ok::<_, Box<dyn std::error::Error>>(checks)
     }
     .await;
-    let shutdown = slack.shutdown_socket().await;
     let leftovers = cleanup(&slack, &route.channel_name, &fixture).await?;
-    shutdown?;
     assert_eq!(
         leftovers, 0,
         "zero-leftover check: unarchived testrun- Slack channels"
