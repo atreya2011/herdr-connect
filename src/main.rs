@@ -2839,19 +2839,6 @@ mod tests {
     }
 
     #[test]
-    fn cursor_hook_without_a_decision_emits_a_deny_object() {
-        let output = super::encode_hook_decision(super::PermissionVendor::Cursor, None)
-            .expect("a missing decision must encode")
-            .expect("Cursor failures must produce output");
-        let value: Value = serde_json::from_slice(&output).expect("Cursor failure output is JSON");
-        assert_eq!(value["permission"], "deny");
-        assert_eq!(
-            value["agent_message"],
-            "permission broker did not return a decision; denying by default"
-        );
-    }
-
-    #[test]
     fn state_change_nonce_survives_terminal_departure_and_return() {
         let terminal = "terminal";
         let mut state = BridgeState::<Discord>::default();

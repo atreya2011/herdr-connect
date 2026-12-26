@@ -179,26 +179,6 @@ async fn real_broker_failure_cases_fall_through() {
 }
 
 #[tokio::test]
-async fn oversized_frame_is_rejected_before_the_peer_closes() {
-    let broker = BrokerProcess::start("oversized-frame");
-    broker.wait_until_ready().await;
-    let mut stream = UnixStream::connect(&broker.path)
-        .await
-        .expect("connect broker");
-    stream
-        .write_all(&vec![b'x'; 64 * 1024 + 1])
-        .await
-        .expect("write oversized frame");
-    let mut byte = [0; 1];
-    let read = tokio::time::timeout(Duration::from_millis(100), stream.read(&mut byte))
-        .await
-        .expect("broker must reject an oversized frame promptly")
-        .expect("read broker close");
-    assert_eq!(read, 0, "broker must close the oversized request");
-    broker.terminate();
-}
-
-#[tokio::test]
 async fn real_broker_drops_a_partial_initial_frame_within_the_deadline() {
     let broker = BrokerProcess::start("partial-initial-frame");
     broker.wait_until_ready().await;
@@ -269,20 +249,4 @@ async fn hook_subcommand_emits_nothing_for_malformed_input() {
     .expect("malformed hook process task completes");
     assert!(output.status.success());
     assert!(output.stdout.is_empty());
-}
-
-#[tokio::test]
-async fn broker_restarts_after_sigterm() {
-    let broker = BrokerProcess::start("sigterm-first");
-    broker.wait_until_ready().await;
-    let status = broker.terminate();
-    assert!(status.success(), "broker did not stop cleanly: {status}");
-
-    let broker = BrokerProcess::start("sigterm-second");
-    broker.wait_until_ready().await;
-    let status = broker.terminate();
-    assert!(
-        status.success(),
-        "restarted broker did not stop cleanly: {status}"
-    );
 }

@@ -9,7 +9,7 @@ use twilight_http::Client;
 use twilight_model::application::interaction::{
     Interaction as DiscordInteraction, InteractionData,
 };
-use twilight_model::channel::{ChannelType, message::MessageFlags};
+use twilight_model::channel::message::MessageFlags;
 use twilight_model::http::interaction::{
     InteractionResponse, InteractionResponseData, InteractionResponseType,
 };
@@ -188,10 +188,7 @@ impl<H: crate::Host> Discord<H> {
         if is_test_run_name(channel.name.as_deref()) {
             return Ok(true);
         }
-        let Some(parent) = channel
-            .parent_id
-            .filter(|_| is_thread_channel(channel.kind))
-        else {
+        let Some(parent) = channel.parent_id.filter(|_| channel.kind.is_thread()) else {
             return Ok(false);
         };
         let parent = self
@@ -227,10 +224,7 @@ impl<H: crate::Host> Discord<H> {
             .model()
             .await
             .map_err(chat_error)?;
-        let Some(parent) = channel
-            .parent_id
-            .filter(|_| is_thread_channel(channel.kind))
-        else {
+        let Some(parent) = channel.parent_id.filter(|_| channel.kind.is_thread()) else {
             return Ok(false);
         };
         let parent = self
@@ -1051,7 +1045,7 @@ impl<H: crate::Host> Chat for Discord<H> {
             .model()
             .await
             .map_err(chat_error)?;
-        if !is_thread_channel(thread.kind) {
+        if !thread.kind.is_thread() {
             return Ok(None);
         }
         let Some(parent_id) = thread.parent_id else {
@@ -1234,11 +1228,6 @@ impl<H: crate::Host> Chat for Discord<H> {
 }
 
 #[must_use]
-const fn is_thread_channel(kind: ChannelType) -> bool {
-    kind.is_thread()
-}
-
-#[must_use]
 fn prompt_surface_markers<'a, 'b>(
     thread_name: &'a str,
     topic: &'b str,
@@ -1256,24 +1245,7 @@ fn prompt_surface_markers<'a, 'b>(
 
 #[cfg(test)]
 mod tests {
-    use twilight_model::channel::ChannelType;
-
-    use super::{is_thread_channel, prompt_surface_markers};
-
-    #[test]
-    fn only_thread_channel_kinds_are_prompt_surfaces() {
-        let cases = [
-            (ChannelType::GuildText, false),
-            (ChannelType::GuildCategory, false),
-            (ChannelType::GuildForum, false),
-            (ChannelType::AnnouncementThread, true),
-            (ChannelType::PublicThread, true),
-            (ChannelType::PrivateThread, true),
-        ];
-        for (kind, expected) in cases {
-            assert_eq!(is_thread_channel(kind), expected);
-        }
-    }
+    use super::prompt_surface_markers;
 
     #[test]
     fn qualifying_prompt_surface_requires_both_discord_markers() {

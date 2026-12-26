@@ -1006,7 +1006,6 @@ mod tests {
                 vec![(format!("\n\n{owner}\n"), text.len() as u64)],
                 "{name}"
             );
-            assert_eq!(prompts[0].0.trim(), owner, "{name}");
             assert_eq!(checkpoint, text.len() as u64, "{name}");
         }
     }

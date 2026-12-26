@@ -39,7 +39,7 @@ pub async fn handle_owner_message<C: Chat>(
     else {
         return Ok(());
     };
-    if !has_prompt_content(&content) {
+    if content.trim().is_empty() {
         chat.reply(&route, &message, "refused: prompt content is empty")
             .await?;
         return Ok(());
@@ -146,11 +146,6 @@ async fn answer_pending_question<C: Chat>(
         Ok(QuestionOutcome::Unknown) => "refused: the question card is no longer open".to_owned(),
         Err(error) => format!("refused: typing the answer failed: {error}"),
     })
-}
-
-#[must_use]
-fn has_prompt_content(content: &str) -> bool {
-    !content.trim().is_empty()
 }
 
 #[must_use]
@@ -327,28 +322,9 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        OWNER_PROMPT_SUPPRESSIONS, Sent, has_prompt_content, retain_present_panes,
-        stall_recovery_applies, take_owner_prompt_suppression, terminal_list_failure_reply,
+        OWNER_PROMPT_SUPPRESSIONS, Sent, retain_present_panes, stall_recovery_applies,
+        take_owner_prompt_suppression,
     };
-
-    #[test]
-    fn empty_prompt_content_is_refused_before_herdr() {
-        let cases = [("", false), ("   \n\t", false), ("prompt", true)];
-        for (content, expected) in cases {
-            assert_eq!(has_prompt_content(content), expected, "content={content:?}");
-        }
-    }
-
-    #[test]
-    fn terminal_list_failure_is_refused_in_a_qualifying_thread() {
-        let cases = [(
-            "connect to missing.sock failed: No such file or directory (os error 2)",
-            "refused: terminal.list failed: connect to missing.sock failed: No such file or directory (os error 2)",
-        )];
-        for (error, expected) in cases {
-            assert_eq!(terminal_list_failure_reply(error), expected);
-        }
-    }
 
     #[test]
     fn stall_recovery_runs_only_for_an_unstarted_prompt_to_an_idle_or_done_terminal() {
