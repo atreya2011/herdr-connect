@@ -305,25 +305,17 @@ async fn keep_typing_while_working<C: Chat>(chat: Arc<C>, route: C::Route, pane_
         TYPING_KEEPALIVE_INTERVAL,
         move || {
             let (host, pane_id) = (host.clone(), pane_id.clone());
-            async move { pane_still_working(host, &pane_id).await }
+            async move { pane_still_working(host, pane_id).await }
         },
     )
     .await;
 }
 
-async fn pane_still_working(host: impl Host, pane_id: &str) -> Result<bool, String> {
-    let agents = tokio::task::spawn_blocking(move || agents(&host))
+async fn pane_still_working(host: impl Host, pane_id: String) -> Result<bool, String> {
+    let (status, _) = tokio::task::spawn_blocking(move || host.turn(&pane_id))
         .await
-        .map_err(|error| format!("hc terminal.list task failed: {error}"))?
-        .map_err(|error| format!("terminal.list failed: {error}"))?;
-    Ok(pane_status_is_working(&agents, pane_id))
-}
-
-#[must_use]
-fn pane_status_is_working(agents: &[AgentSnapshot], pane_id: &str) -> bool {
-    agents
-        .iter()
-        .any(|agent| agent.terminal_id == pane_id && agent.agent_status.trim() == STATUS_WORKING)
+        .map_err(|error| format!("terminal status task failed: {error}"))??;
+    Ok(status.is_some_and(|status| status.trim() == STATUS_WORKING))
 }
 
 fn terminal_list_failure_reply(error: &str) -> String {

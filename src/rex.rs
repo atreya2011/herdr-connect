@@ -1,9 +1,12 @@
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Mutex, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout};
 
@@ -13,7 +16,9 @@ use crate::herdr::{
 };
 
 const REX: &str = "rex";
-const TOPOLOGY_SCRIPT: &str = include_str!("rex_topology.lua");
+const WORKER_SCRIPT: &str = include_str!("rex_worker.lua");
+const WORKER_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+const WORKER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const APP_CLAUDE: &str = "claude-code";
 const APP_CODEX: &str = "codex";
 const START_WAIT: Duration = Duration::from_secs(10);
@@ -22,6 +27,7 @@ const POLL: Duration = Duration::from_millis(250);
 const NAME_TIMEOUT: Duration = Duration::from_secs(10);
 const PASTE_START: &str = "\x1b[200~";
 const PASTE_END: &str = "\x1b[201~";
+const CAPTURE_CHUNK_BYTES: usize = 960 * 1024;
 const DOORBELL_BLOCK_EVENTS: [&str; 3] = [
     "program_status_changed",
     "program_status_removed",
@@ -30,6 +36,8 @@ const DOORBELL_BLOCK_EVENTS: [&str; 3] = [
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Rex;
+
+static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
 
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(REX);
@@ -61,17 +69,119 @@ fn run(args: &[&str]) -> Result<Vec<u8>, String> {
     checked(args, &output)
 }
 
-fn json<T: for<'de> Deserialize<'de>>(args: &[&str]) -> Result<T, String> {
-    serde_json::from_slice(&run(args)?)
-        .map_err(|error| format!("rex {} returned unexpected JSON: {error}", args.join(" ")))
+struct Worker {
+    child: std::process::Child,
+    responses: mpsc::Receiver<String>,
+    stderr: Option<JoinHandle<Vec<u8>>>,
+    started_at: Instant,
+}
+
+impl Worker {
+    fn start() -> Result<Self, String> {
+        let mut child = command(&["do", "-e", WORKER_SCRIPT])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("rex worker: {error}"))?;
+        let stdout = child.stdout.take().ok_or("rex worker has no stdout")?;
+        let mut stderr = child.stderr.take().ok_or("rex worker has no stderr")?;
+        let (sender, responses) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let stderr = std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let _ = stderr.read_to_end(&mut output);
+            output
+        });
+        Ok(Self {
+            child,
+            responses,
+            stderr: Some(stderr),
+            started_at: Instant::now(),
+        })
+    }
+
+    fn stopped(&mut self, reason: &str) -> String {
+        let _ = self.child.kill();
+        let stderr = self
+            .stderr
+            .take()
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr);
+        if stderr.trim().is_empty() {
+            reason.to_owned()
+        } else {
+            stderr.trim().to_owned()
+        }
+    }
+
+    fn request<T: for<'de> Deserialize<'de>>(
+        &mut self,
+        name: &str,
+        args: &Value,
+    ) -> Result<T, String> {
+        let mut request = json!({"name": name, "args": args}).to_string();
+        request.push('\n');
+        let stdin = self.child.stdin.as_mut().ok_or("rex worker has no stdin")?;
+        if let Err(error) = stdin.write_all(request.as_bytes()) {
+            return Err(self.stopped(&error.to_string()));
+        }
+        match self.responses.recv_timeout(WORKER_READ_TIMEOUT) {
+            Ok(response) => {
+                serde_json::from_str(&response).map_err(|error| format!("unexpected JSON: {error}"))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(format!("no answer within {WORKER_READ_TIMEOUT:?}"))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.stopped("worker output closed")),
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn read<T: for<'de> Deserialize<'de>>(name: &str, args: &Value) -> Result<T, String> {
+    let mut worker = WORKER.lock().map_err(|error| error.to_string())?;
+    if worker
+        .as_ref()
+        .is_some_and(|active| active.started_at.elapsed() >= WORKER_MAX_AGE)
+    {
+        worker.take();
+    }
+    let active = match worker.as_mut() {
+        Some(active) => active,
+        None => worker.insert(Worker::start()?),
+    };
+    let result = active.request(name, args);
+    if result.is_err() {
+        worker.take();
+    }
+    drop(worker);
+    result.map_err(|error| format!("rex worker {name}: {error}"))
 }
 
 fn block_call<T: for<'de> Deserialize<'de>>(
     session: &str,
     block: &str,
     method: &str,
+    args: &Value,
 ) -> Result<T, String> {
-    json(&["block", "call", "-s", session, "-b", block, method])
+    read(
+        "block.method",
+        &json!({"session_id": session, "block_id": block, "method": method, "args": args}),
+    )
 }
 
 #[derive(Deserialize)]
@@ -112,8 +222,15 @@ struct Size {
 }
 
 #[derive(Deserialize)]
-struct Inspected {
-    session_id: String,
+struct Screen {
+    content: String,
+    id: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ScreenChunk {
+    data: String,
+    eof: bool,
 }
 
 #[derive(Deserialize)]
@@ -144,7 +261,7 @@ enum Entry {
 }
 
 fn program_state(session: &str, block: &str) -> Result<Option<StatusRecord>, String> {
-    let status: ProgramStatus = block_call(session, block, "program_status")?;
+    let status: ProgramStatus = block_call(session, block, "program_status", &json!({}))?;
     Ok(status
         .records
         .into_iter()
@@ -158,20 +275,15 @@ fn state(session: &str, block: &str) -> Result<String, String> {
 }
 
 fn session_of(block: &str) -> Result<String, String> {
-    json::<Inspected>(&["block", "inspect", block, "--json"]).map(|found| found.session_id)
+    read("session_of", &json!({"block": block}))
 }
 
 fn view() -> Result<(Layout, Vec<Terminal>), String> {
-    let output = run(&["do", "-e", TOPOLOGY_SCRIPT])?;
+    let entries: Vec<Entry> = read("topology", &json!({}))?;
     let mut layout = Layout::default();
     let mut terminals = Vec::new();
     let mut window_index = 0;
-    for line in output
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        let entry: Entry = serde_json::from_slice(line)
-            .map_err(|error| format!("rex topology script printed unexpected JSON: {error}"))?;
+    for entry in entries {
         match entry {
             Entry::Session { session_id, label } => {
                 if label.trim().is_empty() {
@@ -401,17 +513,39 @@ impl crate::Host for Rex {
 
     fn read_screen(&self, terminal: &str) -> Result<String, String> {
         let session = session_of(terminal)?;
-        let size: Size = block_call(&session, terminal, "size")?;
-        let captured = run(&["capture", "-s", &session, "-b", terminal])?;
-        let captured = String::from_utf8_lossy(&captured);
-        let lines: Vec<&str> = captured.lines().collect();
-        Ok(lines[lines.len().saturating_sub(size.rows)..].join("\n"))
+        let size: Size = block_call(&session, terminal, "size", &json!({}))?;
+        let Screen { mut content, id } = block_call(
+            &session,
+            terminal,
+            "format",
+            &json!({"format": "text", "max_bytes": CAPTURE_CHUNK_BYTES}),
+        )?;
+        if let Some(id) = id {
+            loop {
+                let chunk: ScreenChunk = block_call(
+                    &session,
+                    terminal,
+                    "blob_read",
+                    &json!({"id": id, "offset": content.len(), "max_bytes": CAPTURE_CHUNK_BYTES}),
+                )?;
+                content.push_str(&chunk.data);
+                if chunk.eof {
+                    break;
+                }
+            }
+        }
+        let mut lines: Vec<&str> = content.lines().rev().take(size.rows).collect();
+        lines.reverse();
+        Ok(lines.join("\n"))
     }
 
     async fn subscribe(&self) -> Result<RexSubscription, String> {
-        tokio::task::spawn_blocking(|| run(&["ls", "--json"]))
-            .await
-            .map_err(|error| format!("rex ls task failed: {error}"))??;
+        tokio::task::spawn_blocking(|| -> Result<(), String> {
+            WORKER.lock().map_err(|error| error.to_string())?.take();
+            read::<Value>("session.list", &json!({})).map(drop)
+        })
+        .await
+        .map_err(|error| format!("rex subscription task failed: {error}"))??;
         let mut child = tokio::process::Command::from(command(&["events", "--all", "--json"]))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -447,7 +581,7 @@ impl crate::Host for Rex {
     fn send(&self, terminal: &str, text: &str, _force: bool) -> Result<Sent, String> {
         let session = session_of(terminal)?;
         let status = state(&session, terminal)?;
-        let modes: Modes = block_call(&session, terminal, "modes")?;
+        let modes: Modes = block_call(&session, terminal, "modes", &json!({}))?;
         let pasted = if modes
             .modes
             .iter()

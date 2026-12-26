@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use herdr_connect_rs::{
     ActivityFrame, Bridge, Chat, ChatScope, Closed, Component, Host, PermissionResponder, Renamed,
-    Slack, SlackArchive, SlackRoute, bridge, handle_component, handle_owner_message,
+    Rex, Slack, SlackArchive, SlackRoute, bridge, handle_component, handle_owner_message,
     slack_channel_name,
 };
 use serde_json::{Value, json};
@@ -38,6 +38,10 @@ struct Tab {
 }
 
 fn rex(args: &[&str]) -> Result<Value, String> {
+    serde_json::from_slice(&rex_output(args)?).or(Ok(Value::Null))
+}
+
+fn rex_output(args: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new("rex")
         .args(args)
         .env_remove("REX_SESSION")
@@ -51,7 +55,7 @@ fn rex(args: &[&str]) -> Result<Value, String> {
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    serde_json::from_slice(&output.stdout).or(Ok(Value::Null))
+    Ok(output.stdout)
 }
 
 fn claude_argv(socket: &Path) -> Result<Vec<String>, String> {
@@ -727,4 +731,101 @@ async fn rex_tab_mirrors_prompts_cards_stops_renames_and_closes_through_slack() 
 #[serial]
 async fn hc_tab_behaves_the_same_through_the_router() -> Result<(), String> {
     Box::pin(run(Kind::Hc, "testrun-hc-live")).await
+}
+
+#[test]
+#[serial]
+fn rex_worker_matches_capture_with_scrollback_and_recovers_after_close() -> Result<(), String> {
+    let label = "testrun-rex-worker-read";
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let tab = start(
+        Kind::Rex,
+        label,
+        &cwd,
+        &[
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "i=0; while [ \"$i\" -lt 128 ]; do printf 'rex worker row %s\\n' \"$i\"; i=$((i + 1)); done; printf 'rex worker ready\\n'; exec cat".to_owned(),
+        ],
+    )?;
+    let result = check_rex_worker_screen(&tab);
+    Rex.close_space(&tab.space)?;
+    result?;
+    let error = Rex
+        .read_screen(&tab.terminal)
+        .expect_err("closed Rex terminal must fail");
+    assert!(error.contains("not_found"), "{error}");
+    assert!(
+        Rex.layout()?
+            .spaces
+            .iter()
+            .all(|space| space.space_id != tab.space),
+        "named zero-leftover check: {label} Rex session"
+    );
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn rex_read_fails_in_time_when_its_worker_hangs_and_the_next_read_works() -> Result<(), String> {
+    Rex.layout()?;
+    let reads = std::thread::spawn(|| {
+        loop {
+            let started = Instant::now();
+            if let Err(error) = Rex.layout() {
+                return (error, started.elapsed());
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let stopped = Command::new("pkill")
+        .args(["-STOP", "-x", "rex", "-P", &std::process::id().to_string()])
+        .status()
+        .map_err(|error| error.to_string())?;
+    assert!(stopped.success(), "no Rex worker to stop");
+    let (error, waited) = reads
+        .join()
+        .map_err(|_| "the reading thread panicked".to_owned())?;
+    assert!(error.contains("no answer within"), "{error}");
+    assert!(waited < Duration::from_secs(11), "{waited:?}");
+    Rex.layout()?;
+    Ok(())
+}
+
+fn check_rex_worker_screen(tab: &Tab) -> Result<(), String> {
+    let target = ["-s", &tab.space, "-b", &tab.terminal];
+    let size = rex(&[
+        "--autostart=false",
+        "block",
+        "call",
+        "-s",
+        &tab.space,
+        "-b",
+        &tab.terminal,
+        "size",
+    ])?;
+    let rows = serde_json::from_value::<usize>(size["rows"].clone())
+        .map_err(|error| format!("Rex terminal size: {error}"))?;
+    let capture = [&["--autostart=false", "capture"][..], &target].concat();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let output = rex_output(&capture)?;
+        let output = String::from_utf8_lossy(&output);
+        if output.contains("rex worker ready") {
+            let lines: Vec<_> = output.lines().collect();
+            if lines.len() <= rows {
+                return Err("Rex test terminal has no scrollback".to_owned());
+            }
+            let expected = lines[lines.len() - rows..].join("\n");
+            let actual = Rex.read_screen(&tab.terminal)?;
+            if actual != expected {
+                return Err("Rex worker screen differs from rex capture".to_owned());
+            }
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("Rex test terminal did not finish writing its screen".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
