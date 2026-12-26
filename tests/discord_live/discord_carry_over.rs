@@ -119,7 +119,7 @@ mod real_guild {
             .map_err(|error| error.to_string())?;
         let unmatched_name = format!("{label}-gone [{old_space}:t9]");
         let unmatched = old_thread(guild, channel, &unmatched_name).await?;
-        let other = super::support::channel(guild, &format!("{label}-other")).await?;
+        let other = crate::support::channel(guild, &format!("{label}-other")).await?;
         let other_topic = format!("herdr workspace [{old_space}x]");
         guild
             .client
