@@ -189,8 +189,11 @@ pub fn submit_owner_prompt(host: &impl Host, target: &str, text: &str) -> Result
         return Ok(());
     }
     if let Err(error) = host.keys(target, &["enter"]) {
-        crate::bridge_eprintln!("prompt recovery Enter failed for {target}: {error}");
-        return Ok(());
+        if terminal_started(host, target, sent.turn, STALL_RECOVERY_POLL_BOUND) == Ok(true) {
+            crate::bridge_eprintln!("prompt recovery Enter failed for {target}: {error}");
+            return Ok(());
+        }
+        return Err(error);
     }
     if terminal_started(host, target, sent.turn, STALL_RECOVERY_POLL_BOUND)? {
         return Ok(());
