@@ -747,16 +747,19 @@ pub fn format_detection_question(text: &str) -> Option<String> {
             (!trimmed.is_empty() && trimmed.chars().all(|ch| ch == '─')).then_some(index)
         })
         .collect();
-    if rule_lines.len() < 2 {
-        return None;
-    }
-    let header_rule = rule_lines[rule_lines.len() - 2];
-    let last_rule = rule_lines[rule_lines.len() - 1];
-    let block: Vec<String> = lines
-        .get(header_rule + 2..last_rule)?
-        .iter()
-        .map(|line| normalize_dialog_line(line))
-        .collect();
+    let block: Vec<String> = match rule_lines.as_slice() {
+        [] => return None,
+        [only] => lines
+            .get(only + 1..)?
+            .iter()
+            .map(|line| normalize_dialog_line(line))
+            .collect(),
+        [.., header_rule, last_rule] => lines
+            .get(header_rule + 2..*last_rule)?
+            .iter()
+            .map(|line| normalize_dialog_line(line))
+            .collect(),
+    };
     let start = block.iter().position(|line| !line.trim().is_empty())?;
     let end = block.iter().rposition(|line| !line.trim().is_empty())? + 1;
     Some(block[start..end].join("\n"))
@@ -827,6 +830,23 @@ mod tests {
         let result = read_agent_log(&session, &path);
         std::fs::remove_file(&path).expect("remove log");
         result.expect("read log")
+    }
+
+    #[test]
+    fn format_detection_question_reads_one_rule_and_two_rule_dialogs() {
+        let rule = "─".repeat(40);
+        let two_rule = format!(
+            "❯ ask me a color\n{rule}\n ☐ Color\n\n│ Which color?\n\n❯ 1. Red\n     Pick Red\n  2. Blue\n     Pick Blue\n  3. Type something.\n{rule}\n  4. Chat about this\n"
+        );
+        let one_rule = format!(
+            "❯ Use the AskUserQuestion tool\n\n{rule}\n  Ask · Color\n\n  Which color do you choose?\n  ❯ 1. Red\n       Choose red\n    2. Blue\n       Choose blue\n    3. Type something else\n\n  ↑/↓ to navigate · enter to select · esc to cancel\n"
+        );
+        let two = super::format_detection_question(&two_rule).expect("two-rule dialog");
+        let one = super::format_detection_question(&one_rule).expect("one-rule dialog");
+        assert!(two.contains("Which color?"), "{two}");
+        assert!(two.contains("Type something"), "{two}");
+        assert!(one.contains("Which color do you choose?"), "{one}");
+        assert!(one.contains("Type something"), "{one}");
     }
 
     #[test]
