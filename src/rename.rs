@@ -1,12 +1,18 @@
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
 use twilight_model::channel::Channel;
 use twilight_model::guild::audit_log::{AuditLogChange, AuditLogEntry, AuditLogEventType};
 use twilight_model::id::Id;
-use twilight_model::id::marker::{ChannelMarker, GuildMarker, UserMarker};
+use twilight_model::id::marker::{AuditLogEntryMarker, ChannelMarker, GuildMarker, UserMarker};
 
 use crate::{
     ChatScope, HerdrSpace, HerdrTab, Renamed, TEST_RUN_PREFIX, format_thread_name,
     resolve_owner_deleted_tab, resolve_owner_deleted_workspace, workspace_channel_name,
 };
+
+static APPLIED_RENAMES: LazyLock<Mutex<HashMap<Id<ChannelMarker>, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuildRename {
@@ -118,18 +124,27 @@ pub fn herdr_rename(
 }
 
 #[must_use]
-pub fn owner_renamed(rename: &GuildRename, entries: &[AuditLogEntry], owner_id: &str) -> bool {
+fn owner_rename_audit_id(
+    rename: &GuildRename,
+    entries: &[AuditLogEntry],
+    owner: Id<UserMarker>,
+) -> Option<Id<AuditLogEntryMarker>> {
     let target = rename.id().cast();
-    entries.iter().any(|entry| {
-        entry.action_type == rename.audit_log_event()
-            && entry.target_id == Some(target)
-            && entry
-                .user_id
-                .is_some_and(|user| user.to_string() == owner_id)
-            && entry.changes.iter().any(|change| {
-                matches!(change, AuditLogChange::Name { new: Some(new), .. } if new == rename.name())
-            })
-    })
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.action_type == rename.audit_log_event()
+                && entry.target_id == Some(target)
+                && entry.changes.iter().any(|change| matches!(change, AuditLogChange::Name { .. }))
+        })
+        .max_by_key(|entry| entry.id)
+        .filter(|entry| {
+            entry.user_id == Some(owner)
+                && entry.changes.iter().any(|change| {
+                    matches!(change, AuditLogChange::Name { new: Some(new), .. } if new == rename.name())
+                })
+        })
+        .map(|entry| entry.id)
 }
 
 pub async fn handle_guild_rename<F>(
@@ -160,15 +175,23 @@ where
     let entries = client
         .audit_log(guild)
         .action_type(rename.audit_log_event())
-        .user_id(owner)
         .await
         .map_err(|error| format!("guild audit log: {error}"))?
         .model()
         .await
         .map_err(|error| format!("guild audit log: {error}"))?
         .entries;
-    if !owner_renamed(&rename, &entries, owner_id) {
+    let Some(audit_id) = owner_rename_audit_id(&rename, &entries, owner) else {
         return Ok(());
+    };
+    {
+        let mut seen = APPLIED_RENAMES.lock().map_err(|error| error.to_string())?;
+        let prior = seen.entry(rename.id()).or_default();
+        if *prior >= audit_id.get() {
+            return Ok(());
+        }
+        *prior = audit_id.get();
+        drop(seen);
     }
     let applied = tokio::task::spawn_blocking(move || apply(renamed))
         .await
@@ -199,7 +222,7 @@ mod tests {
     use twilight_model::guild::audit_log::{AuditLogChange, AuditLogEntry, AuditLogEventType};
     use twilight_model::id::Id;
 
-    use super::{GuildRename, herdr_rename, owner_renamed};
+    use super::{GuildRename, herdr_rename, owner_rename_audit_id};
     use crate::{HerdrSpace, HerdrTab, Renamed};
 
     const OWNER: u64 = 100_000_000_000_000_001;
@@ -253,6 +276,11 @@ mod tests {
                 "a thread name without the tab suffix",
                 thread("testrun-whole-409426260"),
                 Some(tab("testrun-whole-409426260")),
+            ),
+            (
+                "the owner removes only the tab suffix",
+                thread("testrun-tab-409426260"),
+                Some(tab("testrun-tab-409426260")),
             ),
             (
                 "the thread name the bridge sets",
@@ -335,10 +363,15 @@ mod tests {
         ];
         for (name, entry, expected) in cases {
             assert_eq!(
-                owner_renamed(&thread(renamed), &[entry], &OWNER.to_string()),
+                owner_rename_audit_id(&thread(renamed), &[entry], Id::new(OWNER)).is_some(),
                 expected,
                 "{name}"
             );
         }
+
+        let old = entry(OWNER, THREAD, renamed);
+        let mut newer = entry(OWNER + 1, THREAD, "newer-thread-name");
+        newer.id = Id::new(2);
+        assert!(owner_rename_audit_id(&thread(renamed), &[newer, old], Id::new(OWNER)).is_none());
     }
 }

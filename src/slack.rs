@@ -572,8 +572,7 @@ impl<H: Host> Slack<H> {
         })
     }
     async fn queue_rename(&self, channel: SlackChannelInfo, name: String) {
-        if channel.name.as_ref() == Some(&name)
-            || !channel_scope(self.scope, self.ignore_test_runs, &channel)
+        if !channel_scope(self.scope, self.ignore_test_runs, &channel)
             || (self.scope == ChatScope::TestRuns && !name.starts_with("testrun-"))
         {
             return;
@@ -585,8 +584,23 @@ impl<H: Host> Slack<H> {
         {
             return;
         }
-        if let Some((_, job)) = jobs.remove(&channel.id) {
+        let interrupted = jobs.remove(&channel.id).is_some_and(|(_, job)| {
+            let active = !job.is_finished();
             job.abort();
+            active
+        });
+        let topology = self.state.topology.lock().await;
+        let matches = topology
+            .channels
+            .iter()
+            .find(|entry| entry.id == channel.id)
+            .unwrap_or(&channel)
+            .name
+            .as_ref()
+            == Some(&name);
+        drop(topology);
+        if matches && !interrupted {
+            return;
         }
         let (client, token, cache, events) = (
             self.state.client.clone(),
