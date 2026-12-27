@@ -7,7 +7,7 @@ use twilight_model::id::marker::{ChannelMarker, GuildMarker, UserMarker};
 
 use crate::{
     Closed, OwnedTab, TopologyCache, delete_thread_created_message, forget_owned,
-    resolve_owner_deleted_tab, resolve_owner_deleted_workspace,
+    owned_channel_space, resolve_owner_deleted_tab,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,9 +43,7 @@ impl GuildDeletion {
     fn owned_close(&self) -> Option<Close> {
         match self {
             Self::Thread { id } => resolve_owner_deleted_tab(*id).map(Close::Tab),
-            Self::Channel(channel) => {
-                resolve_owner_deleted_workspace(channel).map(Close::Workspace)
-            }
+            Self::Channel(channel) => owned_channel_space(channel.id).map(Close::Workspace),
         }
     }
 }

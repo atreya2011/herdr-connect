@@ -8,7 +8,7 @@ use twilight_model::id::marker::{AuditLogEntryMarker, ChannelMarker, GuildMarker
 
 use crate::{
     ChatScope, HerdrSpace, HerdrTab, Renamed, TEST_RUN_PREFIX, format_thread_name,
-    resolve_owner_deleted_tab, resolve_owner_deleted_workspace, workspace_channel_name,
+    owned_channel_space, resolve_owner_deleted_tab, workspace_channel_name,
 };
 
 static APPLIED_RENAMES: LazyLock<Mutex<HashMap<Id<ChannelMarker>, u64>>> =
@@ -60,7 +60,7 @@ pub fn owned_rename(channel: Channel) -> Option<GuildRename> {
             name: channel.name?,
         });
     }
-    let space_id = resolve_owner_deleted_workspace(&channel)?;
+    let space_id = owned_channel_space(channel.id)?;
     Some(GuildRename::Channel {
         id: channel.id,
         space_id,

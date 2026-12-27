@@ -541,37 +541,27 @@ pub async fn archived_threads(
     }
 }
 
-pub fn is_unknown_channel_error(error: &twilight_http::Error) -> bool {
+fn is_not_found_error(error: &twilight_http::Error, code: u64) -> bool {
     matches!(
         error.kind(),
         twilight_http::error::ErrorType::Response {
             status,
             error: twilight_http::api_error::ApiError::General(api_error),
             ..
-        } if *status == twilight_http::response::StatusCode::NOT_FOUND && api_error.code == 10003
+        } if *status == twilight_http::response::StatusCode::NOT_FOUND && api_error.code == code
     )
+}
+
+pub fn is_unknown_channel_error(error: &twilight_http::Error) -> bool {
+    is_not_found_error(error, 10003)
 }
 
 fn is_unknown_message_error(error: &twilight_http::Error) -> bool {
-    matches!(
-        error.kind(),
-        twilight_http::error::ErrorType::Response {
-            status,
-            error: twilight_http::api_error::ApiError::General(api_error),
-            ..
-        } if *status == twilight_http::response::StatusCode::NOT_FOUND && api_error.code == 10008
-    )
+    is_not_found_error(error, 10008)
 }
 
 pub fn is_unknown_webhook_error(error: &twilight_http::Error) -> bool {
-    matches!(
-        error.kind(),
-        twilight_http::error::ErrorType::Response {
-            status,
-            error: twilight_http::api_error::ApiError::General(api_error),
-            ..
-        } if *status == twilight_http::response::StatusCode::NOT_FOUND && api_error.code == 10015
-    )
+    is_not_found_error(error, 10015)
 }
 
 pub async fn delete_thread_created_message(
@@ -801,20 +791,14 @@ pub fn is_test_run_name(name: Option<&str>) -> bool {
 }
 
 #[must_use]
-pub fn resolve_owner_deleted_workspace(deleted: &Channel) -> Option<String> {
-    owned_channel_space(deleted.id)
-}
-
-#[must_use]
 pub fn owned_channel_space(channel_id: Id<ChannelMarker>) -> Option<String> {
     owned_topology().workspaces.get(&channel_id).cloned()
 }
 
-pub async fn delete_tab_thread<S: std::hash::BuildHasher + Sync>(
+pub async fn delete_tab_thread(
     client: &twilight_http::Client,
     channels: &[Channel],
     active_threads: &mut Vec<Channel>,
-    archived_cache: &mut HashMap<Id<ChannelMarker>, Vec<Channel>, S>,
     space_id: &str,
     tab_id: &str,
     ignore_test_runs: bool,
@@ -829,17 +813,8 @@ pub async fn delete_tab_thread<S: std::hash::BuildHasher + Sync>(
     let mut resolved =
         single_matching_thread(active_threads, workspace_channel, &thread_suffix, tab_id)?;
     if resolved.is_none() {
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            archived_cache.entry(workspace_channel)
-        {
-            entry.insert(archived_threads(client, workspace_channel).await?);
-        }
-        resolved = single_matching_thread(
-            &archived_cache[&workspace_channel],
-            workspace_channel,
-            &thread_suffix,
-            tab_id,
-        )?;
+        let archived = archived_threads(client, workspace_channel).await?;
+        resolved = single_matching_thread(&archived, workspace_channel, &thread_suffix, tab_id)?;
     }
     let Some(thread) = resolved else {
         return Ok(());

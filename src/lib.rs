@@ -95,8 +95,8 @@ pub use topology::{
     fetch_topology_lists, forget_owned, herdr_names, is_test_run_name, owned_channel_space,
     owned_thread_is_test_run, production_topology_enabled, reconcile_topology_cache,
     register_archived_tab_threads, remember_tab_threads, remember_workspace_channels,
-    resolve_owner_deleted_tab, resolve_owner_deleted_workspace, route_topology, sync_topology,
-    topology_absent_from_herdr, workspace_channel_id, workspace_channel_name,
+    resolve_owner_deleted_tab, route_topology, sync_topology, topology_absent_from_herdr,
+    workspace_channel_id, workspace_channel_name,
 };
 pub use watcher::{Transition, is_postable_transition};
 

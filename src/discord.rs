@@ -351,7 +351,7 @@ impl<H: crate::Host> Discord<H> {
                 if !is_test_run_name(channel.name.as_deref()) {
                     return Ok(false);
                 }
-                let Some(workspace) = crate::resolve_owner_deleted_workspace(channel) else {
+                let Some(workspace) = crate::owned_channel_space(channel.id) else {
                     return Ok(false);
                 };
                 self.accepts_herdr_route(&workspace, "").await
@@ -426,7 +426,7 @@ impl<H: crate::Host> Discord<H> {
         let (host, deletion) = (self.host.clone(), deletion.clone());
         tokio::task::spawn_blocking(move || match deletion {
             GuildDeletion::Channel(channel) => {
-                let Some(space_id) = crate::resolve_owner_deleted_workspace(&channel) else {
+                let Some(space_id) = crate::owned_channel_space(channel.id) else {
                     return Ok(false);
                 };
                 crate::route_is_test_run(&host, &space_id, "")
@@ -692,15 +692,10 @@ impl<H: crate::Host> Chat for Discord<H> {
         let (channels, active_threads) = reconcile_topology_cache(&mut guard, fetched);
         let result = match closure {
             TopologyClosure::Tab { space_id, tab_id } => {
-                let mut archived_cache: HashMap<
-                    Id<ChannelMarker>,
-                    Vec<twilight_model::channel::Channel>,
-                > = HashMap::new();
                 delete_tab_thread(
                     &self.client,
                     channels,
                     active_threads,
-                    &mut archived_cache,
                     space_id,
                     tab_id,
                     self.ignore_test_runs,

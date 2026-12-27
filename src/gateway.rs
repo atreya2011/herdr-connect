@@ -7,7 +7,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::Host;
 use crate::activity::ActivityFrame;
 use crate::broker::{PermissionResponder, handle_component};
-use crate::chat::{Chat, Closed, Inbound, Renamed};
+use crate::chat::{Chat, ChatError, Closed, Inbound, Renamed};
 
 struct OwnerPromptRequest<C: Chat> {
     responder: Arc<PermissionResponder<C>>,
@@ -88,11 +88,25 @@ pub async fn drive_gateway<C: Chat>(
             }
             Ok(Inbound::Deleted(deletion)) => {
                 let label = deletion.to_string();
-                spawn_deletion(&responder, &notices, deletion);
+                let responder = Arc::clone(&responder);
+                let host = responder.chat().host().clone();
+                spawn_owner_change(&notices, "deletion", async move {
+                    responder
+                        .chat()
+                        .handle_deletion(deletion, move |closed| close_in_herdr(&host, closed))
+                        .await
+                });
                 format!("chat gateway deletion: {label}")
             }
             Ok(Inbound::Renamed(rename)) => {
-                spawn_rename(&responder, &notices, rename);
+                let responder = Arc::clone(&responder);
+                let host = responder.chat().host().clone();
+                spawn_owner_change(&notices, "rename", async move {
+                    responder
+                        .chat()
+                        .handle_rename(rename, move |renamed| rename_in_herdr(&host, renamed))
+                        .await
+                });
                 continue;
             }
             Err(error) => format!("chat gateway error: {error}"),
@@ -104,40 +118,15 @@ pub async fn drive_gateway<C: Chat>(
     Err("chat gateway fatally closed; owner prompts are no longer received".to_owned())
 }
 
-fn spawn_deletion<C: Chat>(
-    responder: &Arc<PermissionResponder<C>>,
+fn spawn_owner_change(
     notices: &Sender<String>,
-    deletion: C::Deletion,
+    change: &'static str,
+    handled: impl Future<Output = Result<(), ChatError>> + Send + 'static,
 ) {
-    let responder = Arc::clone(responder);
     let notices = notices.clone();
-    let host = responder.chat().host().clone();
     tokio::spawn(async move {
-        if let Err(error) = responder
-            .chat()
-            .handle_deletion(deletion, move |closed| close_in_herdr(&host, closed))
-            .await
-        {
-            let _ = notices.send(format!("chat owner deletion error: {error}"));
-        }
-    });
-}
-
-fn spawn_rename<C: Chat>(
-    responder: &Arc<PermissionResponder<C>>,
-    notices: &Sender<String>,
-    rename: C::Rename,
-) {
-    let responder = Arc::clone(responder);
-    let notices = notices.clone();
-    let host = responder.chat().host().clone();
-    tokio::spawn(async move {
-        if let Err(error) = responder
-            .chat()
-            .handle_rename(rename, move |renamed| rename_in_herdr(&host, renamed))
-            .await
-        {
-            let _ = notices.send(format!("chat owner rename error: {error}"));
+        if let Err(error) = handled.await {
+            let _ = notices.send(format!("chat owner {change} error: {error}"));
         }
     });
 }
