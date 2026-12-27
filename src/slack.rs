@@ -787,7 +787,10 @@ impl SlackState {
         if let Err(failure) = self.track_working(&route, false).await {
             crate::bridge_eprintln!("Slack status clear error: {failure}");
         }
-        self.working.lock().await.remove(&route);
+        let refresher = self.working.lock().await.remove(&route);
+        if let Some(Some(task)) = refresher {
+            task.abort();
+        }
         let name = format!(
             "{}-archived-{}",
             channel

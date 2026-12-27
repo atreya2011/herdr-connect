@@ -266,16 +266,21 @@ impl<H: crate::Host> Slack<H> {
             .with_parse("none".into())
             .with_unfurl_links(false)
             .with_unfurl_media(false);
-        self.state
+        let result = self
+            .state
             .client
             .open_session(&self.state.token)
             .chat_post_message(&request)
-            .await
-            .map_err(error)?;
+            .await;
+        if let Err(failure) = result {
+            self.invalidate_if_gone(&failure).await;
+            return Err(error(failure));
+        }
         Ok(())
     }
 
     pub(super) async fn use_status_message(&self, route: &SlackRoute, message: &SlackTs) {
+        let mut tasks = self.state.working.lock().await;
         let previous = self
             .state
             .status_messages
@@ -286,10 +291,11 @@ impl<H: crate::Host> Slack<H> {
             .as_ref()
             .is_some_and(|previous| previous != message)
         {
-            let task = self.state.working.lock().await.remove(route);
+            let task = tasks.remove(route);
             if let Some(Some(task)) = task {
                 task.abort();
             }
+            drop(tasks);
             if let Some(previous) = previous
                 && let Err(failure) = self
                     .state
@@ -361,6 +367,7 @@ impl SlackState {
     }
 
     pub async fn track_working(&self, route: &SlackRoute, working: bool) -> Result<(), ChatError> {
+        let mut tasks = self.working.lock().await;
         if !self
             .status_messages
             .lock()
@@ -369,17 +376,15 @@ impl SlackState {
         {
             return Ok(());
         }
-        let mut tasks = self.working.lock().await;
-        if tasks
-            .get(route)
-            .is_some_and(|task| task.is_some() == working)
-        {
+        if tasks.get(route).is_some_and(|task| {
+            task.as_ref()
+                .map_or(!working, |task| working && !task.is_finished())
+        }) {
             return Ok(());
         }
         if let Some(Some(task)) = tasks.remove(route) {
             task.abort();
         }
-        drop(tasks);
         self.set_working(route, working).await?;
         if working {
             let (client, token, loading, route, events) = (
@@ -397,7 +402,7 @@ impl SlackState {
                 .cloned()
                 .ok_or_else(|| error("working status needs an owner message"))?;
             let key = route.clone();
-            self.working.lock().await.insert(
+            tasks.insert(
                 key,
                 Some(tokio::spawn(async move {
                     loop {
@@ -412,8 +417,9 @@ impl SlackState {
                 })),
             );
         } else {
-            self.working.lock().await.insert(route.clone(), None);
+            tasks.insert(route.clone(), None);
         }
+        drop(tasks);
         Ok(())
     }
 }
