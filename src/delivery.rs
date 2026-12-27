@@ -59,6 +59,38 @@ fn map_send_error(error: &twilight_http::Error) -> String {
     }
 }
 
+async fn create_message(
+    client: &twilight_http::Client,
+    channel: twilight_model::id::Id<twilight_model::id::marker::ChannelMarker>,
+    payload: &Value,
+    describe: fn(&twilight_http::Error) -> String,
+) -> Result<twilight_model::id::Id<twilight_model::id::marker::MessageMarker>, String> {
+    client
+        .create_message(channel)
+        .payload_json(payload.to_string().as_bytes())
+        .await
+        .map_err(|error| describe(&error))?
+        .model()
+        .await
+        .map(|message| message.id)
+        .map_err(|error| error.to_string())
+}
+
+async fn update_message(
+    client: &twilight_http::Client,
+    channel: twilight_model::id::Id<twilight_model::id::marker::ChannelMarker>,
+    message: twilight_model::id::Id<twilight_model::id::marker::MessageMarker>,
+    payload: &Value,
+    describe: fn(&twilight_http::Error) -> String,
+) -> Result<(), String> {
+    client
+        .update_message(channel, message)
+        .payload_json(payload.to_string().as_bytes())
+        .await
+        .map(drop)
+        .map_err(|error| describe(&error))
+}
+
 pub async fn deliver_live_message(
     client: &twilight_http::Client,
     channel: twilight_model::id::Id<twilight_model::id::marker::ChannelMarker>,
@@ -71,16 +103,7 @@ pub async fn deliver_live_message(
         "nonce": nonce,
         "enforce_nonce": true,
     });
-    let payload = payload.to_string().into_bytes();
-    client
-        .create_message(channel)
-        .payload_json(&payload)
-        .await
-        .map_err(|error| map_send_error(&error))?
-        .model()
-        .await
-        .map(|message| message.id)
-        .map_err(|error| error.to_string())
+    create_message(client, channel, &payload, map_send_error).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,13 +124,9 @@ pub async fn fetch_owner_identity(
         .await
         .map_err(|error| error.to_string())?;
     Ok(OwnerIdentity {
-        display_name: owner_display_name(user.global_name.as_deref(), &user.name),
+        display_name: user.global_name.unwrap_or(user.name),
         avatar_url: owner_avatar_url(user.id, user.avatar),
     })
-}
-
-fn owner_display_name(global_name: Option<&str>, username: &str) -> String {
-    global_name.unwrap_or(username).to_owned()
 }
 
 fn owner_avatar_url(
@@ -203,16 +222,7 @@ pub async fn deliver_activity_message(
         PAYLOAD_CONTENT_KEY: content,
         ALLOWED_MENTIONS_KEY: {ALLOWED_MENTIONS_PARSE_KEY: []},
     });
-    let payload = payload.to_string().into_bytes();
-    client
-        .create_message(channel)
-        .payload_json(&payload)
-        .await
-        .map_err(|error| map_send_error(&error))?
-        .model()
-        .await
-        .map(|message| message.id)
-        .map_err(|error| error.to_string())
+    create_message(client, channel, &payload, map_send_error).await
 }
 
 pub async fn update_activity_message(
@@ -225,13 +235,7 @@ pub async fn update_activity_message(
         PAYLOAD_CONTENT_KEY: content,
         ALLOWED_MENTIONS_KEY: {ALLOWED_MENTIONS_PARSE_KEY: []},
     });
-    let payload = payload.to_string().into_bytes();
-    client
-        .update_message(channel, message)
-        .payload_json(&payload)
-        .await
-        .map_err(|error| map_send_error(&error))?;
-    Ok(())
+    update_message(client, channel, message, &payload, map_send_error).await
 }
 
 pub async fn deliver_transition_card(
@@ -266,16 +270,7 @@ pub async fn deliver_transition_card(
         "nonce": nonce,
         "enforce_nonce": true,
     });
-    let payload = payload.to_string().into_bytes();
-    client
-        .create_message(channel)
-        .payload_json(&payload)
-        .await
-        .map_err(|error| map_send_error(&error))?
-        .model()
-        .await
-        .map(|message| message.id)
-        .map_err(|error| error.to_string())
+    create_message(client, channel, &payload, map_send_error).await
 }
 
 pub async fn expire_informational_card(
@@ -290,13 +285,7 @@ pub async fn expire_informational_card(
         PAYLOAD_COMPONENTS_KEY: [],
         ALLOWED_MENTIONS_KEY: {ALLOWED_MENTIONS_PARSE_KEY: []},
     });
-    let payload = payload.to_string().into_bytes();
-    client
-        .update_message(channel, message)
-        .payload_json(&payload)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(())
+    update_message(client, channel, message, &payload, ToString::to_string).await
 }
 
 pub async fn deliver_permission_card(
@@ -316,16 +305,7 @@ pub async fn deliver_permission_card(
         PAYLOAD_COMPONENTS_KEY: permission_components(token, false),
         ALLOWED_MENTIONS_KEY: {ALLOWED_MENTIONS_PARSE_KEY: []},
     });
-    let payload = payload.to_string().into_bytes();
-    client
-        .create_message(channel)
-        .payload_json(&payload)
-        .await
-        .map_err(|error| error.to_string())?
-        .model()
-        .await
-        .map(|message| message.id)
-        .map_err(|error| error.to_string())
+    create_message(client, channel, &payload, ToString::to_string).await
 }
 
 const fn permission_card_title(vendor: PermissionVendor) -> &'static str {
@@ -348,17 +328,7 @@ fn permission_card_description(tool: &str, command: &str) -> String {
         .filter(|character| !character.is_control())
         .map(|character| if character == '`' { 'ˋ' } else { character })
         .collect::<String>();
-    let tool_length = sanitized_tool.chars().count();
-    let bounded_tool = if tool_length > tool_limit {
-        let mut bounded = sanitized_tool
-            .chars()
-            .take(tool_limit - 1)
-            .collect::<String>();
-        bounded.push('…');
-        bounded
-    } else {
-        sanitized_tool
-    };
+    let bounded_tool = truncate_with_ellipsis(&sanitized_tool, tool_limit);
     let prefix = format!("{tool_prefix}{bounded_tool}{tool_suffix}");
     let command_limit =
         MAX_PERMISSION_DESCRIPTION_LENGTH - (prefix.chars().count() + suffix.chars().count());
@@ -366,17 +336,7 @@ fn permission_card_description(tool: &str, command: &str) -> String {
         .chars()
         .map(|character| if character == '`' { 'ˋ' } else { character })
         .collect::<String>();
-    let command_length = sanitized_command.chars().count();
-    let bounded_command = if command_length > command_limit {
-        let mut bounded = sanitized_command
-            .chars()
-            .take(command_limit - 1)
-            .collect::<String>();
-        bounded.push('…');
-        bounded
-    } else {
-        sanitized_command
-    };
+    let bounded_command = truncate_with_ellipsis(&sanitized_command, command_limit);
     format!("{prefix}{bounded_command}{suffix}")
 }
 
@@ -392,13 +352,7 @@ pub async fn expire_permission_card(
         PAYLOAD_COMPONENTS_KEY: permission_components(token, true),
         ALLOWED_MENTIONS_KEY: {ALLOWED_MENTIONS_PARSE_KEY: []},
     });
-    let payload = payload.to_string().into_bytes();
-    client
-        .update_message(channel, message)
-        .payload_json(&payload)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(())
+    update_message(client, channel, message, &payload, ToString::to_string).await
 }
 
 fn permission_components(token: &str, disabled: bool) -> serde_json::Value {
@@ -436,18 +390,8 @@ pub async fn deliver_question_card(
     token: &str,
     owner_id: &str,
 ) -> Result<twilight_model::id::Id<twilight_model::id::marker::MessageMarker>, String> {
-    let payload = question_card_payload(question, token, owner_id)
-        .to_string()
-        .into_bytes();
-    client
-        .create_message(channel)
-        .payload_json(&payload)
-        .await
-        .map_err(|error| error.to_string())?
-        .model()
-        .await
-        .map(|message| message.id)
-        .map_err(|error| error.to_string())
+    let payload = question_card_payload(question, token, owner_id);
+    create_message(client, channel, &payload, ToString::to_string).await
 }
 
 pub async fn update_question_card(
@@ -458,15 +402,8 @@ pub async fn update_question_card(
     token: &str,
     owner_id: &str,
 ) -> Result<(), String> {
-    let payload = question_card_payload(question, token, owner_id)
-        .to_string()
-        .into_bytes();
-    client
-        .update_message(channel, message)
-        .payload_json(&payload)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(())
+    let payload = question_card_payload(question, token, owner_id);
+    update_message(client, channel, message, &payload, ToString::to_string).await
 }
 
 fn question_card_title(header: &str) -> String {
@@ -573,8 +510,7 @@ mod tests {
 
     use super::{
         MAX_PERMISSION_DESCRIPTION_LENGTH, allowed_mentions, live_message_nonce, owner_avatar_url,
-        owner_display_name, permission_card_description, permission_card_title,
-        transition_card_nonce_for_start,
+        permission_card_description, permission_card_title, transition_card_nonce_for_start,
     };
     use crate::permission::PermissionVendor;
     use twilight_model::id::Id;
@@ -716,17 +652,6 @@ mod tests {
 
         assert!(description.contains("rm -rf /tmp/x"));
         assert!(description.chars().count() <= MAX_PERMISSION_DESCRIPTION_LENGTH);
-    }
-
-    #[test]
-    fn owner_display_name_prefers_global_name_over_username() {
-        let cases = [
-            (Some("Global Name"), "handle", "Global Name"),
-            (None, "handle", "handle"),
-        ];
-        for (global_name, username, expected) in cases {
-            assert_eq!(owner_display_name(global_name, username), expected);
-        }
     }
 
     #[test]

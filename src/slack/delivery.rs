@@ -30,14 +30,7 @@ async fn loading_text(
         .get(channel)
         .cloned()
         .unwrap_or_else(|| WORKING_LOADING_TEXT.to_owned());
-    if text.chars().count() > MAX_LOADING_TEXT_CHARS {
-        text.chars()
-            .take(MAX_LOADING_TEXT_CHARS - 1)
-            .chain(['…'])
-            .collect()
-    } else {
-        text
-    }
+    crate::delivery::truncate_with_ellipsis(&text, MAX_LOADING_TEXT_CHARS)
 }
 
 async fn show_working(
