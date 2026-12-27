@@ -199,6 +199,25 @@ struct StatusRecord {
     state: String,
     #[serde(default)]
     app: Option<String>,
+    updated_at: Option<String>,
+}
+
+impl StatusRecord {
+    fn revision(&self) -> Result<u64, String> {
+        let updated_at = self
+            .updated_at
+            .as_deref()
+            .ok_or("rex status has no updated_at")?;
+        let timestamp =
+            time::OffsetDateTime::parse(updated_at, &time::format_description::well_known::Rfc3339)
+                .map_err(|error| format!("invalid rex status updated_at: {error}"))?;
+        u64::try_from(timestamp.unix_timestamp_nanos())
+            .map_err(|error| format!("rex status updated_at is out of range: {error}"))
+    }
+
+    fn has_progressed(&self, revision: u64) -> Result<bool, String> {
+        Ok(self.state == STATUS_WORKING || self.revision()? > revision)
+    }
 }
 
 #[derive(Deserialize)]
@@ -271,9 +290,8 @@ fn program_state(session: &str, block: &str) -> Result<Option<StatusRecord>, Str
         .find(|record| record.id.is_empty()))
 }
 
-fn state(session: &str, block: &str) -> Result<String, String> {
+fn state(session: &str, block: &str) -> Result<StatusRecord, String> {
     program_state(session, block)?
-        .map(|record| record.state)
         .ok_or_else(|| format!("rex block {block} reports no program status"))
 }
 
@@ -419,16 +437,16 @@ fn wait_for_state(
     session: &str,
     block: &str,
     bound: Duration,
-    done: impl Fn(&str) -> bool,
+    done: impl Fn(&StatusRecord) -> Result<bool, String>,
 ) -> Result<Option<String>, String> {
     let start = Instant::now();
     loop {
         let now = state(session, block)?;
-        if done(&now) {
+        if done(&now)? {
             return Ok(None);
         }
         if start.elapsed() >= bound {
-            return Ok(Some(now));
+            return Ok(Some(now.state));
         }
         std::thread::sleep(POLL);
     }
@@ -602,6 +620,7 @@ impl crate::Host for Rex {
     fn send(&self, terminal: &str, text: &str, _force: bool) -> Result<Sent, String> {
         let session = session_of(terminal)?;
         let status = state(&session, terminal)?;
+        let turn = status.revision()?;
         let modes: Modes = block_call(&session, terminal, "modes", &json!({}))?;
         let pasted = if modes
             .modes
@@ -614,18 +633,20 @@ impl crate::Host for Rex {
         };
         run(&["send", "-s", &session, "-b", terminal, "--", &pasted])?;
         run(&["send-key", "-s", &session, "-b", terminal, "enter"])?;
-        let started = if matches!(status.as_str(), STATUS_IDLE | STATUS_DONE) {
+        let started = if matches!(status.state.as_str(), STATUS_IDLE | STATUS_DONE) {
             Some(
-                wait_for_state(&session, terminal, START_WAIT, |now| now == STATUS_WORKING)?
-                    .is_none(),
+                wait_for_state(&session, terminal, START_WAIT, |now| {
+                    now.has_progressed(turn)
+                })?
+                .is_none(),
             )
         } else {
             None
         };
         Ok(Sent {
             started,
-            status: Some(status),
-            turn: 0,
+            status: Some(status.state),
+            turn,
         })
     }
 
@@ -637,14 +658,19 @@ impl crate::Host for Rex {
     }
 
     fn turn(&self, terminal: &str) -> Result<(Option<String>, u64), String> {
-        Ok((Some(state(&session_of(terminal)?, terminal)?), 0))
+        let record = state(&session_of(terminal)?, terminal)?;
+        let turn = record.revision()?;
+        Ok((Some(record.state), turn))
     }
 
     fn interrupt(&self, terminal: &str) -> Result<(), String> {
         let session = session_of(terminal)?;
         run(&["send-key", "-s", &session, "-b", terminal, "escape"])?;
         wait_for_state(&session, terminal, STOP_WAIT, |now| {
-            !matches!(now, STATUS_WORKING | STATUS_BLOCKED)
+            Ok(!matches!(
+                now.state.as_str(),
+                STATUS_WORKING | STATUS_BLOCKED
+            ))
         })?
         .map_or(Ok(()), |now| {
             Err(format!("rex terminal {terminal} still {now} after Esc"))
@@ -758,6 +784,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn status_progress_detects_a_turn_that_finished_between_polls() {
+        let before: StatusRecord = serde_json::from_value(json!({
+            "state": "idle",
+            "updated_at": "2026-01-01T09:00:00.000000001+09:00",
+        }))
+        .unwrap();
+        let revision = before.revision().unwrap();
+        for (state, updated_at, progressed) in [
+            ("idle", "2026-01-01T00:00:00.000000001Z", false),
+            ("idle", "2026-01-01T00:00:00.000000002Z", true),
+            ("done", "2026-01-01T00:00:00.000000002Z", true),
+            ("working", "2026-01-01T00:00:00.000000002Z", true),
+        ] {
+            let current: StatusRecord =
+                serde_json::from_value(json!({"state": state, "updated_at": updated_at})).unwrap();
+            assert_eq!(current.has_progressed(revision).unwrap(), progressed);
+        }
+    }
+
     fn sample_terminal(block: &str, app: &str, pid: u32) -> Terminal {
         Terminal {
             session: "session:00000000-0000-4000-8000-000000000001".into(),
@@ -767,6 +813,7 @@ mod tests {
                 id: String::new(),
                 state: "idle".into(),
                 app: Some(app.into()),
+                updated_at: None,
             }),
             foreground: Some(Foreground {
                 pid,
