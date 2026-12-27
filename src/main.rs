@@ -520,7 +520,9 @@ async fn process_scoped_snapshot<C: Chat>(
             to: status.clone(),
             terminal_id: terminal.clone(),
         };
-        update_blocked_lifecycle(discord, &terminal, leaving_blocked, state).await;
+        if leaving_blocked {
+            expire_blocked_card(discord, &terminal, &mut state.informational_cards).await;
+        }
         deliver_transition_if_postable(
             PostableTransitionContext {
                 snapshot,
@@ -541,13 +543,7 @@ async fn process_scoped_snapshot<C: Chat>(
             delete_activity_message(discord, state, &snapshot.terminal_id).await;
         }
     }
-    remember_previous_status(state, &terminal, &status);
-}
-
-fn remember_previous_status<C: Chat>(state: &mut BridgeState<C>, terminal: &str, status: &str) {
-    state
-        .previous
-        .insert(terminal.to_owned(), status.to_owned());
+    state.previous.insert(terminal, status);
 }
 
 struct PostableTransitionContext<'a, C: Chat> {
@@ -606,17 +602,6 @@ async fn deliver_transition_if_postable<C: Chat>(
 ) {
     if is_postable_transition(context.transition) {
         deliver_postable_transition(context, state).await;
-    }
-}
-
-async fn update_blocked_lifecycle<C: Chat>(
-    discord: &ChatConnection<C>,
-    terminal: &str,
-    leaving_blocked: bool,
-    state: &mut BridgeState<C>,
-) {
-    if leaving_blocked {
-        expire_blocked_card(discord, terminal, &mut state.informational_cards).await;
     }
 }
 
@@ -924,27 +909,25 @@ fn initial_live_position(start: Follower, path: &Path) -> Result<Follower, Strin
     }
 }
 
-fn read_new_terminal_prompts(
-    path: &Path,
-    position: Follower,
-) -> Result<(Vec<(String, Follower)>, Follower), String> {
+type FollowedTexts = (Vec<(String, Follower)>, Follower);
+
+fn followed_texts(
+    (texts, end): (Vec<(String, u64)>, u64),
+    follower: fn(u64) -> Follower,
+) -> FollowedTexts {
+    let texts = texts
+        .into_iter()
+        .map(|(text, end)| (text, follower(end)))
+        .collect();
+    (texts, follower(end))
+}
+
+fn read_new_terminal_prompts(path: &Path, position: Follower) -> Result<FollowedTexts, String> {
     match position {
-        Follower::Claude(offset) => {
-            let (prompts, checkpoint) = read_claude_prompts_incremental(path, offset)?;
-            let prompts = prompts
-                .into_iter()
-                .map(|(text, end)| (text, Follower::Claude(end)))
-                .collect();
-            Ok((prompts, Follower::Claude(checkpoint)))
-        }
-        Follower::Codex(offset) => {
-            let (prompts, checkpoint) = read_codex_prompts_incremental(path, offset)?;
-            let prompts = prompts
-                .into_iter()
-                .map(|(text, end)| (text, Follower::Codex(end)))
-                .collect();
-            Ok((prompts, Follower::Codex(checkpoint)))
-        }
+        Follower::Claude(offset) => read_claude_prompts_incremental(path, offset)
+            .map(|read| followed_texts(read, Follower::Claude)),
+        Follower::Codex(offset) => read_codex_prompts_incremental(path, offset)
+            .map(|read| followed_texts(read, Follower::Codex)),
         Follower::Cursor(last_rowid) => {
             let (prompts, new_rowid) = read_cursor_prompts_incremental(path, last_rowid)?;
             let prompts = prompts
@@ -1022,26 +1005,13 @@ async fn ensure_live_watch_started<C: Chat>(
     handle_live_event(discord, &terminal, state).await;
 }
 
-fn read_new_live_texts(
-    path: &Path,
-    position: Follower,
-) -> Result<(Vec<(String, Follower)>, Follower), String> {
+fn read_new_live_texts(path: &Path, position: Follower) -> Result<FollowedTexts, String> {
     match position {
         Follower::Claude(offset) => {
-            let (texts, new_offset) = read_claude_incremental(path, offset)?;
-            let texts = texts
-                .into_iter()
-                .map(|(text, end)| (text, Follower::Claude(end)))
-                .collect();
-            Ok((texts, Follower::Claude(new_offset)))
+            read_claude_incremental(path, offset).map(|read| followed_texts(read, Follower::Claude))
         }
         Follower::Codex(offset) => {
-            let (texts, new_offset) = read_codex_incremental(path, offset)?;
-            let texts = texts
-                .into_iter()
-                .map(|(text, end)| (text, Follower::Codex(end)))
-                .collect();
-            Ok((texts, Follower::Codex(new_offset)))
+            read_codex_incremental(path, offset).map(|read| followed_texts(read, Follower::Codex))
         }
         Follower::Cursor(rowid) => {
             let (texts, new_rowid) = read_cursor_incremental(path, rowid)?;
@@ -1107,7 +1077,11 @@ fn maybe_establish_terminal_prompt_baseline<C: Chat>(
             return;
         }
     };
-    if terminal_prompt_baseline_is_current(&state.terminal_prompt_positions, terminal, &path) {
+    if state
+        .terminal_prompt_positions
+        .get(terminal)
+        .is_some_and(|(existing_path, _, _)| existing_path == &path)
+    {
         state.seen_without_session.remove(terminal);
         return;
     }
@@ -1182,16 +1156,6 @@ fn follows_claude_session_log(
                     && path.extension().and_then(|ext| ext.to_str()) == Some("jsonl")
                     && path.is_file()
             })
-}
-
-fn terminal_prompt_baseline_is_current(
-    positions: &HashMap<String, (PathBuf, Follower, Follower)>,
-    terminal: &str,
-    path: &Path,
-) -> bool {
-    positions
-        .get(terminal)
-        .is_some_and(|(existing_path, _, _)| existing_path == path)
 }
 
 const fn log_rank(position: Follower) -> i128 {
@@ -1498,34 +1462,19 @@ async fn handle_activity_event<C: Chat>(
 }
 
 fn capture_for_blocked(snapshot: &AgentSnapshot, session: &AgentSession) -> AgentLogCapture {
-    std::env::var_os(ENV_HOME).map_or_else(
-        || AgentLogCapture {
-            message: "blocked context unavailable: HOME is not configured".to_owned(),
-            failure: None,
-            question: None,
-            pending_questions: Vec::new(),
-        },
-        |home| capture_for_blocked_with_search_root(snapshot, session, Path::new(&home)),
-    )
-}
-
-fn capture_for_blocked_with_search_root(
-    snapshot: &AgentSnapshot,
-    session: &AgentSession,
-    search_root: &Path,
-) -> AgentLogCapture {
-    match capture_for_with_search_root(snapshot, session, search_root) {
-        Ok(capture) => capture,
-        Err(error) => {
-            bridge_eprintln!("agent blocked-context capture error: {error}");
-            AgentLogCapture {
-                message: format!("blocked context unavailable: {error}"),
-                failure: None,
-                question: None,
-                pending_questions: Vec::new(),
-            }
-        }
-    }
+    let unavailable = |error: &str| AgentLogCapture {
+        message: format!("blocked context unavailable: {error}"),
+        failure: None,
+        question: None,
+        pending_questions: Vec::new(),
+    };
+    let Some(home) = std::env::var_os(ENV_HOME) else {
+        return unavailable("HOME is not configured");
+    };
+    capture_for_with_search_root(snapshot, session, Path::new(&home)).unwrap_or_else(|error| {
+        bridge_eprintln!("agent blocked-context capture error: {error}");
+        unavailable(&error)
+    })
 }
 
 async fn sync_startup_topology<C: Chat>(
@@ -1613,6 +1562,16 @@ fn prune_departed_state<C: Chat>(
         .collect()
 }
 
+fn print_notices() -> std::sync::mpsc::Sender<String> {
+    let (notices_tx, notices_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok(notice) = notices_rx.recv() {
+            bridge_eprintln!("{notice}");
+        }
+    });
+    notices_tx
+}
+
 async fn discord_connection(
     topology_cache: TopologyCache,
     ignore_test_runs: bool,
@@ -1641,12 +1600,7 @@ async fn discord_connection(
     let guild = Id::<GuildMarker>::new(config.guild_id.parse()?);
     let client = Arc::new(Client::builder().token(config.token.clone()).build());
     let identity = fetch_startup_owner_identity(&client, &config.owner_id).await?;
-    let (notices_tx, notices_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        while let Ok(notice) = notices_rx.recv() {
-            bridge_eprintln!("{notice}");
-        }
-    });
+    let notices_tx = print_notices();
     let chat = Arc::new(
         Discord::new(
             Arc::clone(&client),
@@ -1679,19 +1633,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args();
     let _program = args.next();
     match args.next().as_deref() {
-        Some("hook") => {
-            let args: Vec<String> = args.collect();
-            return run_hook(&args).await;
-        }
+        Some("hook") => return run_hook(&args.collect::<Vec<_>>()).await,
         Some("session") => return run_session(args).await,
-        Some("activity") => {
-            let args: Vec<String> = args.collect();
-            return run_activity(&args).await;
-        }
-        Some("broker") => {
-            let args: Vec<String> = args.collect();
-            return run_broker(&args).await;
-        }
+        Some("activity") => return run_activity(&args.collect::<Vec<_>>()).await,
+        Some("broker") => return run_broker(&args.collect::<Vec<_>>()).await,
         Some("slack") => {
             if args.next().is_some() {
                 return Err("slack takes no arguments".into());
@@ -1947,7 +1892,7 @@ fn parse_hook_args(
 }
 
 async fn run_activity(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let Ok((vendor, requested_socket)) = parse_activity_args(args) else {
+    let Ok((Some(vendor), mut sockets)) = parse_hook_args(args) else {
         return Ok(());
     };
     let mut input = Vec::new();
@@ -1960,7 +1905,8 @@ async fn run_activity(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     let Ok(request) = decoded else {
         return Ok(());
     };
-    let Some(socket_path) = requested_socket
+    let Some(socket_path) = sockets
+        .pop()
         .or_else(|| std::env::var_os("HERDR_CLAUDE_BROKER_SOCKET").map(std::path::PathBuf::from))
     else {
         return Ok(());
@@ -1980,44 +1926,6 @@ async fn run_activity(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     };
     send_activity_frame(&frame, &socket_path, Duration::from_secs(1)).await;
     Ok(())
-}
-
-fn parse_activity_args(
-    args: &[String],
-) -> Result<(PermissionVendor, Option<std::path::PathBuf>), String> {
-    let mut vendor = None;
-    let mut socket = None;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--vendor" => {
-                index += 1;
-                let value = args
-                    .get(index)
-                    .ok_or("--vendor requires claude, codex, or cursor")?;
-                vendor = Some(match value.as_str() {
-                    VENDOR_CLAUDE => PermissionVendor::Claude,
-                    VENDOR_CODEX => PermissionVendor::Codex,
-                    VENDOR_CURSOR => PermissionVendor::Cursor,
-                    _ => return Err("--vendor requires claude, codex, or cursor".to_owned()),
-                });
-            }
-            "--socket" => {
-                index += 1;
-                let value = args
-                    .get(index)
-                    .filter(|value| !value.is_empty())
-                    .ok_or("--socket requires a path")?;
-                socket = Some(std::path::PathBuf::from(value));
-            }
-            argument => return Err(format!("unknown activity argument: {argument}")),
-        }
-        index += 1;
-    }
-    Ok((
-        vendor.ok_or("activity requires --vendor claude, codex, or cursor")?,
-        socket,
-    ))
 }
 
 fn broker_responder(
@@ -2428,12 +2336,7 @@ async fn run_slack_bridge() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     let identity = chat.owner_identity().clone();
     let responder = Arc::new(PermissionResponder::new(chat.clone()).with_ignore_test_runs(true));
-    let (notices_tx, notices_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        while let Ok(notice) = notices_rx.recv() {
-            bridge_eprintln!("{notice}");
-        }
-    });
+    let notices_tx = print_notices();
     let (activity_tx, activity_events) = tokio::sync::mpsc::unbounded_channel();
     let gateway = tokio::spawn(drive_gateway(
         responder.clone(),
@@ -2534,7 +2437,7 @@ mod tests {
     mod slack_owner;
 
     use herdr_connect_rs::Hc;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     use std::fs;
     use std::io::Write;
     use std::path::{Path, PathBuf};
@@ -2554,8 +2457,7 @@ mod tests {
         follows_claude_session_log, handle_live_event, live_log_path,
         maybe_establish_terminal_prompt_baseline, next_state_change_sequence, process_snapshot,
         prune_departed_state, read_new_terminal_prompts, resolve_session_path, route_topology,
-        state_dir, sync_startup_topology, terminal_prompt_baseline_is_current,
-        unique_existing_path,
+        state_dir, sync_startup_topology, unique_existing_path,
     };
     use herdr_connect_rs::{
         AgentSession, AgentSnapshot, Chat, SESSION_LABEL, STATUS_DONE, STATUS_IDLE, STATUS_WORKING,
@@ -2662,40 +2564,6 @@ mod tests {
         if let Err(payload) = test_result {
             std::panic::resume_unwind(payload);
         }
-    }
-
-    #[test]
-    fn terminal_prompt_baseline_is_current_only_for_the_exact_stored_path() {
-        let mut positions = HashMap::new();
-        let terminal = "terminal-1";
-        let first_path = PathBuf::from("/tmp/session-a.jsonl");
-        let second_path = PathBuf::from("/tmp/session-b.jsonl");
-
-        assert!(
-            !terminal_prompt_baseline_is_current(&positions, terminal, &first_path),
-            "no baseline yet must never read as current"
-        );
-
-        positions.insert(
-            terminal.to_owned(),
-            (
-                first_path.clone(),
-                Follower::Claude(42),
-                Follower::Claude(42),
-            ),
-        );
-        assert!(
-            terminal_prompt_baseline_is_current(&positions, terminal, &first_path),
-            "the exact path a baseline was stored for must read as current"
-        );
-        assert!(
-            !terminal_prompt_baseline_is_current(&positions, terminal, &second_path),
-            "a session change (a different resolved path) must not reuse the old baseline"
-        );
-        assert!(
-            !terminal_prompt_baseline_is_current(&positions, "terminal-2", &first_path),
-            "a different terminal's baseline must not be reused either"
-        );
     }
 
     #[test]
