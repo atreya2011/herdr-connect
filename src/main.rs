@@ -53,6 +53,8 @@ struct LiveWatch {
     path: PathBuf,
     follower: Follower,
     route: TopologyRoute,
+    reply_resume: Option<(Follower, usize)>,
+    retry_at: Option<tokio::time::Instant>,
 }
 
 struct BridgeState<C: Chat> {
@@ -136,6 +138,7 @@ struct BlockedCardContext<'a, C: Chat> {
     informational_cards: &'a mut HashMap<String, InformationalCard<C>>,
 }
 
+const LIVE_REPLY_RETRY_DELAY: Duration = Duration::from_secs(2);
 const SUBSCRIBE_RETRY_INITIAL: Duration = Duration::from_millis(250);
 const SUBSCRIBE_RETRY_MAX: Duration = Duration::from_secs(30);
 
@@ -1004,6 +1007,8 @@ async fn ensure_live_watch_started<C: Chat>(
             path,
             follower: live_position,
             route,
+            reply_resume: None,
+            retry_at: None,
         },
     );
     handle_live_event(discord, &terminal, state).await;
@@ -1212,6 +1217,10 @@ async fn deliver_live_items<C: Chat>(
     for (position, item) in items {
         match item {
             LiveItem::Prompt(text) => {
+                prompt_done = Some(position);
+                if take_owner_prompt_suppression(&route.pane_id, &text) {
+                    continue;
+                }
                 if owner_routes.is_none() {
                     owner_routes = Some(chat.sync_route_with_parent(route).await);
                 }
@@ -1227,7 +1236,6 @@ async fn deliver_live_items<C: Chat>(
                 if let Err(error) = delivered {
                     report_live_error(state, terminal, &error);
                 }
-                prompt_done = Some(position);
             }
             LiveItem::Reply(text) => {
                 if reply_route.is_none() {
@@ -1235,15 +1243,29 @@ async fn deliver_live_items<C: Chat>(
                 }
                 let delivered = match reply_route.as_ref() {
                     Some(Ok(channel)) => {
+                        let watch = state.live_watches.get_mut(terminal);
+                        let next_part = watch
+                            .as_ref()
+                            .and_then(|watch| watch.reply_resume)
+                            .filter(|(saved, _)| *saved == position)
+                            .map_or(0, |(_, part)| part);
                         let mut result = Ok(());
-                        for (part_index, part) in split_live_message(&text).into_iter().enumerate()
+                        let mut resume = None;
+                        for (part_index, part) in split_live_message(&text)
+                            .into_iter()
+                            .enumerate()
+                            .skip(next_part)
                         {
                             let nonce =
                                 live_message_nonce(terminal, log_rank(position), part_index);
                             if let Err(error) = chat.post_live(channel, &part, &nonce).await {
+                                resume = Some((position, part_index));
                                 result = Err(format!("delivery error: {error}"));
                                 break;
                             }
+                        }
+                        if let Some(watch) = watch {
+                            watch.reply_resume = resume;
                         }
                         result
                     }
@@ -1267,7 +1289,7 @@ async fn handle_live_event<C: Chat>(
     terminal: &str,
     state: &mut BridgeState<C>,
 ) {
-    let Some(watch) = state.live_watches.get(terminal) else {
+    let Some(watch) = state.live_watches.get_mut(terminal) else {
         return;
     };
     let (path, start_position, route) = (watch.path.clone(), watch.follower, watch.route.clone());
@@ -1276,7 +1298,11 @@ async fn handle_live_event<C: Chat>(
             .mirrored_topology
             .contains(&route.space_id, &route.tab_id)
     {
+        watch.retry_at = None;
         return;
+    }
+    if watch.retry_at.is_some() {
+        watch.retry_at = Some(tokio::time::Instant::now() + LIVE_REPLY_RETRY_DELAY);
     }
     let prompt_state = state.terminal_prompt_positions.get(terminal).cloned();
     let (prompts, prompt_checkpoint) = match &prompt_state {
@@ -1304,7 +1330,6 @@ async fn handle_live_event<C: Chat>(
     };
     let mut items: Vec<(Follower, LiveItem)> = prompts
         .into_iter()
-        .filter(|(text, _)| !take_owner_prompt_suppression(&route.pane_id, text))
         .map(|(text, position)| (position, LiveItem::Prompt(text)))
         .chain(
             texts
@@ -1335,6 +1360,7 @@ async fn handle_live_event<C: Chat>(
     }
     if let Some(watch) = state.live_watches.get_mut(terminal) {
         watch.follower = live_position;
+        watch.retry_at = stopped.then(|| tokio::time::Instant::now() + LIVE_REPLY_RETRY_DELAY);
     }
 }
 
@@ -2000,6 +2026,13 @@ async fn bridge_event_loop<C: Chat>(
     runtime: &mut BridgeRuntime<C>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     loop {
+        let next_live_retry = runtime
+            .state
+            .live_watches
+            .iter()
+            .filter_map(|(terminal, watch)| watch.retry_at.map(|at| (at, terminal)))
+            .min()
+            .map(|(at, terminal)| (at, terminal.clone()));
         tokio::select! {
             result = C::Host::next_doorbell(&mut runtime.events) => {
                 if let Err(error) = result {
@@ -2016,6 +2049,17 @@ async fn bridge_event_loop<C: Chat>(
                 doorbell_snapshot(discord, &mut runtime.state).await;
             }
             Some(terminal) = runtime.live_events.recv() => {
+                handle_live_event(discord, &terminal, &mut runtime.state).await;
+            }
+            terminal = async {
+                match next_live_retry {
+                    Some((at, terminal)) => {
+                        tokio::time::sleep_until(at).await;
+                        terminal
+                    }
+                    None => std::future::pending().await,
+                }
+            } => {
                 handle_live_event(discord, &terminal, &mut runtime.state).await;
             }
             Some(frame) = runtime.activity_events.recv() => {
