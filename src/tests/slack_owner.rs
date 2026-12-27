@@ -20,8 +20,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use super::{
     Follower, Workspace, activity_binary_path, create_agent_workspace, hc_bridge, matching_tab,
     passthrough_env_args, read_new_terminal_prompts, remove_finished_terminals,
-    resolve_session_path, send_and_wait, session_start_hook, snapshot_for_pane,
-    transcript_question_answer, wait_for_idle_session,
+    resolve_session_path, send_and_wait, snapshot_for_pane, transcript_question_answer,
+    wait_for_idle_session,
 };
 use crate::{
     BridgeState, ChatConnection, handle_activity_event, handle_live_event, process_snapshot,
@@ -144,7 +144,6 @@ fn hook_settings(directory: &Path) -> Result<PathBuf, String> {
     let settings = json!({
         "permissions": {"allow": ["Bash(python3 -c *)", "Bash(sleep *)", "Bash(echo *)"], "ask": ["Bash(touch *)"]},
         "hooks": {
-            "SessionStart": session_start_hook()?,
             "PermissionRequest": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command, "timeout": 1200}]}],
             "PreToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": activity, "async": true}]}],
             "Stop": [{"hooks": [{"type": "command", "command": activity, "async": true}]}]

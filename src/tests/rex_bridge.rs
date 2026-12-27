@@ -56,7 +56,6 @@ fn claude_argv(socket: &Path) -> Result<Vec<String>, String> {
     let command = |args: String| json!({"type": "command", "command": format!("{binary} {args}")});
     let socket = socket.display();
     let settings = json!({"permissions": {"allow": [ALLOWED]}, "hooks": {
-        "SessionStart": [{"hooks": [command("session --vendor claude".to_owned())]}],
         "PermissionRequest": [{"hooks": [command(format!("hook --vendor claude --socket {socket}"))]}],
         "PreToolUse": [{"matcher": "", "hooks": [command(format!("activity --vendor claude --socket {socket}"))]}],
     }});
@@ -409,7 +408,12 @@ async fn question(live: &mut Driver, channel: &SlackChannelId, tab: &Tab) -> Res
     live.pump("a question card", || async {
         Ok(find_action(&messages(&chat, channel).await?, "herdrask:").is_some())
     })
-    .await?;
+    .await
+    .map_err(|error| {
+        let status = agent_status(&tab.terminal);
+        let screen = bridge().read_screen(&tab.terminal);
+        format!("{error}; status={status:?}; screen={screen:?}")
+    })?;
     let (ts, rest) =
         find_action(&messages(&chat, channel).await?, "herdrask:").ok_or("card vanished")?;
     let token = rest

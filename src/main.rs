@@ -1634,10 +1634,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let args: Vec<String> = args.collect();
             return run_broker(&args).await;
         }
-        Some("session") => {
-            let args: Vec<String> = args.collect();
-            return run_session(&args).await;
-        }
         Some("slack") => {
             if args.next().is_some() {
                 return Err("slack takes no arguments".into());
@@ -1652,26 +1648,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn hook_terminal_id() -> Result<Option<TerminalId>, String> {
     Ok(<Bridge as Host>::terminal_from_env()?.map(TerminalId::from))
-}
-
-async fn run_session(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    if args != ["--vendor", "claude"] {
-        return Err("session takes --vendor claude".into());
-    }
-    let mut input = Vec::new();
-    tokio::io::stdin().read_to_end(&mut input).await?;
-    if <Bridge as Host>::terminal_from_env()?.is_none() {
-        return Ok(());
-    }
-    let hook: serde_json::Value = serde_json::from_slice(&input)?;
-    if hook
-        .get("session_id")
-        .and_then(serde_json::Value::as_str)
-        .is_none_or(str::is_empty)
-    {
-        return Err("Claude SessionStart input has no session_id".into());
-    }
-    Ok(())
 }
 
 async fn run_hook(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -2412,7 +2388,6 @@ mod tests {
     use std::fs;
     use std::io::Write;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -2470,6 +2445,33 @@ mod tests {
         .await;
         assert_eq!(shown, Some((vec![question], 0)));
         assert_eq!(reads.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_rule_claude_question_dialog_still_yields_its_card() {
+        let question = herdr_connect_rs::Question {
+            question: "Which color do you choose?".to_owned(),
+            header: "Color".to_owned(),
+            options: ["Red", "Blue"]
+                .map(|label| herdr_connect_rs::QuestionOption {
+                    label: label.to_owned(),
+                    description: format!("Choose {label}"),
+                })
+                .to_vec(),
+            multi_select: false,
+        };
+        let rule = "─".repeat(80);
+        let dialog = format!(
+            "❯ Use the AskUserQuestion tool to ask me one single-select question with header\n  Color and exactly the options Red and Blue. After I answer, reply with only\n  the color I chose.\n\n{rule}\n  Ask · Color\n\n  Which color do you choose?\n  ❯ 1. Red\n       Choose red\n    2. Blue\n       Choose blue\n    3. Type something else\n\n  ↑/↓ to navigate · enter to select · esc to cancel\n"
+        );
+        let shown = super::shown_question(
+            Some(&dialog),
+            false,
+            || Ok(dialog.clone()),
+            || Ok(vec![question.clone()]),
+        )
+        .await;
+        assert_eq!(shown, Some((vec![question], 0)));
     }
 
     #[test]
@@ -3240,25 +3242,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn session_start_hook() -> Result<Value, String> {
-        let hook = format!(
-            "{} session --vendor claude",
-            activity_binary_path()?.display()
-        );
-        Ok(json!([{"hooks": [{"type": "command", "command": hook}]}]))
-    }
-
-    #[cfg(unix)]
-    fn session_settings() -> Result<String, String> {
-        Ok(json!({"hooks": {"SessionStart": session_start_hook()?}}).to_string())
-    }
-
-    #[cfg(unix)]
-    fn session_claude_argv() -> Result<Value, String> {
-        Ok(claude_argv(
-            &passthrough_env_args(),
-            Some(&session_settings()?),
-        ))
+    fn session_claude_argv() -> Value {
+        claude_argv(&passthrough_env_args(), None)
     }
 
     #[cfg(unix)]
@@ -3272,7 +3257,7 @@ mod tests {
 
     #[cfg(unix)]
     fn create_tab(label: &str, space_id: &str, cwd: &str) -> Result<Tab, String> {
-        create_agent_tab(label, space_id, cwd, &session_claude_argv()?)
+        create_agent_tab(label, space_id, cwd, &session_claude_argv())
     }
 
     #[cfg(unix)]
@@ -3420,7 +3405,7 @@ mod tests {
 
     #[cfg(unix)]
     fn create_workspace(label: &str, cwd: &str) -> Result<Workspace, String> {
-        create_agent_workspace(label, cwd, &session_claude_argv()?)
+        create_agent_workspace(label, cwd, &session_claude_argv())
     }
 
     #[cfg(unix)]
@@ -3456,7 +3441,7 @@ mod tests {
     #[cfg(unix)]
     fn agent_argv(kind: &str, env_args: &[String]) -> Result<Value, String> {
         match kind {
-            "claude" => Ok(claude_argv(env_args, Some(&session_settings()?))),
+            "claude" => Ok(claude_argv(env_args, None)),
             "codex" => {
                 let mut argv = vec![json!("env")];
                 argv.extend(env_args.iter().map(|arg| json!(arg)));
@@ -5132,8 +5117,7 @@ mod tests {
                             {"type": "command", "command": command, "async": true}
                         ]
                     }
-                ],
-                "SessionStart": session_start_hook()?
+                ]
             }
         });
         let path = std::env::temp_dir().join(format!(
@@ -5934,31 +5918,11 @@ mod tests {
 
     #[cfg(unix)]
     fn report_session(pane_id: &str, session_id: &str) -> Result<(), String> {
-        let mut child = Command::new(activity_binary_path()?)
-            .args(["session", "--vendor", "claude"])
-            .env(herdr_connect_rs::ENV_HC_TERMINAL_ID, pane_id)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("session hook spawn failed: {error}"))?;
-        child
-            .stdin
-            .take()
-            .ok_or("session hook has no stdin")?
-            .write_all(json!({"session_id": session_id}).to_string().as_bytes())
-            .map_err(|error| format!("session hook stdin write failed: {error}"))?;
-        let output = child
-            .wait_with_output()
-            .map_err(|error| format!("session hook wait failed: {error}"))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "session hook failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ))
-        }
+        herdr_connect_rs::label_terminal(
+            &pane_id.into(),
+            herdr_connect_rs::SESSION_LABEL,
+            session_id,
+        )
     }
 
     #[cfg(unix)]

@@ -88,7 +88,6 @@ pub(super) fn start_claude_with_hooks(
         })
     };
     let settings = json!({"permissions": {"allow": [ALLOWED]}, "hooks": {
-        "SessionStart": [{"hooks": [command("session --vendor claude")]}],
         "PermissionRequest": [{"hooks": [command(&hook)]}],
         "PreToolUse": [{"matcher": "", "hooks": [activity(&sockets[1]), activity(&sockets[2])]}],
     }});

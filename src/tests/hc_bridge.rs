@@ -16,9 +16,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 
 use super::{
-    BlockedCaptureGuild, active_threads_for_guild, activity_binary_path, blocked_capture_cleanup,
-    blocked_capture_guild, channel_with_topic_is_absent, claude_testrun_dir, codex_testrun_dir,
-    discord_tuple, guild_channel_with_topic, thread_messages,
+    BlockedCaptureGuild, active_threads_for_guild, blocked_capture_cleanup, blocked_capture_guild,
+    channel_with_topic_is_absent, claude_testrun_dir, codex_testrun_dir, discord_tuple,
+    guild_channel_with_topic, thread_messages,
 };
 use crate::{
     BridgeState, ChatConnection, doorbell_snapshot, handle_activity_event, handle_live_event,
@@ -170,24 +170,7 @@ pub(super) fn start_space(
 }
 
 pub(super) fn start_claude(space: &str, tab: &str, cwd: &Path) -> Result<Fixture, String> {
-    let hook = format!(
-        "{} session --vendor claude",
-        activity_binary_path()?.display()
-    );
-    let settings =
-        json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": hook}]}]}});
-    start_space(
-        space,
-        tab,
-        cwd,
-        &json!([
-            "claude",
-            "--model",
-            "haiku",
-            "--settings",
-            settings.to_string(),
-        ]),
-    )
+    start_space(space, tab, cwd, &json!(["claude", "--model", "haiku"]))
 }
 
 pub(super) fn leftover_spaces() -> Result<usize, String> {
