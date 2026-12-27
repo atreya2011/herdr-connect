@@ -217,32 +217,27 @@ pub fn read_codex_incremental(
     let text = std::str::from_utf8(&bytes[..complete_len]).map_err(|error| error.to_string())?;
     let lines = positioned_complete_lines(text, offset);
     Ok(extract_tolerant(&lines, offset, |record| {
-        let Some(payload) = record.get(PAYLOAD_KEY) else {
-            return Vec::new();
-        };
-        if record.get(RECORD_TYPE_KEY).and_then(Value::as_str) != Some("response_item")
-            || payload.get(PAYLOAD_TYPE_KEY).and_then(Value::as_str) != Some("message")
-            || payload.get(ROLE_KEY).and_then(Value::as_str) != Some(ASSISTANT_ROLE_VALUE)
-        {
-            return Vec::new();
-        }
-        payload
-            .get(CONTENT_KEY)
-            .and_then(Value::as_array)
-            .map(|parts| {
-                parts
-                    .iter()
-                    .filter(|part| {
-                        part.get(CONTENT_PART_TYPE_KEY).and_then(Value::as_str)
-                            == Some("output_text")
-                    })
-                    .filter_map(|part| part.get(TEXT_KEY).and_then(Value::as_str))
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default()
+        codex_reply_texts(record).map(str::to_owned).collect()
     }))
+}
+
+fn codex_reply_texts(record: &Value) -> impl Iterator<Item = &str> {
+    record
+        .get(PAYLOAD_KEY)
+        .filter(|payload| {
+            record.get(RECORD_TYPE_KEY).and_then(Value::as_str) == Some("response_item")
+                && payload.get(PAYLOAD_TYPE_KEY).and_then(Value::as_str) == Some("message")
+                && payload.get(ROLE_KEY).and_then(Value::as_str) == Some(ASSISTANT_ROLE_VALUE)
+        })
+        .and_then(|payload| payload.get(CONTENT_KEY))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|part| {
+            part.get(CONTENT_PART_TYPE_KEY).and_then(Value::as_str) == Some("output_text")
+        })
+        .filter_map(|part| part.get(TEXT_KEY).and_then(Value::as_str))
+        .filter(|text| !text.is_empty())
 }
 
 const COMPACT_SUMMARY_KEY: &str = "isCompactSummary";
@@ -255,6 +250,7 @@ const INJECTED_CLAUDE_TEXT_PREFIXES: &[&str] = &[
     "<bash-stdout>",
     "<bash-stderr>",
     "<task-notification>",
+    "Another Claude session sent a message:",
     "[Request interrupted",
 ];
 
@@ -611,6 +607,7 @@ fn parse_claude(tail: &[Value]) -> Result<AgentLog, serde_json::Error> {
             for part in contents {
                 match part.get(CONTENT_PART_TYPE_KEY).and_then(Value::as_str) {
                     Some(CONTENT_PART_TEXT_VALUE) => {
+                        failure = None;
                         message = part
                             .get(TEXT_KEY)
                             .and_then(Value::as_str)
@@ -619,6 +616,7 @@ fn parse_claude(tail: &[Value]) -> Result<AgentLog, serde_json::Error> {
                     Some("tool_use")
                         if part.get("name").and_then(Value::as_str) == Some("AskUserQuestion") =>
                     {
+                        failure = None;
                         if !part
                             .get("id")
                             .and_then(Value::as_str)
@@ -634,12 +632,16 @@ fn parse_claude(tail: &[Value]) -> Result<AgentLog, serde_json::Error> {
                                 .unwrap_or_default();
                         }
                     }
-                    Some("tool_result") if part.get("is_error") == Some(&Value::Bool(true)) => {
+                    Some("tool_result") => {
                         failure = part
-                            .get(CONTENT_KEY)
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .filter(|is_error| *is_error)
+                            .and_then(|_| part.get(CONTENT_KEY))
                             .and_then(Value::as_str)
                             .map(str::to_owned);
                     }
+                    Some("tool_use") => failure = None,
                     _ => {}
                 }
             }
@@ -671,23 +673,26 @@ fn parse_codex(tail: &[Value]) -> Result<AgentLog, serde_json::Error> {
     let message = tail
         .iter()
         .rev()
-        .find_map(|r| {
-            r.get(PAYLOAD_KEY)
-                .and_then(|p| p.get("last_agent_message").or_else(|| p.get(MESSAGE_KEY)))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
+        .find_map(|record| {
+            if record.get(RECORD_TYPE_KEY).and_then(Value::as_str)
+                != Some(EVENT_MSG_RECORD_TYPE_VALUE)
+            {
+                return None;
+            }
+            let payload = record.get(PAYLOAD_KEY)?;
+            match payload.get(PAYLOAD_TYPE_KEY).and_then(Value::as_str) {
+                Some("agent_message" | "error") => payload.get(MESSAGE_KEY),
+                Some("task_complete") => payload.get("last_agent_message"),
+                _ => None,
+            }
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
         })
         .or_else(|| {
-            tail.iter().rev().find_map(|r| {
-                r.get(PAYLOAD_KEY)
-                    .and_then(|p| p.get(CONTENT_KEY))
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.get(TEXT_KEY).and_then(Value::as_str))
-                            .collect::<String>()
-                    })
-                    .filter(|s| !s.is_empty())
+            tail.iter().rev().find_map(|record| {
+                let text = codex_reply_texts(record).collect::<String>();
+                (!text.is_empty()).then_some(text)
             })
         })
         .ok_or_else(|| serde_json::Error::custom("empty assistant message"))?;
@@ -886,6 +891,42 @@ mod tests {
     }
 
     #[test]
+    fn capture_omits_old_claude_errors_and_keeps_codex_assistant_text() {
+        let claude = concat!(
+            r#"{"type":"user","message":{"content":"request"}}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"old error"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"continued"}]}}"#,
+        );
+        assert_eq!(read_log("claude", "continued", claude).failure, None);
+
+        let assistant = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}"#;
+        for (name, record, expected) in [
+            (
+                "developer",
+                r#"{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"instructions"}]}}"#,
+                "answer",
+            ),
+            (
+                "completion",
+                r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":""}}"#,
+                "answer",
+            ),
+            (
+                "error",
+                r#"{"type":"event_msg","payload":{"type":"error","message":"Request failed"}}"#,
+                "Request failed",
+            ),
+        ] {
+            assert_eq!(
+                read_log("codex", name, &format!("{assistant}\n{record}")).message,
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn claude_prompt_origins_keep_human_and_legacy_records_and_skip_plugin_records() {
         let cases = [
             (
@@ -903,12 +944,20 @@ mod tests {
                 r#"{"type":"user","message":{"role":"user","content":"You are the verifier"}}"#,
                 Some("You are the verifier"),
             ),
+            (
+                "peer notification without origin",
+                r#"{"type":"user","message":{"role":"user","content":"Another Claude session sent a message:\nPeer says hello"}}"#,
+                None,
+            ),
         ];
         for (name, record, expected) in cases {
             let path = std::env::temp_dir().join(format!(
                 "herdr-connect-claude-prompt-origin-{}-{name}.jsonl",
                 std::process::id()
             ));
+            let mut record: serde_json::Value = serde_json::from_str(record).unwrap();
+            let session = path.file_stem().and_then(|stem| stem.to_str()).unwrap();
+            record["sessionId"] = serde_json::json!(session);
             let text = format!("{record}\n");
             let mut file = std::fs::File::create_new(&path).expect("create log");
             std::io::Write::write_all(&mut file, text.as_bytes()).expect("write log");
