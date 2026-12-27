@@ -1288,11 +1288,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_generated_name_is_not_retried_until_the_tab_changes() {
-        assert!(
-            std::env::var_os("HERDR_APP_HOME").is_some(),
-            "HERDR_APP_HOME is unset: point it at the home of a herdr-app window"
-        );
-        let tab_id = "tbtestrun0f3a1c9e7d24b6a8c5e1f0d9b3a72c4";
+        let tab_id = "window:00000000-0000-4000-8000-000000000001";
         let steps = [
             ("first snapshot", "session-1", "1", true),
             ("unchanged snapshot", "session-1", "1", false),
@@ -1312,7 +1308,8 @@ mod tests {
             let mut tabs = [tab(tab_id, label)];
             let selected = tabs_needing_names(&agents, &tabs, &failed).len();
             let errors =
-                crate::host::name_unlabeled_tabs(&super::Hc, &agents, &mut tabs, &mut failed).await;
+                crate::host::name_unlabeled_tabs(&crate::Rex, &agents, &mut tabs, &mut failed)
+                    .await;
             assert_eq!(selected, usize::from(attempted), "{step}");
             assert_eq!(errors.len(), usize::from(attempted), "{step}: {errors:?}");
             assert_eq!(tabs[0].label, label, "{step}");
