@@ -83,6 +83,11 @@ impl<'de> Deserialize<'de> for ClaudePermissionRequest {
                     "Claude Read permission request has no usable file_path",
                 ));
             }
+            ("AskUserQuestion" | "ExitPlanMode", _, _, _) => {
+                return Err(D::Error::custom(
+                    "Claude permission request requires command and description",
+                ));
+            }
             ("Bash", Some(command), None, _) => ClaudePermissionToolInput {
                 command: command.clone(),
                 description: String::new(),

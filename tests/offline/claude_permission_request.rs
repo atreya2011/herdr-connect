@@ -64,3 +64,22 @@ fn descriptionless_permission_requests_keep_the_tool_and_input() {
         }
     }
 }
+
+#[test]
+fn question_and_plan_tools_keep_their_existing_permission_handling() {
+    use serde_json::json;
+
+    for (tool, input) in [
+        ("AskUserQuestion", json!({"questions": []})),
+        ("ExitPlanMode", json!({})),
+    ] {
+        let payload = json!({
+            "session_id": "session",
+            "prompt_id": "prompt",
+            "hook_event_name": "PermissionRequest",
+            "tool_name": tool,
+            "tool_input": input,
+        });
+        assert!(decode_claude_permission_request(payload.to_string().as_bytes()).is_err());
+    }
+}
