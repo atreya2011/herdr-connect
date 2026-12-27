@@ -69,10 +69,17 @@ fn split_body(body: &str) -> Vec<String> {
     let mut index = 0;
     let lines: Vec<&str> = body.split('\n').collect();
     while index < lines.len() {
-        if lines[index].starts_with("```") {
+        if lines[index]
+            .strip_prefix("```")
+            .is_some_and(|info| !info.trim_start_matches('`').contains('`'))
+        {
             let open = lines[index];
             let mut end = index + 1;
-            while end < lines.len() && !lines[end].starts_with("```") {
+            while end < lines.len()
+                && !lines[end]
+                    .strip_prefix("```")
+                    .is_some_and(|suffix| suffix.trim_start_matches('`').trim().is_empty())
+            {
                 end += 1;
             }
             let inner = lines[index + 1..end].join("\n");
@@ -170,4 +177,21 @@ pub fn format_thread_name(label: &str, tab_id: &str) -> Result<String, String> {
         base.chars().take(capacity).collect::<String>(),
         suffix
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_live_message;
+
+    #[test]
+    fn inline_triple_backticks_are_preserved() {
+        for body in [
+            "```inline```",
+            "```inline```\nnext",
+            "```rust\nlet text = 1;\n```inline```\n```",
+            "```rust\nlet text = 1;\n```",
+        ] {
+            assert_eq!(split_live_message(body), [body]);
+        }
+    }
 }
