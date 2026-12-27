@@ -123,6 +123,7 @@ set -a; . ./.env >/dev/null 2>&1; set +a; cargo run
 2. Install the binary the service runs with `cargo install --path .`; the [systemd user service example](examples/herdr-connect.service) runs `~/.cargo/bin/herdr-connect-rs`. The bridge no longer reads `HERDR_SOCKET_PATH`, so remove it from an installed unit.
 3. Existing `activity` and `hook` entries, including their `--socket` arguments, need no change. Claude writes its own `~/.claude/sessions/<pid>.json`; the `session --vendor claude` hook is a no-op on Rex and is only for live hc tests. Start Codex with `codex --no-daemon` (see [Codex terminals](#codex-terminals)).
 4. Restart each bridge service.
+5. Copy the [stopped-bridge alert](examples/bridge-stopped-alert.timer) units into `~/.config/systemd/user/` and enable the timer with `systemctl --user daemon-reload && systemctl --user enable --now bridge-stopped-alert.timer`. It posts one Slack message to `bridge-alerts` for each of `herdr-connect.service` and `herdr-connect-slack.service` that stays stopped, then at most once a day until that unit is active again.
 
 The bridge carries the chat topology created for old Herdr over to hc instead of deleting or archiving it. Old Herdr ids, such as `w1` and `w1:t3`, stored in Discord workspace channel topics, Discord tab thread names, and Slack tab channel topics are rewritten to hc ids when exactly one hc space or tab has the same name:
 

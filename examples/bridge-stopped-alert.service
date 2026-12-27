@@ -1,0 +1,8 @@
+[Unit]
+Description=Slack message to the owner when a herdr-connect bridge is stopped
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/herdr-connect/.env
+StateDirectory=bridge-stopped-alert
+ExecStart=%h/herdr-connect/examples/bridge-stopped-alert.sh
