@@ -408,6 +408,15 @@ fn decode_message_text(text: &str) -> String {
         } else if let Some(channel) = target.strip_prefix('#') {
             decoded.push('#');
             decoded.push_str(label.unwrap_or(channel));
+        } else if let Some(address) = target.strip_prefix("mailto:") {
+            if let Some(label) = label.filter(|label| *label != address) {
+                decoded.push_str(label);
+                decoded.push_str(" (");
+                decoded.push_str(address);
+                decoded.push(')');
+            } else {
+                decoded.push_str(address);
+            }
         } else if target.starts_with("https://") || target.starts_with("http://") {
             if let Some(label) = label {
                 decoded.push_str(label);
@@ -429,4 +438,26 @@ fn decode_message_text(text: &str) -> String {
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_message_text;
+
+    #[test]
+    fn mail_links_decode_to_readable_addresses() {
+        for (message, expected) in [
+            ("<mailto:person@example.com>", "person@example.com"),
+            (
+                "<mailto:person@example.com|person@example.com>",
+                "person@example.com",
+            ),
+            (
+                "<mailto:person@example.com|Support>",
+                "Support (person@example.com)",
+            ),
+        ] {
+            assert_eq!(decode_message_text(message), expected);
+        }
+    }
 }

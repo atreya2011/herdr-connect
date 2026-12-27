@@ -298,16 +298,21 @@ impl<H: crate::Host> Chat for Slack<H> {
         message: &SlackTs,
         text: &str,
     ) -> Result<(), ChatError> {
-        let question = self.question_text.lock().await.remove(message);
-        if text == "resolved: agent terminal left blocked" {
-            let text = question.map_or_else(
-                || "resolved".to_owned(),
-                |question| format!("{question}\n\nResolved"),
-            );
-            self.update(route, message, &text).await
-        } else {
-            self.update(route, message, text).await
+        if text != "resolved: agent terminal left blocked" {
+            return self.update(route, message, text).await;
         }
+        let question = self.question_text.lock().await.get(message).cloned();
+        let text = question.as_ref().map_or_else(
+            || "resolved".to_owned(),
+            |question| format!("{question}\n\nResolved"),
+        );
+        self.update(route, message, &text).await?;
+        let mut cached = self.question_text.lock().await;
+        if cached.get(message) == question.as_ref() {
+            cached.remove(message);
+        }
+        drop(cached);
+        Ok(())
     }
     async fn post_question_card(
         &self,

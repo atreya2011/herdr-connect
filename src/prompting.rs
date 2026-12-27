@@ -287,13 +287,16 @@ pub async fn maintain_typing_until_settled<C, F, Fut>(
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<bool, String>>,
 {
+    let mut status_failed = false;
     loop {
         if chat.typing(route).await.is_err() {
             return;
         }
         tokio::time::sleep(interval).await;
-        if !matches!(still_working().await, Ok(true)) {
-            return;
+        match still_working().await {
+            Ok(true) => status_failed = false,
+            Err(_) if !status_failed => status_failed = true,
+            Ok(false) | Err(_) => return,
         }
     }
 }
