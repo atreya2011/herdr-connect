@@ -192,11 +192,11 @@ impl<C: Chat> PermissionResponder<C> {
         match shown {
             Ok(Some(index)) if index == pending.index => {}
             Ok(Some(index)) => {
-                self.move_card_to(&pending, index).await?;
+                self.move_card_to(token, &pending, index).await?;
                 return Ok(QuestionOutcome::AnsweredInTerminal);
             }
             Ok(None) => {
-                self.edit_card(&pending, "resolved: answered in the terminal")
+                self.edit_card(token, &pending, "resolved: answered in the terminal")
                     .await?;
                 return Ok(QuestionOutcome::AnsweredInTerminal);
             }
@@ -207,26 +207,31 @@ impl<C: Chat> PermissionResponder<C> {
         }
         let (host, pane_id) = (self.chat.host().clone(), pending.pane_id.clone());
         if let Err(error) = blocking(move || type_steps(&host, &pane_id, &steps)).await {
-            self.fail_card(&pending).await;
+            self.fail_card(token, &pending).await;
             return Err(error);
         }
         if pending.is_last() {
             return Ok(QuestionOutcome::Sent);
         }
-        match self.advance_card(&pending).await {
-            Ok(true) => Ok(QuestionOutcome::Sent),
+        match self.wait_for_next_question(&pending).await {
+            Ok(true) => {
+                self.move_card_to(token, &pending, pending.index + 1)
+                    .await?;
+                Ok(QuestionOutcome::Sent)
+            }
             Ok(false) => {
-                self.edit_card(&pending, NOT_ADVANCED_CARD_TEXT).await?;
+                self.edit_card(token, &pending, NOT_ADVANCED_CARD_TEXT)
+                    .await?;
                 Ok(QuestionOutcome::SentNotAdvanced)
             }
             Err(error) => {
-                self.fail_card(&pending).await;
+                self.fail_card(token, &pending).await;
                 Err(error)
             }
         }
     }
 
-    async fn advance_card(
+    async fn wait_for_next_question(
         &self,
         pending: &PendingQuestion<C::Route, C::Message>,
     ) -> Result<bool, String> {
@@ -236,32 +241,36 @@ impl<C: Chat> PermissionResponder<C> {
             pending.pane_id.clone(),
             pending.questions[next].clone(),
         );
-        if !blocking(move || wait_for_dialog(&host, &pane_id, &question)).await? {
-            return Ok(false);
-        }
-        self.move_card_to(pending, next).await?;
-        Ok(true)
+        blocking(move || wait_for_dialog(&host, &pane_id, &question)).await
     }
 
     async fn move_card_to(
         &self,
+        token: &str,
         pending: &PendingQuestion<C::Route, C::Message>,
         index: usize,
     ) -> Result<(), String> {
+        let restore = |_: &String| {
+            self.question_registry
+                .insert(token.to_owned(), pending.clone());
+        };
+        let next_token = generate_token().inspect_err(restore)?;
         let next = PendingQuestion {
             index,
             ..pending.clone()
         };
-        let token = generate_token()?;
         self.chat
-            .edit_question_card(&next.channel, &next.message, next.question(), &token)
-            .await?;
-        self.question_registry.insert(token, next);
+            .edit_question_card(&next.channel, &next.message, next.question(), &next_token)
+            .await
+            .map_err(String::from)
+            .inspect_err(restore)?;
+        self.question_registry.insert(next_token, next);
         Ok(())
     }
 
     async fn edit_card(
         &self,
+        token: &str,
         pending: &PendingQuestion<C::Route, C::Message>,
         content: &str,
     ) -> Result<(), String> {
@@ -269,10 +278,14 @@ impl<C: Chat> PermissionResponder<C> {
             .expire_card(&pending.channel, &pending.message, content)
             .await
             .map_err(String::from)
+            .inspect_err(|_| {
+                self.question_registry
+                    .insert(token.to_owned(), pending.clone());
+            })
     }
 
-    async fn fail_card(&self, pending: &PendingQuestion<C::Route, C::Message>) {
-        if let Err(error) = self.edit_card(pending, FAILED_CARD_TEXT).await {
+    async fn fail_card(&self, token: &str, pending: &PendingQuestion<C::Route, C::Message>) {
+        if let Err(error) = self.edit_card(token, pending, FAILED_CARD_TEXT).await {
             bridge_eprintln!("question card edit failed: {error}");
         }
     }
