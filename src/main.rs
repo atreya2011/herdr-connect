@@ -18,15 +18,15 @@ use herdr_connect_rs::{
     decode_cursor_activity_request, prompt_activity_text, send_activity_frame,
 };
 use herdr_connect_rs::{
-    AgentLogCapture, AgentSession, AgentSnapshot, Bridge, CarryOver, Chat, ChatError, ChatScope,
-    Discord, ENV_DISCORD_GUILD_ID, ENV_DISCORD_OWNER_ID, ENV_DISCORD_TOKEN, ENV_HOME, Follower,
-    HerdrSpace, HerdrTab, Host, Layout, LogPositions, OwnerIdentity, Question, STATUS_BLOCKED,
-    STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Slack, SpaceId, TEST_RUN_PREFIX, TabId,
-    TabNamingState, TerminalId, TopologyCache, TopologyClosure, TopologyRoute, Transition,
-    TransitionMessage, bridge, create_transition_messages, dialog_shows_question, drive_gateway,
+    AgentLog, AgentSession, AgentSnapshot, Bridge, CarryOver, Chat, ChatError, ChatScope, Discord,
+    ENV_DISCORD_GUILD_ID, ENV_DISCORD_OWNER_ID, ENV_DISCORD_TOKEN, ENV_HOME, Follower, HerdrSpace,
+    HerdrTab, Host, Layout, LogPositions, OwnerIdentity, Question, STATUS_BLOCKED, STATUS_DONE,
+    STATUS_IDLE, STATUS_WORKING, Slack, SpaceId, TEST_RUN_PREFIX, TabId, TabNamingState,
+    TerminalId, TopologyCache, TopologyClosure, TopologyRoute, Transition, TransitionMessage,
+    bridge, create_transition_messages, dialog_shows_question, drive_gateway,
     fetch_startup_owner_identity, forget_departed_owner_prompt_suppressions,
     format_detection_question, hook_timeout, is_postable_transition, live_message_nonce,
-    load_discord_config, name_unlabeled_tabs, read_claude_incremental,
+    load_discord_config, name_unlabeled_tabs, read_agent_log, read_claude_incremental,
     read_claude_prompts_incremental, read_codex_incremental, read_codex_prompts_incremental,
     read_cursor_incremental, read_cursor_prompts_incremental, read_log_end, retain_mirrored,
     retain_test_runs, route_topology, split_live_message, take_owner_prompt_suppression,
@@ -226,7 +226,7 @@ async fn handle_blocked_card<C: Chat>(context: BlockedCardContext<'_, C>) {
     let detection_question = detection.as_deref().and_then(format_detection_question);
     let capture = detection_question.map_or_else(
         || capture_for_blocked(snapshot, session),
-        |question| AgentLogCapture {
+        |question| AgentLog {
             message: question.clone(),
             question: Some(question),
             pending_questions: Vec::new(),
@@ -623,16 +623,10 @@ fn capture_for_with_search_root(
     snapshot: &AgentSnapshot,
     session: &AgentSession,
     search_root: &Path,
-) -> Result<AgentLogCapture, String> {
+) -> Result<AgentLog, String> {
     let path =
         resolve_session_path(search_root, snapshot, session).map_err(|error| error.to_string())?;
-    let log = herdr_connect_rs::read_agent_log(session, &path)?;
-    Ok(AgentLogCapture {
-        message: log.message,
-        failure: log.failure,
-        question: log.question,
-        pending_questions: log.pending_questions,
-    })
+    read_agent_log(session, &path)
 }
 
 fn resolve_session_path(
@@ -1461,8 +1455,8 @@ async fn handle_activity_event<C: Chat>(
     }
 }
 
-fn capture_for_blocked(snapshot: &AgentSnapshot, session: &AgentSession) -> AgentLogCapture {
-    let unavailable = |error: &str| AgentLogCapture {
+fn capture_for_blocked(snapshot: &AgentSnapshot, session: &AgentSession) -> AgentLog {
+    let unavailable = |error: &str| AgentLog {
         message: format!("blocked context unavailable: {error}"),
         failure: None,
         question: None,

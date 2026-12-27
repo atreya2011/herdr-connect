@@ -147,6 +147,25 @@ fn extract_tolerant(
     (texts, new_offset)
 }
 
+fn read_new_texts(
+    path: &Path,
+    offset: u64,
+    extract: impl FnMut(&Value) -> Vec<String>,
+) -> Result<(Vec<(String, u64)>, u64), String> {
+    let (bytes, complete_len) = read_new_bytes(path, offset)?;
+    let text = std::str::from_utf8(&bytes[..complete_len]).map_err(|error| error.to_string())?;
+    let lines = positioned_complete_lines(text, offset);
+    Ok(extract_tolerant(&lines, offset, extract))
+}
+
+fn text_parts<'a>(parts: &'a [Value], kind: &'static str) -> impl Iterator<Item = &'a str> {
+    parts
+        .iter()
+        .filter(move |part| part.get(CONTENT_PART_TYPE_KEY).and_then(Value::as_str) == Some(kind))
+        .filter_map(|part| part.get(TEXT_KEY).and_then(Value::as_str))
+        .filter(|text| !text.is_empty())
+}
+
 const LOG_END_WINDOW: u64 = 1 << 16;
 
 pub fn read_log_end(path: &Path) -> Result<u64, String> {
@@ -181,10 +200,7 @@ pub fn read_claude_incremental(
     path: &Path,
     offset: u64,
 ) -> Result<(Vec<(String, u64)>, u64), String> {
-    let (bytes, complete_len) = read_new_bytes(path, offset)?;
-    let text = std::str::from_utf8(&bytes[..complete_len]).map_err(|error| error.to_string())?;
-    let lines = positioned_complete_lines(text, offset);
-    Ok(extract_tolerant(&lines, offset, |record| {
+    read_new_texts(path, offset, |record| {
         if record.get(RECORD_TYPE_KEY).and_then(Value::as_str) != Some(ASSISTANT_RECORD_TYPE_VALUE)
         {
             return Vec::new();
@@ -194,31 +210,21 @@ pub fn read_claude_incremental(
             .and_then(|message| message.get(CONTENT_KEY))
             .and_then(Value::as_array)
             .map(|parts| {
-                parts
-                    .iter()
-                    .filter(|part| {
-                        part.get(CONTENT_PART_TYPE_KEY).and_then(Value::as_str)
-                            == Some(CONTENT_PART_TEXT_VALUE)
-                    })
-                    .filter_map(|part| part.get(TEXT_KEY).and_then(Value::as_str))
-                    .filter(|text| !text.is_empty())
+                text_parts(parts, CONTENT_PART_TEXT_VALUE)
                     .map(str::to_owned)
                     .collect()
             })
             .unwrap_or_default()
-    }))
+    })
 }
 
 pub fn read_codex_incremental(
     path: &Path,
     offset: u64,
 ) -> Result<(Vec<(String, u64)>, u64), String> {
-    let (bytes, complete_len) = read_new_bytes(path, offset)?;
-    let text = std::str::from_utf8(&bytes[..complete_len]).map_err(|error| error.to_string())?;
-    let lines = positioned_complete_lines(text, offset);
-    Ok(extract_tolerant(&lines, offset, |record| {
+    read_new_texts(path, offset, |record| {
         codex_reply_texts(record).map(str::to_owned).collect()
-    }))
+    })
 }
 
 fn codex_reply_texts(record: &Value) -> impl Iterator<Item = &str> {
@@ -232,12 +238,7 @@ fn codex_reply_texts(record: &Value) -> impl Iterator<Item = &str> {
         .and_then(|payload| payload.get(CONTENT_KEY))
         .and_then(Value::as_array)
         .into_iter()
-        .flatten()
-        .filter(|part| {
-            part.get(CONTENT_PART_TYPE_KEY).and_then(Value::as_str) == Some("output_text")
-        })
-        .filter_map(|part| part.get(TEXT_KEY).and_then(Value::as_str))
-        .filter(|text| !text.is_empty())
+        .flat_map(|parts| text_parts(parts, "output_text"))
 }
 
 const COMPACT_SUMMARY_KEY: &str = "isCompactSummary";
@@ -345,11 +346,8 @@ pub fn read_claude_prompts_incremental(
     path: &Path,
     offset: u64,
 ) -> Result<(Vec<(String, u64)>, u64), String> {
-    let (bytes, complete_len) = read_new_bytes(path, offset)?;
-    let text = std::str::from_utf8(&bytes[..complete_len]).map_err(|error| error.to_string())?;
-    let lines = positioned_complete_lines(text, offset);
     let mut submitted = None;
-    let extracted = extract_tolerant(&lines, offset, |record| {
+    let extracted = read_new_texts(path, offset, |record| {
         let Some(content) = owner_claude_prompt(record) else {
             return Vec::new();
         };
@@ -363,14 +361,7 @@ pub fn read_claude_prompts_incremental(
         }
         let texts: Vec<String> = match content {
             Value::String(text) if !text.is_empty() => vec![text.clone()],
-            Value::Array(parts) => parts
-                .iter()
-                .filter(|part| {
-                    part.get(CONTENT_PART_TYPE_KEY).and_then(Value::as_str)
-                        == Some(CONTENT_PART_TEXT_VALUE)
-                })
-                .filter_map(|part| part.get(TEXT_KEY).and_then(Value::as_str))
-                .filter(|text| !text.is_empty())
+            Value::Array(parts) => text_parts(parts, CONTENT_PART_TEXT_VALUE)
                 .map(str::to_owned)
                 .collect(),
             _ => Vec::new(),
@@ -380,7 +371,7 @@ pub fn read_claude_prompts_incremental(
             .filter(|text| is_owner_typed_claude_text(text))
             .map(|text| unwrap_claude_pastes(&text))
             .collect()
-    });
+    })?;
     submitted.transpose()?;
     Ok(extracted)
 }
@@ -403,10 +394,7 @@ pub fn read_codex_prompts_incremental(
     path: &Path,
     offset: u64,
 ) -> Result<(Vec<(String, u64)>, u64), String> {
-    let (bytes, complete_len) = read_new_bytes(path, offset)?;
-    let text = std::str::from_utf8(&bytes[..complete_len]).map_err(|error| error.to_string())?;
-    let lines = positioned_complete_lines(text, offset);
-    Ok(extract_tolerant(&lines, offset, |record| {
+    read_new_texts(path, offset, |record| {
         let Some(payload) = record.get(PAYLOAD_KEY) else {
             return Vec::new();
         };
@@ -420,20 +408,13 @@ pub fn read_codex_prompts_incremental(
             .get(CONTENT_KEY)
             .and_then(Value::as_array)
             .map(|parts| {
-                parts
-                    .iter()
-                    .filter(|part| {
-                        part.get(CONTENT_PART_TYPE_KEY).and_then(Value::as_str)
-                            == Some("input_text")
-                    })
-                    .filter_map(|part| part.get(TEXT_KEY).and_then(Value::as_str))
-                    .filter(|text| !text.is_empty())
+                text_parts(parts, "input_text")
                     .filter(|text| is_owner_typed_codex_text(text))
                     .map(str::to_owned)
                     .collect()
             })
             .unwrap_or_default()
-    }))
+    })
 }
 
 pub fn read_cursor_incremental(

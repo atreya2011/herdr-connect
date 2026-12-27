@@ -1,5 +1,5 @@
 use crate::herdr::{STATUS_BLOCKED, is_numeric_label};
-use crate::question::Question;
+use crate::readers::AgentLog;
 use crate::watcher::Transition;
 
 const MAX_PART_LENGTH: usize = 1_900;
@@ -11,18 +11,11 @@ pub struct TransitionMessage {
     pub color: u32,
     pub mention_user: Option<String>,
 }
-#[derive(Debug, PartialEq, Eq, Clone)]
-pub struct AgentLogCapture {
-    pub message: String,
-    pub failure: Option<String>,
-    pub question: Option<String>,
-    pub pending_questions: Vec<Question>,
-}
 
 #[must_use]
 pub fn create_transition_messages(
     transition: &Transition,
-    capture: &AgentLogCapture,
+    capture: &AgentLog,
     owner: &str,
 ) -> Vec<TransitionMessage> {
     let mut body = capture
@@ -41,7 +34,7 @@ pub fn create_transition_messages(
     } else {
         0x00fe_e75c
     };
-    let mut parts = split_body(&body);
+    let mut parts = split_live_message(&body);
     let total = parts.len();
     if total > 1 {
         for (i, part) in parts.iter_mut().enumerate() {
@@ -59,11 +52,7 @@ pub fn create_transition_messages(
         .collect()
 }
 #[must_use]
-pub fn split_live_message(text: &str) -> Vec<String> {
-    split_body(text)
-}
-
-fn split_body(body: &str) -> Vec<String> {
+pub fn split_live_message(body: &str) -> Vec<String> {
     const PART_BUDGET: usize = MAX_PART_LENGTH - 10;
     let mut atoms = Vec::new();
     let mut index = 0;

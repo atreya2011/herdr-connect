@@ -6,7 +6,7 @@ mod real_guild {
 
     use crate::support::{Guild, channel, cleanup, guild};
     use herdr_connect_rs::{
-        AgentLogCapture, PermissionVendor, Transition, create_transition_messages,
+        AgentLog, PermissionVendor, Transition, create_transition_messages,
         deliver_permission_card, deliver_transition_card, transition_card_nonce,
     };
 
@@ -74,7 +74,7 @@ mod real_guild {
                 to: "blocked".into(),
                 terminal_id: test_terminal.clone(),
             },
-            &AgentLogCapture {
+            &AgentLog {
                 message: "blocked".into(),
                 failure: None,
                 question: Some("choose".into()),
@@ -102,7 +102,7 @@ mod real_guild {
                 to: "blocked".into(),
                 terminal_id: test_terminal.clone(),
             },
-            &AgentLogCapture {
+            &AgentLog {
                 message: "blocked".into(),
                 failure: None,
                 question: Some("second choice".into()),

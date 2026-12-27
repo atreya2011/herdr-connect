@@ -36,8 +36,7 @@ pub use broker::{
     run_broker, send_activity_frame,
 };
 pub use cards::{
-    AgentLogCapture, TransitionMessage, create_transition_messages, format_thread_name,
-    split_live_message,
+    TransitionMessage, create_transition_messages, format_thread_name, split_live_message,
 };
 pub use chat::{
     Ack, ActivityPlan, ActivityTask, Chat, ChatError, ChatScope, Closed, Component, Inbound,
