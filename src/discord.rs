@@ -9,7 +9,7 @@ use twilight_http::Client;
 use twilight_model::application::interaction::{
     Interaction as DiscordInteraction, InteractionData,
 };
-use twilight_model::channel::message::MessageFlags;
+use twilight_model::channel::{Channel, message::MessageFlags};
 use twilight_model::http::interaction::{
     InteractionResponse, InteractionResponseData, InteractionResponseType,
 };
@@ -82,22 +82,6 @@ pub async fn sync_route(
     owner_id: &str,
 ) -> Result<Id<ChannelMarker>, String> {
     let mut guard = topology_cache.lock().await;
-    sync_route_locked(client, guild, route, &mut guard, owner_id).await
-}
-
-async fn sync_route_locked(
-    client: &Client,
-    guild: Id<GuildMarker>,
-    route: &TopologyRoute,
-    guard: &mut tokio::sync::MutexGuard<
-        '_,
-        Option<(
-            Vec<twilight_model::channel::Channel>,
-            Vec<twilight_model::channel::Channel>,
-        )>,
-    >,
-    owner_id: &str,
-) -> Result<Id<ChannelMarker>, String> {
     let cached = match guard.as_ref() {
         Some((channels, active_threads)) => cached_route(channels, active_threads, route)
             .map_err(|error| format!("discord topology error: {error}"))?,
@@ -109,10 +93,10 @@ async fn sync_route_locked(
     let fetched = fetch_topology_lists(client, guild)
         .await
         .map_err(|error| format!("discord topology error: {error}"))?;
-    let (channels, active_threads) = reconcile_topology_cache(guard, fetched);
-    sync_topology(client, guild, channels, active_threads, route, owner_id)
-        .await
-        .map_err(|error| format!("discord topology error: {error}"))
+    let (channels, active_threads) = reconcile_topology_cache(&mut guard, fetched);
+    let synced = sync_topology(client, guild, channels, active_threads, route, owner_id).await;
+    drop(guard);
+    synced.map_err(|error| format!("discord topology error: {error}"))
 }
 
 impl Discord {
@@ -170,6 +154,16 @@ impl<H: crate::Host> Discord<H> {
         self
     }
 
+    async fn fetch_channel(&self, id: Id<ChannelMarker>) -> Result<Channel, ChatError> {
+        self.client
+            .channel(id)
+            .await
+            .map_err(chat_error)?
+            .model()
+            .await
+            .map_err(chat_error)
+    }
+
     async fn chat_channel_in_scope(
         &self,
         channel_id: Id<ChannelMarker>,
@@ -177,28 +171,14 @@ impl<H: crate::Host> Discord<H> {
         if self.scope == ChatScope::Service {
             return Ok(true);
         }
-        let channel = self
-            .client
-            .channel(channel_id)
-            .await
-            .map_err(chat_error)?
-            .model()
-            .await
-            .map_err(chat_error)?;
+        let channel = self.fetch_channel(channel_id).await?;
         if is_test_run_name(channel.name.as_deref()) {
             return Ok(true);
         }
         let Some(parent) = channel.parent_id.filter(|_| channel.kind.is_thread()) else {
             return Ok(false);
         };
-        let parent = self
-            .client
-            .channel(parent)
-            .await
-            .map_err(chat_error)?
-            .model()
-            .await
-            .map_err(chat_error)?;
+        let parent = self.fetch_channel(parent).await?;
         Ok(is_test_run_name(parent.name.as_deref()))
     }
 
@@ -216,25 +196,11 @@ impl<H: crate::Host> Discord<H> {
         if self.scope == ChatScope::Service {
             return Ok(true);
         }
-        let channel = self
-            .client
-            .channel(channel_id)
-            .await
-            .map_err(chat_error)?
-            .model()
-            .await
-            .map_err(chat_error)?;
+        let channel = self.fetch_channel(channel_id).await?;
         let Some(parent) = channel.parent_id.filter(|_| channel.kind.is_thread()) else {
             return Ok(false);
         };
-        let parent = self
-            .client
-            .channel(parent)
-            .await
-            .map_err(chat_error)?
-            .model()
-            .await
-            .map_err(chat_error)?;
+        let parent = self.fetch_channel(parent).await?;
         if !is_test_run_name(channel.name.as_deref()) && !is_test_run_name(parent.name.as_deref()) {
             return Ok(false);
         }
@@ -311,13 +277,11 @@ impl<H: crate::Host> Discord<H> {
             .map_err(chat_error)?;
         let changes = {
             let mut guard = self.topology_cache.lock().await;
-            if guard.is_none() {
-                let fetched = self.fetch_scoped_topology().await.map_err(chat_error)?;
-                reconcile_topology_cache(&mut guard, fetched);
-            }
-            guard.as_ref().map_or_else(Vec::new, |(channels, threads)| {
-                herdr_names(channels, threads, &layout.spaces, &layout.tabs)
-            })
+            let (channels, threads) = self
+                .cached_or_fetched_topology(&mut guard)
+                .await
+                .map_err(chat_error)?;
+            herdr_names(channels, threads, &layout.spaces, &layout.tabs)
         };
         for change in changes {
             self.queue_rename(change).await;
@@ -353,15 +317,7 @@ impl<H: crate::Host> Discord<H> {
         }
     }
 
-    async fn fetch_scoped_topology(
-        &self,
-    ) -> Result<
-        (
-            Vec<twilight_model::channel::Channel>,
-            Vec<twilight_model::channel::Channel>,
-        ),
-        String,
-    > {
+    async fn fetch_scoped_topology(&self) -> Result<(Vec<Channel>, Vec<Channel>), String> {
         let (mut channels, mut threads) = fetch_topology_lists(&self.client, self.guild).await?;
         if self.scope == ChatScope::TestRuns {
             channels.retain(|channel| is_test_run_name(channel.name.as_deref()));
@@ -372,6 +328,18 @@ impl<H: crate::Host> Discord<H> {
             });
         }
         Ok((channels, threads))
+    }
+
+    async fn cached_or_fetched_topology<'a>(
+        &self,
+        cache: &'a mut Option<(Vec<Channel>, Vec<Channel>)>,
+    ) -> Result<(&'a mut Vec<Channel>, &'a mut Vec<Channel>), String> {
+        if let Some((channels, active_threads)) = cache {
+            Ok((channels, active_threads))
+        } else {
+            let fetched = self.fetch_scoped_topology().await?;
+            Ok(reconcile_topology_cache(cache, fetched))
+        }
     }
 
     async fn deletion_in_scope(&self, deletion: &GuildDeletion) -> Result<bool, ChatError> {
@@ -408,28 +376,14 @@ impl<H: crate::Host> Discord<H> {
         if !self.ignore_test_runs {
             return Ok(false);
         }
-        let channel = self
-            .client
-            .channel(channel_id)
-            .await
-            .map_err(chat_error)?
-            .model()
-            .await
-            .map_err(chat_error)?;
+        let channel = self.fetch_channel(channel_id).await?;
         if is_test_run_name(channel.name.as_deref()) {
             return Ok(true);
         }
         let Some(parent_id) = channel.parent_id else {
             return Ok(false);
         };
-        let parent = self
-            .client
-            .channel(parent_id)
-            .await
-            .map_err(chat_error)?
-            .model()
-            .await
-            .map_err(chat_error)?;
+        let parent = self.fetch_channel(parent_id).await?;
         if is_test_run_name(parent.name.as_deref()) {
             return Ok(true);
         }
@@ -503,7 +457,15 @@ impl<H: crate::Host> Discord<H> {
         &self.topology_cache
     }
 
-    async fn gone(&self, error: String, webhook_channel: Option<Id<ChannelMarker>>) -> ChatError {
+    async fn forget_if_gone<T: Send>(
+        &self,
+        result: Result<T, String>,
+        webhook_channel: Option<Id<ChannelMarker>>,
+    ) -> Result<T, ChatError> {
+        let error = match result {
+            Ok(sent) => return Ok(sent),
+            Err(error) => error,
+        };
         if error.starts_with(UNKNOWN_CHANNEL_DELIVERY_ERROR) {
             *self.topology_cache.lock().await = None;
         } else if let Some(channel) = webhook_channel
@@ -514,7 +476,7 @@ impl<H: crate::Host> Discord<H> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(&channel);
         }
-        ChatError::from(error)
+        Err(ChatError::from(error))
     }
 
     fn cached_webhook(&self, channel: Id<ChannelMarker>) -> Option<(Id<WebhookMarker>, String)> {
@@ -611,16 +573,7 @@ impl<H: crate::Host> Chat for Discord<H> {
         &self,
         route: &TopologyRoute,
     ) -> Result<(Self::Route, Self::Route), ChatError> {
-        self.check_topology_route(route).await?;
-        let thread = sync_route(
-            &self.client,
-            self.guild,
-            route,
-            &self.topology_cache,
-            &self.owner_id,
-        )
-        .await?;
-        self.reconcile_synced_name(route, thread).await;
+        let thread = self.sync_route(route).await?;
         let guard = self.topology_cache.lock().await;
         let found = guard
             .as_ref()
@@ -676,19 +629,14 @@ impl<H: crate::Host> Chat for Discord<H> {
                 continue;
             }
             let mut guard = self.topology_cache.lock().await;
-            let (channels, active_threads) =
-                if let Some((channels, active_threads)) = guard.as_mut() {
-                    (channels, active_threads)
-                } else {
-                    let fetched = match self.fetch_scoped_topology().await {
-                        Ok(fetched) => fetched,
-                        Err(error) => {
-                            bridge_eprintln!("herdr startup topology error: {error}");
-                            continue;
-                        }
-                    };
-                    reconcile_topology_cache(&mut guard, fetched)
-                };
+            let (channels, active_threads) = match self.cached_or_fetched_topology(&mut guard).await
+            {
+                Ok(lists) => lists,
+                Err(error) => {
+                    bridge_eprintln!("herdr startup topology error: {error}");
+                    continue;
+                }
+            };
             let result = sync_topology(
                 &self.client,
                 self.guild,
@@ -716,17 +664,12 @@ impl<H: crate::Host> Chat for Discord<H> {
         let live_workspace_ids: HashSet<&str> = workspaces.iter().map(String::as_str).collect();
         let live_tab_ids: HashSet<&str> = live_tabs.iter().map(String::as_str).collect();
         let mut guard = self.topology_cache.lock().await;
-        let (channels, active_threads) = if let Some((channels, active_threads)) = guard.as_mut() {
-            (channels, active_threads)
-        } else {
-            let fetched = match self.fetch_scoped_topology().await {
-                Ok(fetched) => fetched,
-                Err(error) => {
-                    bridge_eprintln!("herdr startup topology error: {error}");
-                    return;
-                }
-            };
-            reconcile_topology_cache(&mut guard, fetched)
+        let (channels, active_threads) = match self.cached_or_fetched_topology(&mut guard).await {
+            Ok(lists) => lists,
+            Err(error) => {
+                bridge_eprintln!("herdr startup topology error: {error}");
+                return;
+            }
         };
         let result = delete_topology_absent_from_herdr(
             &self.client,
@@ -807,10 +750,8 @@ impl<H: crate::Host> Chat for Discord<H> {
         nonce: &str,
     ) -> Result<(), ChatError> {
         self.check_channel_scope(*route).await?;
-        match deliver_live_message(&self.client, *route, text, nonce).await {
-            Ok(_) => Ok(()),
-            Err(error) => Err(self.gone(error, None).await),
-        }
+        let sent = deliver_live_message(&self.client, *route, text, nonce).await;
+        self.forget_if_gone(sent, None).await.map(drop)
     }
 
     async fn post_transition_card(
@@ -820,10 +761,8 @@ impl<H: crate::Host> Chat for Discord<H> {
         nonce: &str,
     ) -> Result<Self::Message, ChatError> {
         self.check_channel_scope(*route).await?;
-        match deliver_transition_card(&self.client, *route, card, nonce).await {
-            Ok(message) => Ok(message),
-            Err(error) => Err(self.gone(error, None).await),
-        }
+        let sent = deliver_transition_card(&self.client, *route, card, nonce).await;
+        self.forget_if_gone(sent, None).await
     }
 
     async fn post_activity(
@@ -834,10 +773,8 @@ impl<H: crate::Host> Chat for Discord<H> {
         _plan: &crate::ActivityPlan,
     ) -> Result<Self::Message, ChatError> {
         self.check_channel_scope(*route).await?;
-        match deliver_activity_message(&self.client, *route, text).await {
-            Ok(message) => Ok(message),
-            Err(error) => Err(self.gone(error, None).await),
-        }
+        let sent = deliver_activity_message(&self.client, *route, text).await;
+        self.forget_if_gone(sent, None).await
     }
 
     async fn edit_activity(
@@ -849,10 +786,8 @@ impl<H: crate::Host> Chat for Discord<H> {
         _plan: &crate::ActivityPlan,
     ) -> Result<(), ChatError> {
         self.check_channel_scope(*route).await?;
-        match update_activity_message(&self.client, *route, *message, text).await {
-            Ok(()) => Ok(()),
-            Err(error) => Err(self.gone(error, None).await),
-        }
+        let sent = update_activity_message(&self.client, *route, *message, text).await;
+        self.forget_if_gone(sent, None).await
     }
 
     async fn post_as_owner(
@@ -878,10 +813,7 @@ impl<H: crate::Host> Chat for Discord<H> {
             .await
         }
         .await;
-        match result {
-            Ok(_) => Ok(()),
-            Err(error) => Err(self.gone(error, Some(*parent)).await),
-        }
+        self.forget_if_gone(result, Some(*parent)).await.map(drop)
     }
 
     async fn expire_card(
@@ -961,43 +893,37 @@ impl<H: crate::Host> Chat for Discord<H> {
         }
 
         let interactions = self.client.interaction(interaction.application_id);
-        match ack {
-            Ack::Ephemeral(text) => {
-                let response = InteractionResponse {
-                    kind: InteractionResponseType::ChannelMessageWithSource,
-                    data: Some(InteractionResponseData {
-                        content: Some(text.to_owned()),
-                        flags: Some(MessageFlags::EPHEMERAL),
-                        ..InteractionResponseData::default()
-                    }),
-                };
-                interactions
-                    .create_response(interaction.id, &interaction.token, &response)
+        let (kind, content) = match ack {
+            Ack::Ephemeral(text) => (
+                InteractionResponseType::ChannelMessageWithSource,
+                Some(text.to_owned()),
+            ),
+            Ack::Defer => (
+                InteractionResponseType::DeferredChannelMessageWithSource,
+                None,
+            ),
+            Ack::EditDeferred(text) => {
+                return interactions
+                    .update_response(&interaction.token)
+                    .content(Some(text))
                     .await
                     .map(drop)
-                    .map_err(chat_error)
+                    .map_err(chat_error);
             }
-            Ack::Defer => {
-                let response = InteractionResponse {
-                    kind: InteractionResponseType::DeferredChannelMessageWithSource,
-                    data: Some(InteractionResponseData {
-                        flags: Some(MessageFlags::EPHEMERAL),
-                        ..InteractionResponseData::default()
-                    }),
-                };
-                interactions
-                    .create_response(interaction.id, &interaction.token, &response)
-                    .await
-                    .map(drop)
-                    .map_err(chat_error)
-            }
-            Ack::EditDeferred(text) => interactions
-                .update_response(&interaction.token)
-                .content(Some(text))
-                .await
-                .map(drop)
-                .map_err(chat_error),
-        }
+        };
+        let response = InteractionResponse {
+            kind,
+            data: Some(InteractionResponseData {
+                content,
+                flags: Some(MessageFlags::EPHEMERAL),
+                ..InteractionResponseData::default()
+            }),
+        };
+        interactions
+            .create_response(interaction.id, &interaction.token, &response)
+            .await
+            .map(drop)
+            .map_err(chat_error)
     }
 
     async fn typing(&self, route: &Self::Route) -> Result<(), ChatError> {
@@ -1038,28 +964,14 @@ impl<H: crate::Host> Chat for Discord<H> {
         {
             return Ok(None);
         }
-        let thread = self
-            .client
-            .channel(posted.channel_id)
-            .await
-            .map_err(chat_error)?
-            .model()
-            .await
-            .map_err(chat_error)?;
+        let thread = self.fetch_channel(posted.channel_id).await?;
         if !thread.kind.is_thread() {
             return Ok(None);
         }
         let Some(parent_id) = thread.parent_id else {
             return Ok(None);
         };
-        let parent = self
-            .client
-            .channel(parent_id)
-            .await
-            .map_err(chat_error)?
-            .model()
-            .await
-            .map_err(chat_error)?;
+        let parent = self.fetch_channel(parent_id).await?;
         let Some(thread_name) = thread.name.as_deref() else {
             return Ok(None);
         };
