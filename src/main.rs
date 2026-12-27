@@ -55,6 +55,7 @@ struct LiveWatch {
     route: TopologyRoute,
     reply_resume: Option<(Follower, usize)>,
     retry_at: Option<tokio::time::Instant>,
+    retry_delay: Duration,
 }
 
 struct BridgeState<C: Chat> {
@@ -138,7 +139,8 @@ struct BlockedCardContext<'a, C: Chat> {
     informational_cards: &'a mut HashMap<String, InformationalCard<C>>,
 }
 
-const LIVE_REPLY_RETRY_DELAY: Duration = Duration::from_secs(2);
+const LIVE_REPLY_RETRY_INITIAL: Duration = Duration::from_secs(2);
+const LIVE_REPLY_RETRY_MAX: Duration = Duration::from_secs(60);
 const SUBSCRIBE_RETRY_INITIAL: Duration = Duration::from_millis(250);
 const SUBSCRIBE_RETRY_MAX: Duration = Duration::from_secs(30);
 
@@ -1009,6 +1011,7 @@ async fn ensure_live_watch_started<C: Chat>(
             route,
             reply_resume: None,
             retry_at: None,
+            retry_delay: LIVE_REPLY_RETRY_INITIAL,
         },
     );
     handle_live_event(discord, &terminal, state).await;
@@ -1243,7 +1246,7 @@ async fn deliver_live_items<C: Chat>(
                 }
                 let delivered = match reply_route.as_ref() {
                     Some(Ok(channel)) => {
-                        let watch = state.live_watches.get_mut(terminal);
+                        let mut watch = state.live_watches.get_mut(terminal);
                         let next_part = watch
                             .as_ref()
                             .and_then(|watch| watch.reply_resume)
@@ -1262,6 +1265,9 @@ async fn deliver_live_items<C: Chat>(
                                 resume = Some((position, part_index));
                                 result = Err(format!("delivery error: {error}"));
                                 break;
+                            }
+                            if let Some(watch) = watch.as_deref_mut() {
+                                watch.retry_delay = LIVE_REPLY_RETRY_INITIAL;
                             }
                         }
                         if let Some(watch) = watch {
@@ -1302,7 +1308,7 @@ async fn handle_live_event<C: Chat>(
         return;
     }
     if watch.retry_at.is_some() {
-        watch.retry_at = Some(tokio::time::Instant::now() + LIVE_REPLY_RETRY_DELAY);
+        watch.retry_at = Some(tokio::time::Instant::now() + watch.retry_delay);
     }
     let prompt_state = state.terminal_prompt_positions.get(terminal).cloned();
     let (prompts, prompt_checkpoint) = match &prompt_state {
@@ -1360,7 +1366,13 @@ async fn handle_live_event<C: Chat>(
     }
     if let Some(watch) = state.live_watches.get_mut(terminal) {
         watch.follower = live_position;
-        watch.retry_at = stopped.then(|| tokio::time::Instant::now() + LIVE_REPLY_RETRY_DELAY);
+        if stopped {
+            watch.retry_at = Some(tokio::time::Instant::now() + watch.retry_delay);
+            watch.retry_delay = (watch.retry_delay * 2).min(LIVE_REPLY_RETRY_MAX);
+        } else {
+            watch.retry_at = None;
+            watch.retry_delay = LIVE_REPLY_RETRY_INITIAL;
+        }
     }
 }
 
