@@ -18,6 +18,9 @@ pub trait Host: Clone + Send + Sync + 'static {
 
     fn layout(&self) -> Result<Layout, String>;
     fn topology(&self) -> Result<(Vec<AgentSnapshot>, Layout), String>;
+    fn reported_session_started_fresh(&self, _snapshot: &AgentSnapshot) -> Result<bool, String> {
+        Ok(false)
+    }
     fn read_screen(&self, terminal: &str) -> Result<String, String>;
     fn subscribe(&self) -> impl Future<Output = Result<Self::Subscription, String>> + Send;
     fn next_doorbell(

@@ -1,4 +1,6 @@
 local TERMINAL = "com.superlogical.terminal"
+local UUID = "^" .. string.rep("%x", 8) .. ("%-" .. string.rep("%x", 4)):rep(3)
+    .. "%-" .. string.rep("%x", 12) .. "$"
 
 local function must(result, err)
   if result == nil then
@@ -11,12 +13,37 @@ local function call(session_id, block_id, method)
   return must(rex.call("block.method", { session_id = session_id, block_id = block_id, method = method }))
 end
 
-local function own_status(session_id, block_id)
-  for _, record in ipairs(call(session_id, block_id, "program_status").records or {}) do
-    if (record.id or "") == "" then
-      return { state = record.state, app = record.app }
+local function is_session_id(value)
+  return type(value) == "string" and value:match(UUID) ~= nil
+end
+
+local function claude_session(session_id, block_id)
+  for _, record in ipairs(call(session_id, block_id, "program_resume_records").records or {}) do
+    local command = record.reported_command or record.command
+    if record.program == "claude" and command and command[2] == "--resume" and is_session_id(command[3]) then
+      return command[3]
     end
   end
+end
+
+local function agent_status(session_id, block_id, foreground)
+  local status, codex_session
+  for _, record in ipairs(call(session_id, block_id, "program_status").records or {}) do
+    if (record.id or "") == "" then
+      status = { state = record.state, app = record.app }
+    elseif record.id == "herdr-connect.session" and is_session_id(record.msg)
+        and record.owner and foreground
+        and record.owner.pid == foreground.pid and record.owner.name == foreground.name then
+      codex_session = record.msg
+    end
+  end
+  if status and status.app == "claude-code" then
+    return status, claude_session(session_id, block_id)
+  end
+  if status and status.app == "codex" then
+    return status, codex_session
+  end
+  return status
 end
 
 local function topology()
@@ -31,13 +58,15 @@ local function topology()
         for _, block in ipairs(layer.blocks or {}) do
           if block.creator_name == TERMINAL then
             local foreground = call(id, block.block_id, "process").foreground
+            local status, agent_session = agent_status(id, block.block_id, foreground)
             table.insert(entries, {
               kind = "terminal",
               session_id = id,
               window_id = window.window_id,
               block_id = block.block_id,
-              status = own_status(id, block.block_id),
-              foreground = foreground and { pid = foreground.pid, cwd = foreground.cwd },
+              status = status,
+              cwd = foreground and foreground.cwd,
+              agent_session = agent_session,
             })
           end
         end

@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::io::{IsTerminal as _, Write as _};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use notify::Watcher;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use twilight_http::Client;
@@ -473,7 +475,7 @@ async fn process_scoped_snapshot<C: Chat>(
         terminal.clone(),
         (snapshot.space_id.clone(), snapshot.tab_id.clone()),
     );
-    maybe_establish_terminal_prompt_baseline(snapshot, state);
+    maybe_establish_terminal_prompt_baseline(snapshot, state, discord.0.host());
     ensure_live_watch_started(discord, snapshot, agents, spaces, tabs, state).await;
     maybe_sync_fresh_session_topology(snapshot, agents, spaces, tabs, discord, state).await;
     if let Some(watch) = state.live_watches.get(&terminal)
@@ -1068,6 +1070,7 @@ async fn mirror_one_terminal_prompt<C: Chat>(
 fn maybe_establish_terminal_prompt_baseline<C: Chat>(
     snapshot: &AgentSnapshot,
     state: &mut BridgeState<C>,
+    host: &impl Host,
 ) {
     let terminal = &snapshot.terminal_id.to_string();
     let Some(session) = snapshot.session.as_ref() else {
@@ -1136,7 +1139,13 @@ fn maybe_establish_terminal_prompt_baseline<C: Chat>(
         .and_then(|saved| saved.get(&path));
     let positions = saved.map_or_else(
         || {
-            if was_awaiting_this_session || created_after_first_sighting {
+            let replay = was_awaiting_this_session
+                || created_after_first_sighting
+                || (session.agent == VENDOR_CODEX
+                    && !followed_by_another_terminal
+                    && state.terminal_prompt_positions.contains_key(terminal)
+                    && host.reported_session_started_fresh(snapshot)?);
+            if replay {
                 initial_live_position(zero, &path).map(|_| (zero, zero))
             } else if let Follower::Cursor(rowid) = zero {
                 read_cursor_prompts_incremental(&path, rowid).and_then(|(_, prompt)| {
@@ -1674,6 +1683,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let args: Vec<String> = args.collect();
             return run_hook(&args).await;
         }
+        Some("session") => return run_session(args).await,
         Some("activity") => {
             let args: Vec<String> = args.collect();
             return run_activity(&args).await;
@@ -1692,6 +1702,79 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(other) => return Err(format!("unknown subcommand: {other}").into()),
     }
     run_bridge().await
+}
+
+async fn run_session(args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(serde::Deserialize)]
+    struct SessionStart {
+        session_id: String,
+        source: Option<String>,
+    }
+
+    if !args.eq(["--vendor", "codex"]) {
+        return Err("session takes --vendor codex".into());
+    }
+    if std::env::var_os(herdr_connect_rs::ENV_REX_BLOCK).is_none() {
+        return Ok(());
+    }
+
+    let mut input = Vec::new();
+    tokio::io::stdin().read_to_end(&mut input).await?;
+    let hook: SessionStart = serde_json::from_slice(&input)?;
+    if hook.session_id.is_empty() {
+        return Err("Codex SessionStart input has an empty session_id".into());
+    }
+    let msg = STANDARD.encode(hook.session_id);
+    let mut tty = codex_hook_terminal()?;
+    let title = hook.source.as_deref().map(|source| STANDARD.encode(source));
+    let source = title.map_or_else(String::new, |title| format!(":title={title}"));
+    let record = format!("\x1b]7501;state=idle:id=herdr-connect.session:msg={msg}{source}\x1b\\");
+    tty.write_all(record.as_bytes())?;
+    Ok(())
+}
+
+fn process_parent_and_terminal(pid: u32) -> Result<(u32, u64), String> {
+    let path = format!("/proc/{pid}/stat");
+    let stat = fs::read(&path).map_err(|error| format!("read {path}: {error}"))?;
+    let invalid = || format!("cannot read parent PID and terminal device from {path}");
+    let end = stat
+        .iter()
+        .rposition(|&byte| byte == b')')
+        .ok_or_else(invalid)?;
+    let mut fields = std::str::from_utf8(&stat[end + 1..])
+        .map_err(|_| invalid())?
+        .split_whitespace()
+        .skip(1);
+    let parent = fields
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(invalid)?;
+    let tty = fields
+        .nth(2)
+        .and_then(|value| value.parse::<i32>().ok())
+        .ok_or_else(invalid)?;
+    Ok((parent, u64::from(u32::from_ne_bytes(tty.to_ne_bytes()))))
+}
+
+fn codex_hook_terminal() -> Result<fs::File, Box<dyn std::error::Error>> {
+    let (mut pid, _) = process_parent_and_terminal(std::process::id())?;
+    while pid != 0 {
+        let (parent, device) = process_parent_and_terminal(pid)?;
+        if device != 0 {
+            let path = format!("/dev/pts/{}", libc::minor(device));
+            let terminal = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOCTTY)
+                .open(&path)
+                .map_err(|error| format!("open Codex terminal {path}: {error}"))?;
+            if terminal.metadata()?.rdev() != device || !terminal.is_terminal() {
+                return Err(format!("Codex terminal {path} does not match ancestor {pid}").into());
+            }
+            return Ok(terminal);
+        }
+        pid = parent;
+    }
+    Err("Codex session hook found no controlling terminal in its parent processes".into())
 }
 
 fn hook_terminal_id() -> Result<Option<TerminalId>, String> {
@@ -2672,10 +2755,15 @@ mod tests {
             };
 
             let mut replay_state = BridgeState::<Discord>::default();
-            maybe_establish_terminal_prompt_baseline(&snapshot_for("fresh-b"), &mut replay_state);
+            maybe_establish_terminal_prompt_baseline(
+                &snapshot_for("fresh-b"),
+                &mut replay_state,
+                &Hc,
+            );
             maybe_establish_terminal_prompt_baseline(
                 &snapshot_for("old-session"),
                 &mut replay_state,
+                &Hc,
             );
             let (replay_path, replay_prompt_position, replay_live_position) = replay_state
                 .terminal_prompt_positions
@@ -2782,7 +2870,7 @@ mod tests {
                 };
 
                 let mut state = BridgeState::<Discord>::default();
-                maybe_establish_terminal_prompt_baseline(&snapshot, &mut state);
+                maybe_establish_terminal_prompt_baseline(&snapshot, &mut state, &Hc);
 
                 assert_eq!(
                     state.terminal_prompt_positions.get(&terminal),
@@ -2873,7 +2961,7 @@ mod tests {
                         keep_claude_file,
                         "{vendor}: search unless this Claude session file is already followed"
                     );
-                    maybe_establish_terminal_prompt_baseline(&snapshot, &mut state);
+                    maybe_establish_terminal_prompt_baseline(&snapshot, &mut state, &Hc);
                     let expected = if keep_claude_file {
                         followed
                             .as_ref()

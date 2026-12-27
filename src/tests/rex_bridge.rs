@@ -5,18 +5,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use herdr_connect_rs::{
-    ActivityFrame, Bridge, Chat, ChatScope, Closed, Component, Host, PermissionResponder, Renamed,
-    Rex, Slack, SlackArchive, SlackRoute, bridge, handle_component, handle_owner_message,
-    slack_channel_name,
+    ActivityFrame, AgentSnapshot, Bridge, Chat, ChatScope, Closed, Component, Host,
+    PermissionResponder, Renamed, Rex, Slack, SlackArchive, SlackRoute, bridge, handle_component,
+    handle_owner_message, slack_channel_name,
 };
 use serde_json::{Value, json};
 use serial_test::serial;
+use sha2::{Digest, Sha256};
 use slack_morphism::prelude::*;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use super::{activity_binary_path, claude_testrun_dir};
+use super::{CodexTestHome, activity_binary_path, claude_testrun_dir, generate_claude_session_id};
 use crate::{
     BridgeState, ChatConnection, doorbell_snapshot, handle_activity_event, handle_live_event,
+    maybe_establish_terminal_prompt_baseline, read_new_live_texts, read_new_terminal_prompts,
     run_permission_broker, scope_topology, sync_startup_topology,
 };
 
@@ -56,6 +58,10 @@ fn claude_argv(socket: &Path) -> Result<Vec<String>, String> {
     let command = |args: String| json!({"type": "command", "command": format!("{binary} {args}")});
     let socket = socket.display();
     let settings = json!({"permissions": {"allow": [ALLOWED]}, "hooks": {
+        "SessionStart": [{"hooks": [{
+            "type": "command",
+            "command": "rex --autostart=false __internal session-start --agent claude --feature-session-naming=false",
+        }]}],
         "PermissionRequest": [{"hooks": [command(format!("hook --vendor claude --socket {socket}"))]}],
         "PreToolUse": [{"matcher": "", "hooks": [command(format!("activity --vendor claude --socket {socket}"))]}],
     }});
@@ -699,6 +705,388 @@ async fn run(label: &str) -> Result<(), String> {
 async fn rex_tab_mirrors_prompts_cards_stops_renames_and_closes_through_slack() -> Result<(), String>
 {
     Box::pin(run("testrun-rex-live")).await
+}
+
+fn codex_session_test_home(cwd: &Path, root: &Path) -> Result<(), String> {
+    let binary = activity_binary_path()?;
+    let command = format!("{:?} session --vendor codex", binary.display());
+    let sample: Value = serde_json::from_str(include_str!("../../examples/codex-hooks.json"))
+        .map_err(|error| error.to_string())?;
+    let mut session_start = sample["hooks"]["SessionStart"].clone();
+    let hook = &mut session_start[0]["hooks"][0];
+    hook["command"] = json!(command);
+    let mut identity_hook = hook.clone();
+    identity_hook["async"] = json!(false);
+    let identity = json!({
+        "event_name": "session_start",
+        "matcher": session_start[0]["matcher"],
+        "hooks": [identity_hook],
+    });
+    let hash = hex::encode(Sha256::digest(identity.to_string().as_bytes()));
+    let hooks_path = root.join("hooks.json");
+    let config = format!(
+        "[projects.{cwd:?}]\ntrust_level = \"trusted\"\n\n[hooks.state.\"{hooks}:session_start:0:0\"]\ntrusted_hash = \"sha256:{hash}\"\n",
+        cwd = cwd.display(),
+        hooks = hooks_path.display(),
+    );
+    std::fs::write(
+        &hooks_path,
+        json!({"hooks": {"SessionStart": session_start}}).to_string(),
+    )
+    .map_err(|error| error.to_string())?;
+    std::fs::write(root.join("config.toml"), config).map_err(|error| error.to_string())?;
+    let account = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
+        .ok_or("Codex account home is missing")?;
+    std::os::unix::fs::symlink(account.join("auth.json"), root.join("auth.json"))
+        .map_err(|error| error.to_string())
+}
+
+fn wait_for_rex_sessions(
+    mut matches: impl FnMut(&[herdr_connect_rs::AgentSnapshot]) -> bool,
+    description: &str,
+) -> Result<(), String> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(45) {
+        if matches(&Rex.topology()?.0) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Err(format!("timed out waiting for {description}"))
+}
+
+#[test]
+#[serial]
+fn rex_reports_wrapped_claude_and_hooked_codex_alongside_sessionless_codex() -> Result<(), String> {
+    let claude_id = generate_claude_session_id()?;
+    let prefix = format!("testrun-rex-session-{}", std::process::id());
+    let cwd = std::env::temp_dir().join(format!("{prefix}-{claude_id}"));
+    std::fs::create_dir(&cwd).map_err(|error| error.to_string())?;
+    let mut tabs = Vec::new();
+    let result = (|| {
+        codex_session_test_home(&cwd, &cwd)?;
+        let mut claude = vec![
+            "python3".to_owned(),
+            "-c".to_owned(),
+            "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))".to_owned(),
+        ];
+        claude.extend(claude_argv(&cwd.join("broker.sock"))?);
+        claude.extend(["--session-id".to_owned(), claude_id.clone()]);
+        tabs.push(start(&format!("{prefix}-claude"), &cwd, &claude)?);
+        let mut codex = vec!["env".to_owned(), format!("CODEX_HOME={}", cwd.display())];
+        codex.extend(
+            [
+                "codex",
+                "--no-daemon",
+                "-c",
+                "check_for_update_on_startup=false",
+            ]
+            .map(str::to_owned),
+        );
+        tabs.push(start(&format!("{prefix}-codex"), &cwd, &codex)?);
+        codex.extend(["--disable", "hooks"].map(str::to_owned));
+        tabs.push(start(&format!("{prefix}-bare"), &cwd, &codex)?);
+        let [claude, codex, bare] = tabs.as_slice() else {
+            return Err("expected three Rex tabs".to_owned());
+        };
+        let reported = |agents: &[herdr_connect_rs::AgentSnapshot], tab: &Tab| {
+            agents.iter().any(|agent| agent.terminal_id == tab.terminal)
+        };
+        wait_for_rex_sessions(
+            |agents| {
+                reported(agents, codex)
+                    && reported(agents, bare)
+                    && agents.iter().any(|agent| {
+                        agent.terminal_id == claude.terminal && agent.session.is_some()
+                    })
+            },
+            "all agent tabs and the Claude resume record",
+        )?;
+        let records = rex(&[
+            "block",
+            "call",
+            "-s",
+            &claude.space,
+            "-b",
+            &claude.terminal,
+            "program_resume_records",
+        ])?;
+        if !records["records"].as_array().is_some_and(|records| {
+            records.iter().any(|record| {
+                record["untrusted_reason"] == "wrapped" && record["command"][2] == claude_id
+            })
+        }) {
+            return Err("Claude did not report the expected wrapped resume record".to_owned());
+        }
+        let prompt = "Reply with only READY. Do not call tools.";
+        Rex.send(&codex.terminal, prompt, false)?;
+        wait_for_rex_sessions(
+            |agents| {
+                agents
+                    .iter()
+                    .any(|agent| agent.terminal_id == codex.terminal && agent.session.is_some())
+            },
+            "the Codex SessionStart record",
+        )?;
+        let history = std::fs::read_to_string(cwd.join("history.jsonl"))
+            .map_err(|error| error.to_string())?;
+        let codex_id = history
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|entry| entry["text"] == prompt)
+            .ok_or("Codex did not save the submitted prompt")?;
+        let codex_id = codex_id["session_id"]
+            .as_str()
+            .ok_or("Codex history entry did not contain a session ID")?;
+        let (agents, layout) = Rex.topology()?;
+        for (tab, expected) in [
+            (claude, Some(claude_id.as_str())),
+            (codex, Some(codex_id)),
+            (bare, None),
+        ] {
+            if !layout.tabs.iter().any(|listed| listed.tab_id == tab.window) {
+                return Err("Rex did not list a live tab".to_owned());
+            }
+            let agent = agents
+                .iter()
+                .find(|agent| agent.terminal_id == tab.terminal)
+                .ok_or("Rex did not list a live agent tab")?;
+            if agent.session.as_ref().map(|session| session.value.as_str()) != expected {
+                return Err(format!("unexpected session ID for agent {:?}", agent.agent));
+            }
+        }
+        Ok::<(), String>(())
+    })();
+    let mut cleanup = Ok(());
+    for tab in &tabs {
+        let closed = Rex.close_space(&tab.space);
+        cleanup = cleanup.and(closed);
+    }
+    let removed = std::fs::remove_dir_all(&cwd).map_err(|error| error.to_string());
+    cleanup.and(removed)?;
+    assert!(
+        Rex.layout()?
+            .spaces
+            .iter()
+            .all(|space| !space.label.starts_with(&prefix)),
+        "named zero-leftover check: Rex session ID tabs"
+    );
+    result
+}
+
+fn codex_snapshot(
+    tab: &Tab,
+    ready: impl Fn(&AgentSnapshot) -> bool,
+) -> Result<AgentSnapshot, String> {
+    let mut snapshot = None;
+    wait_for_rex_sessions(
+        |agents| {
+            snapshot = agents
+                .iter()
+                .find(|agent| {
+                    agent.terminal_id == tab.terminal
+                        && agent.agent.as_deref() == Some(herdr_connect_rs::VENDOR_CODEX)
+                        && ready(agent)
+                })
+                .cloned();
+            snapshot.is_some()
+        },
+        "the expected Codex snapshot",
+    )?;
+    snapshot.ok_or_else(|| "the Codex snapshot disappeared".to_owned())
+}
+
+fn terminal_foreground(tab: &Tab) -> Result<Value, String> {
+    let process = rex(&[
+        "block",
+        "call",
+        "-s",
+        &tab.space,
+        "-b",
+        &tab.terminal,
+        "process",
+    ])?;
+    Ok(process["foreground"].clone())
+}
+
+fn send_tab_line(tab: &Tab, line: &str) -> Result<(), String> {
+    rex(&["send", "-s", &tab.space, "-b", &tab.terminal, "--", line])?;
+    Rex.keys(&tab.terminal, &["enter"])
+}
+
+fn record_codex_turn(
+    tab: &Tab,
+    reply: &str,
+    previous: Option<&str>,
+) -> Result<(AgentSnapshot, String), String> {
+    let prompt = format!("Reply with exactly {reply} and do not use tools.");
+    Rex.send(&tab.terminal, &prompt, false)?;
+    let snapshot = codex_snapshot(tab, |snapshot| {
+        snapshot.agent_status == herdr_connect_rs::STATUS_DONE
+            && snapshot
+                .session
+                .as_ref()
+                .is_some_and(|session| Some(session.value.as_str()) != previous)
+    })?;
+    Ok((snapshot, prompt))
+}
+
+fn verify_first_codex_turn(
+    snapshot: &AgentSnapshot,
+    prompt: &str,
+    reply: &str,
+    state: &mut BridgeState<Slack<Bridge>>,
+) -> Result<(), String> {
+    maybe_establish_terminal_prompt_baseline(snapshot, state, &Rex);
+    let (path, prompt_position, reply_position) = state
+        .terminal_prompt_positions
+        .get(snapshot.terminal_id.as_str())
+        .ok_or("missing prompt and reply positions")?;
+    let (prompts, _) = read_new_terminal_prompts(path, *prompt_position)?;
+    let (replies, _) = read_new_live_texts(path, *reply_position)?;
+    if !prompts.iter().any(|(text, _)| text == prompt)
+        || !replies.iter().any(|(text, _)| text.trim() == reply)
+    {
+        return Err(format!(
+            "the first Codex prompt and reply were not both eligible for mirroring: {reply}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_codex_replacement_turns(tab: &Tab) -> Result<(), String> {
+    let launch = "codex --no-daemon -c check_for_update_on_startup=false";
+    send_tab_line(tab, launch)?;
+    codex_snapshot(tab, |snapshot| {
+        snapshot.agent_status == herdr_connect_rs::STATUS_IDLE
+    })?;
+    let (initial, _) = record_codex_turn(tab, "INITIAL_REX_READY", None)?;
+    let old = initial
+        .session
+        .as_ref()
+        .ok_or("missing the initial Codex session")?;
+    let mut state = BridgeState::<Slack<Bridge>>::default();
+    maybe_establish_terminal_prompt_baseline(&initial, &mut state, &Rex);
+
+    let process = terminal_foreground(tab)?;
+    let pid = process["pid"]
+        .as_u64()
+        .filter(|_| process["name"] == "codex")
+        .ok_or("the disposable Codex process is not in the foreground")?;
+    if !Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .map_err(|error| error.to_string())?
+        .success()
+    {
+        return Err("failed to end the disposable Codex process".to_owned());
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while terminal_foreground(tab)?["name"] != "bash" {
+        if Instant::now() >= deadline {
+            return Err("the Rex shell did not return after Codex exited".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    send_tab_line(tab, launch)?;
+    let idle = codex_snapshot(tab, |snapshot| {
+        snapshot.agent_status == herdr_connect_rs::STATUS_IDLE
+    })?;
+    let status = rex(&[
+        "block",
+        "call",
+        "-s",
+        &tab.space,
+        "-b",
+        &tab.terminal,
+        "program_status",
+    ])?;
+    if idle.session.is_some()
+        || !status["records"].as_array().is_some_and(|records| {
+            records
+                .iter()
+                .any(|record| record["id"] == "herdr-connect.session" && record["msg"] == old.value)
+        })
+    {
+        return Err(
+            "the restarted tab must be sessionless while Rex retains the predecessor's record"
+                .to_owned(),
+        );
+    }
+    maybe_establish_terminal_prompt_baseline(&idle, &mut state, &Rex);
+    let (restarted, prompt) = record_codex_turn(tab, "RESTART_REX_READY", Some(&old.value))?;
+    verify_first_codex_turn(&restarted, &prompt, "RESTART_REX_READY", &mut state)?;
+
+    send_tab_line(tab, "/new")?;
+    codex_snapshot(tab, |snapshot| {
+        snapshot.agent_status == herdr_connect_rs::STATUS_IDLE
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Rex
+        .read_screen(&tab.terminal)?
+        .contains("RESTART_REX_READY")
+    {
+        if Instant::now() >= deadline {
+            return Err("Codex did not clear the previous thread after /new".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let previous = restarted
+        .session
+        .as_ref()
+        .ok_or("missing the restarted Codex session")?;
+    let (reset, prompt) = record_codex_turn(tab, "RESET_REX_READY", Some(&previous.value))?;
+    verify_first_codex_turn(&reset, &prompt, "RESET_REX_READY", &mut state)
+}
+
+#[test]
+#[serial]
+fn rex_codex_replacement_discards_the_predecessor_and_preserves_first_turns() -> Result<(), String>
+{
+    let root = std::env::temp_dir().join(format!(
+        "testrun-rex-replacement-{}",
+        generate_claude_session_id()?
+    ));
+    let codex_home = root.join(".codex-rex");
+    let mut fixture = CodexTestHome {
+        root,
+        codex_home,
+        socket: PathBuf::new(),
+        original_home: None,
+        home_changed: false,
+    };
+    std::fs::create_dir_all(&fixture.codex_home).map_err(|error| error.to_string())?;
+    codex_session_test_home(&fixture.root, &fixture.codex_home)?;
+    let label = "testrun-rex-codex-replacement";
+    let tab = start(
+        label,
+        &fixture.root,
+        &[
+            "env".to_owned(),
+            format!("CODEX_HOME={}", fixture.codex_home.display()),
+            "HISTFILE=/dev/null".to_owned(),
+            "bash".to_owned(),
+            "--noprofile".to_owned(),
+            "--norc".to_owned(),
+            "-i".to_owned(),
+        ],
+    )?;
+    fixture.point_home_at_root();
+    let result = check_codex_replacement_turns(&tab);
+    Rex.close_space(&tab.space)?;
+    if Rex
+        .layout()?
+        .spaces
+        .iter()
+        .any(|space| space.space_id == tab.space)
+    {
+        return Err(
+            "named zero-leftover check: the Codex replacement Rex session is still open".to_owned(),
+        );
+    }
+    result
 }
 
 #[test]

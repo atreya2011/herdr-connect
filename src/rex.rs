@@ -1,8 +1,6 @@
-use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
-use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{LazyLock, Mutex, mpsc};
+use std::sync::{Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -13,7 +11,7 @@ use tokio::process::{Child, ChildStdout};
 
 use crate::herdr::{
     AgentSession, AgentSnapshot, HerdrSpace, HerdrTab, Layout, STATUS_BLOCKED, STATUS_DONE,
-    STATUS_IDLE, STATUS_WORKING, Sent, codex_session_in,
+    STATUS_IDLE, STATUS_WORKING, Sent,
 };
 
 pub const ENV_REX_BLOCK: &str = "REX_BLOCK";
@@ -30,7 +28,8 @@ const NAME_TIMEOUT: Duration = Duration::from_secs(10);
 const PASTE_START: &str = "\x1b[200~";
 const PASTE_END: &str = "\x1b[201~";
 const CAPTURE_CHUNK_BYTES: usize = 960 * 1024;
-const DOORBELL_BLOCK_EVENTS: [&str; 3] = [
+const DOORBELL_BLOCK_EVENTS: [&str; 4] = [
+    "program_resume_changed",
     "program_status_changed",
     "program_status_removed",
     "process_changed",
@@ -40,7 +39,6 @@ const DOORBELL_BLOCK_EVENTS: [&str; 3] = [
 pub struct Rex;
 
 static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
-static SESSION_ERRORS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
 
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(REX);
@@ -200,6 +198,8 @@ struct StatusRecord {
     #[serde(default)]
     app: Option<String>,
     updated_at: Option<String>,
+    msg: Option<String>,
+    title: Option<String>,
 }
 
 impl StatusRecord {
@@ -218,13 +218,6 @@ impl StatusRecord {
     fn has_progressed(&self, revision: u64) -> Result<bool, String> {
         Ok(self.state == STATUS_WORKING || self.revision()? > revision)
     }
-}
-
-#[derive(Deserialize)]
-struct Foreground {
-    pid: u32,
-    #[serde(default)]
-    cwd: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -264,7 +257,8 @@ struct Terminal {
     #[serde(rename = "block_id")]
     block: String,
     status: Option<StatusRecord>,
-    foreground: Option<Foreground>,
+    cwd: Option<String>,
+    agent_session: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -339,98 +333,25 @@ fn view() -> Result<(Layout, Vec<Terminal>), String> {
     Ok((layout, terminals))
 }
 
-fn claude_config_dir(pid: u32) -> Result<Option<PathBuf>, String> {
-    let path = Path::new("/proc").join(pid.to_string()).join("environ");
-    let environ = match std::fs::read(&path) {
-        Ok(environ) => environ,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("read {}: {error}", path.display())),
-    };
-    if let Some(dir) = environ
-        .split(|byte| *byte == 0)
-        .find_map(|entry| entry.strip_prefix(b"CLAUDE_CONFIG_DIR="))
-    {
-        return Ok(Some(PathBuf::from(
-            String::from_utf8_lossy(dir).into_owned(),
-        )));
-    }
-    std::env::var_os(crate::ENV_HOME)
-        .map(|home| Some(Path::new(&home).join(".claude")))
-        .ok_or_else(|| "HOME is not configured".to_owned())
-}
-
-fn claude_session(pid: u32) -> Result<Option<String>, String> {
-    let Some(dir) = claude_config_dir(pid)? else {
-        return Ok(None);
-    };
-    let path = dir.join("sessions").join(format!("{pid}.json"));
-    let text = match std::fs::read(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("read {}: {error}", path.display())),
-    };
-    serde_json::from_slice::<Value>(&text)
-        .map_err(|error| format!("{} is malformed: {error}", path.display()))?
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .map(|id| Some(id.to_owned()))
-        .ok_or_else(|| format!("{} has no sessionId", path.display()))
-}
-
-fn agent_session(vendor: &str, pid: u32) -> Result<Option<String>, String> {
-    if vendor == crate::VENDOR_CLAUDE {
-        claude_session(pid)
-    } else {
-        codex_session_in(&Path::new("/proc").join(pid.to_string()).join("fd"))
-    }
-}
-
-fn report_session_error(block: &str, error: Option<String>) -> Result<(), String> {
-    let previous = {
-        let mut reported = SESSION_ERRORS.lock().map_err(|error| error.to_string())?;
-        match error.clone() {
-            Some(error) => reported.insert(block.to_owned(), error),
-            None => reported.remove(block),
-        }
-    };
-    if let Some(error) = error.filter(|error| previous.as_ref() != Some(error)) {
-        crate::bridge_eprintln!("rex terminal {block} is not mirrored: {error}");
-    }
-    Ok(())
-}
-
-fn agent(terminal: Terminal) -> Result<Option<AgentSnapshot>, String> {
-    let Some(record) = terminal.status else {
-        return Ok(None);
-    };
+fn agent(terminal: Terminal) -> Option<AgentSnapshot> {
+    let record = terminal.status?;
     let vendor = match record.app.as_deref() {
         Some(APP_CLAUDE) => crate::VENDOR_CLAUDE,
         Some(APP_CODEX) => crate::VENDOR_CODEX,
-        _ => return Ok(None),
+        _ => return None,
     };
-    let (session, cwd) = match terminal.foreground {
-        Some(foreground) => {
-            let (session, error) = match agent_session(vendor, foreground.pid) {
-                Ok(session) => (session, None),
-                Err(error) => (None, Some(error)),
-            };
-            report_session_error(&terminal.block, error)?;
-            (session, foreground.cwd)
-        }
-        None => (None, None),
-    };
-    Ok(Some(AgentSnapshot {
+    Some(AgentSnapshot {
         agent: Some(vendor.to_owned()),
         terminal_id: terminal.block.into(),
         agent_status: record.state,
         tab_id: terminal.window.into(),
         space_id: terminal.session.into(),
-        cwd,
-        session: session.map(|value| AgentSession {
+        cwd: terminal.cwd,
+        session: terminal.agent_session.map(|value| AgentSession {
             agent: vendor.to_owned(),
             value,
         }),
-    }))
+    })
 }
 
 fn wait_for_state(
@@ -545,9 +466,26 @@ impl crate::Host for Rex {
         let (layout, terminals) = view()?;
         let mut agents = Vec::new();
         for terminal in terminals {
-            agents.extend(agent(terminal)?);
+            agents.extend(agent(terminal));
         }
         Ok((agents, layout))
+    }
+
+    fn reported_session_started_fresh(&self, snapshot: &AgentSnapshot) -> Result<bool, String> {
+        let Some(session) = snapshot.session.as_ref() else {
+            return Ok(false);
+        };
+        let status: ProgramStatus = block_call(
+            snapshot.space_id.as_str(),
+            snapshot.terminal_id.as_str(),
+            "program_status",
+            &json!({}),
+        )?;
+        Ok(status.records.iter().any(|record| {
+            record.id == crate::SESSION_LABEL
+                && record.msg.as_deref() == Some(session.value.as_str())
+                && matches!(record.title.as_deref(), Some("startup" | "clear"))
+        }))
     }
 
     fn read_screen(&self, terminal: &str) -> Result<String, String> {
@@ -704,10 +642,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{
-        APP_CLAUDE, APP_CODEX, Foreground, SESSION_ERRORS, STOP_WAIT, StatusRecord, Terminal,
-        agent, rings_doorbell, run,
-    };
+    use super::{STOP_WAIT, StatusRecord, rings_doorbell, run};
     use crate::Host;
 
     fn session_event(event: &serde_json::Value) -> serde_json::Value {
@@ -758,6 +693,7 @@ mod tests {
                 ),
                 true,
             ),
+            (block_event("program_resume_changed"), true),
             (block_event("program_status_changed"), true),
             (block_event("program_status_removed"), true),
             (block_event("process_changed"), true),
@@ -802,52 +738,6 @@ mod tests {
                 serde_json::from_value(json!({"state": state, "updated_at": updated_at})).unwrap();
             assert_eq!(current.has_progressed(revision).unwrap(), progressed);
         }
-    }
-
-    fn sample_terminal(block: &str, app: &str, pid: u32) -> Terminal {
-        Terminal {
-            session: "session:00000000-0000-4000-8000-000000000001".into(),
-            window: "window:00000000-0000-4000-8000-000000000001".into(),
-            block: block.into(),
-            status: Some(StatusRecord {
-                id: String::new(),
-                state: "idle".into(),
-                app: Some(app.into()),
-                updated_at: None,
-            }),
-            foreground: Some(Foreground {
-                pid,
-                cwd: Some("/tmp".into()),
-            }),
-        }
-    }
-
-    #[test]
-    fn unreadable_codex_session_is_logged_once_and_other_agents_still_list() {
-        let hidden = "block:00000000-0000-4000-8000-0000000000c0";
-        let other = "block:00000000-0000-4000-8000-0000000000c1";
-        let first = agent(sample_terminal(hidden, APP_CODEX, 1))
-            .expect("unreadable Codex stays listed")
-            .expect("Codex with a foreground process is an agent");
-        assert_eq!(first.session, None);
-        assert_eq!(first.terminal_id, hidden);
-        let again = agent(sample_terminal(hidden, APP_CODEX, 1))
-            .expect("the same unreadability is still listed")
-            .expect("Codex with a foreground process is an agent");
-        assert_eq!(again.session, None);
-        let listed = agent(sample_terminal(other, APP_CLAUDE, std::process::id()))
-            .expect("a readable sibling stays listed")
-            .expect("Claude with a foreground process is an agent");
-        assert_eq!(listed.terminal_id, other);
-        let (hidden_error, has_other) = {
-            let reported = SESSION_ERRORS.lock().expect("session error map");
-            (reported.get(hidden).cloned(), reported.contains_key(other))
-        };
-        assert_eq!(
-            hidden_error.as_deref(),
-            Some("read /proc/1/fd: Permission denied (os error 13)"),
-        );
-        assert!(!has_other);
     }
 
     #[test]

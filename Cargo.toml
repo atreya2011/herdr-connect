@@ -22,10 +22,12 @@ missing-errors-doc = { level = "allow", priority = 1 }
 multiple-crate-versions = { level = "allow", priority = 1 }
 
 [dependencies]
+base64 = "0.22.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 ctor = "0.4.0"
+libc = "0.2.189"
 tokio = { version = "1.53.1", features = ["macros", "net", "rt-multi-thread", "signal", "time", "io-util", "io-std", "sync", "process"] }
 twilight-http = "0.17.1"
 twilight-model = "0.17.1"

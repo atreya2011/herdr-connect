@@ -55,7 +55,7 @@ The non-interactive Discord card or Slack message posted when an agent goes bloc
 _Avoid_: Transition card, end card, notification, log dump
 
 **Reported session**:
-The vendor session identity of an agent terminal. For Claude, it is the `sessionId` in `~/.claude/sessions/<pid>.json` that Claude writes for the terminal's foreground process. Live hc tests still use the `herdr-connect.session` terminal label. For Codex, it is the `session_meta` id of the rollout file that the terminal's foreground Codex process holds open; Codex creates that file when the first prompt is submitted.
+The vendor session identity of an agent terminal, read from Rex. For Claude, it is the ID after `--resume` in a `program_resume_records` entry, including wrapped entries. For Codex, it is the `msg` of the foreground process’s `herdr-connect.session` status record. The SessionStart hook reports the new ID on the first turn, including after `/new` within the same process. An agent terminal without a valid Rex record has no session. Live hc tests still use the `herdr-connect.session` label for Claude and the open rollout for Codex.
 _Avoid_: Terminal session, inferred session
 
 **Owner prompt**:
