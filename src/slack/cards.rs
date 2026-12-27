@@ -53,7 +53,7 @@ impl<H: crate::Host> Slack<H> {
         let title = format!("<@{}> {vendor:?} permission: {}", self.owner, escape(tool));
         let blocks = json!([
             {"type":"section","text":{"type":"mrkdwn","text":title}},
-            {"type":"section","text":{"type":"plain_text","text":command.chars().take(3000).collect::<String>()}},
+            {"type":"section","text":{"type":"plain_text","text":crate::delivery::truncate_with_ellipsis(command, 3000)}},
             {"type":"actions","elements":[
                 {"type":"button","action_id":format!("herdr:allow:{token}"),"text":{"type":"plain_text","text":"Allow"},"style":"primary"},
                 {"type":"button","action_id":format!("herdr:deny:{token}"),"text":{"type":"plain_text","text":"Deny"},"style":"danger"}
