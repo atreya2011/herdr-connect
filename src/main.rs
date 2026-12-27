@@ -663,24 +663,7 @@ fn resolve_session_path(
     session: &AgentSession,
 ) -> Result<PathBuf, SessionPathError> {
     match session.agent.as_str() {
-        VENDOR_CLAUDE => {
-            let cwd = snapshot
-                .cwd
-                .as_deref()
-                .filter(|cwd| !cwd.trim().is_empty())
-                .ok_or_else(|| {
-                    SessionPathError::Permanent(
-                        "claude session has no cwd for log resolution".to_owned(),
-                    )
-                })?;
-            let log = claude_log_under_root(cwd, session);
-            let candidates = claude_config_roots(search_root)?
-                .into_iter()
-                .map(|root| root.join(&log))
-                .filter(|path| path.is_file())
-                .collect::<Vec<_>>();
-            unique_existing_path(&candidates, "claude session log")
-        }
+        VENDOR_CLAUDE => resolve_claude_session_path(search_root, snapshot, session),
         VENDOR_CODEX => {
             let roots = read_directories(search_root, "Codex home directory")?
                 .into_iter()
@@ -701,7 +684,7 @@ fn resolve_session_path(
                 collect_matching_paths(
                     &root.join("sessions"),
                     &session.value,
-                    |path| {
+                    &|path| {
                         path.file_name()
                             .and_then(|name| name.to_str())
                             .is_some_and(|name| {
@@ -738,6 +721,52 @@ fn resolve_session_path(
         agent => Err(SessionPathError::Permanent(format!(
             "unsupported vendor session agent: {agent}"
         ))),
+    }
+}
+
+fn resolve_claude_session_path(
+    search_root: &Path,
+    snapshot: &AgentSnapshot,
+    session: &AgentSession,
+) -> Result<PathBuf, SessionPathError> {
+    let filename = format!("{}.jsonl", session.value);
+    let roots = claude_config_roots(search_root)?;
+    let mut candidates = Vec::new();
+    for root in &roots {
+        collect_matching_paths(
+            &root.join("projects"),
+            &session.value,
+            &|path| path.file_name().and_then(|name| name.to_str()) == Some(filename.as_str()),
+            &mut candidates,
+        )?;
+    }
+    let unique = dedupe_hard_links(&candidates)?;
+    match unique.as_slice() {
+        [path] => Ok(path.clone()),
+        [] => Err(SessionPathError::NotFoundYet(
+            "claude session log was not found".to_owned(),
+        )),
+        many => {
+            let cwd_hits = snapshot
+                .cwd
+                .as_deref()
+                .filter(|cwd| !cwd.trim().is_empty())
+                .map(|cwd| {
+                    let relative = claude_log_under_root(cwd, session);
+                    many.iter()
+                        .filter(|path| path.ends_with(&relative))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if cwd_hits.is_empty() {
+                Err(SessionPathError::Permanent(
+                    "multiple claude session logs were found".to_owned(),
+                ))
+            } else {
+                unique_existing_path(&cwd_hits, "claude session log")
+            }
+        }
     }
 }
 
@@ -805,7 +834,7 @@ fn unique_existing_path(
 fn collect_matching_paths(
     directory: &Path,
     session_id: &str,
-    matches: fn(&Path) -> bool,
+    matches: &impl Fn(&Path) -> bool,
     candidates: &mut Vec<PathBuf>,
 ) -> Result<(), SessionPathError> {
     for entry in read_entries(directory, "session search directory")? {
@@ -2934,6 +2963,28 @@ mod tests {
             assert_eq!(result, Ok(expected_path), "{}", case.name);
             fs::remove_dir_all(&root).expect("remove synthetic HOME directory");
         }
+    }
+
+    #[test]
+    fn claude_session_log_is_found_by_session_id_when_the_tab_cwd_changed() {
+        let root = std::env::temp_dir().join(format!(
+            "herdr-connect-rs-claude-cwd-changed-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock is after unix epoch")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).expect("create synthetic HOME directory");
+        let session_id = "granola-notes-session";
+        let original = claude_project_dir(&root, ".claude", "/home/user/Projects/wikis");
+        fs::create_dir_all(&original).expect("create original Claude project directory");
+        let expected_path = original.join(format!("{session_id}.jsonl"));
+        fs::write(&expected_path, "").expect("create Claude session file");
+        let (snapshot, session) = claude_session_snapshot("/home/user", session_id);
+        let result = resolve_session_path(&root, &snapshot, &session);
+        fs::remove_dir_all(&root).expect("remove synthetic HOME directory");
+        assert_eq!(result, Ok(expected_path));
     }
 
     #[test]
