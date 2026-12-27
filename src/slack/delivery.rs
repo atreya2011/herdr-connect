@@ -78,7 +78,7 @@ fn escape_markdown(text: &str) -> String {
     escaped
 }
 
-fn markdown(text: &str) -> SlackMessageContent {
+pub(super) fn markdown(text: &str) -> SlackMessageContent {
     SlackMessageContent::new()
         .with_text(escape(text))
         .with_blocks(vec![SlackMarkdownBlock::new(escape_markdown(text)).into()])
@@ -136,12 +136,23 @@ impl<H: crate::Host> Slack<H> {
             .await
     }
 
-    pub(super) async fn send_markdown(
+    pub(super) async fn send_ephemeral(
         &self,
-        route: &SlackRoute,
+        channel: &SlackChannelId,
+        user: &SlackUserId,
         text: &str,
-    ) -> Result<SlackTs, ChatError> {
-        self.send_content(route, markdown(text)).await
+    ) -> Result<(), ChatError> {
+        self.state
+            .client
+            .open_session(&self.state.token)
+            .chat_post_ephemeral(&SlackApiChatPostEphemeralRequest::new(
+                channel.clone(),
+                user.clone(),
+                SlackMessageContent::new().with_text(escape(text)),
+            ))
+            .await
+            .map(drop)
+            .map_err(error)
     }
 
     pub(super) async fn send_content(
@@ -290,16 +301,7 @@ impl<H: crate::Host> Slack<H> {
             }
             drop(tasks);
             if let Some(previous) = previous
-                && let Err(failure) = self
-                    .state
-                    .client
-                    .open_session(&self.state.token)
-                    .assistant_threads_set_status(&SlackApiAssistantThreadsSetStatusRequest::new(
-                        route.channel.clone(),
-                        String::new(),
-                        previous,
-                    ))
-                    .await
+                && let Err(failure) = self.state.clear_status(route, previous).await
             {
                 crate::bridge_eprintln!("Slack previous-message status clear error: {failure}");
             }
@@ -347,6 +349,10 @@ impl SlackState {
             .await
             .map_err(error);
         }
+        self.clear_status(route, thread).await
+    }
+
+    async fn clear_status(&self, route: &SlackRoute, thread: SlackTs) -> Result<(), ChatError> {
         self.client
             .open_session(&self.token)
             .assistant_threads_set_status(&SlackApiAssistantThreadsSetStatusRequest::new(
@@ -355,8 +361,8 @@ impl SlackState {
                 thread,
             ))
             .await
-            .map_err(error)?;
-        Ok(())
+            .map(drop)
+            .map_err(error)
     }
 
     pub async fn track_working(&self, route: &SlackRoute, working: bool) -> Result<(), ChatError> {

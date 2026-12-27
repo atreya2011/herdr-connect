@@ -208,7 +208,9 @@ impl<H: crate::Host> Chat for Slack<H> {
         text: &str,
         _nonce: &str,
     ) -> Result<(), ChatError> {
-        self.send_markdown(route, text).await.map(drop)
+        self.send_content(route, super::delivery::markdown(text))
+            .await
+            .map(drop)
     }
     async fn post_transition_card(
         &self,
@@ -377,17 +379,7 @@ impl<H: crate::Host> Chat for Slack<H> {
         {
             return Ok(());
         }
-        self.state
-            .client
-            .open_session(&self.state.token)
-            .chat_post_ephemeral(&SlackApiChatPostEphemeralRequest::new(
-                channel.id.clone(),
-                user.id.clone(),
-                SlackMessageContent::new().with_text(escape(text)),
-            ))
-            .await
-            .map_err(error)?;
-        Ok(())
+        self.send_ephemeral(&channel.id, &user.id, text).await
     }
     async fn typing(&self, route: &SlackRoute) -> Result<(), ChatError> {
         self.track_working(route, true).await
@@ -408,17 +400,7 @@ impl<H: crate::Host> Chat for Slack<H> {
             return Ok(());
         }
         if text.starts_with("accepted:") {
-            self.state
-                .client
-                .open_session(&self.state.token)
-                .chat_post_ephemeral(&SlackApiChatPostEphemeralRequest::new(
-                    route.channel.clone(),
-                    self.owner.clone(),
-                    SlackMessageContent::new().with_text(escape(text)),
-                ))
-                .await
-                .map_err(error)?;
-            Ok(())
+            self.send_ephemeral(&route.channel, &self.owner, text).await
         } else {
             self.send(route, text).await.map(drop)
         }

@@ -2319,8 +2319,9 @@ async fn run_bridge() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run_slack_bridge() -> Result<(), Box<dyn std::error::Error>> {
+    let setting = |name| std::env::var(name).map_err(|error| ChatError::from(error.to_string()));
     let chat = Arc::new(
-        Slack::from_env()
+        Slack::new(setting("SLACK_BOT_TOKEN")?, setting("SLACK_OWNER_ID")?)
             .await?
             .with_ignore_test_runs(true)
             .with_scope(ChatScope::Service)

@@ -303,13 +303,6 @@ impl Slack {
             started,
         })
     }
-    pub async fn from_env() -> Result<Self, ChatError> {
-        Self::new(
-            std::env::var("SLACK_BOT_TOKEN").map_err(error)?,
-            std::env::var("SLACK_OWNER_ID").map_err(error)?,
-        )
-        .await
-    }
 }
 
 impl<H: Host> Slack<H> {
