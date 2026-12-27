@@ -14,7 +14,6 @@ use serial_test::serial;
 use slack_morphism::prelude::*;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use super::hc_bridge::start_space;
 use super::{activity_binary_path, claude_testrun_dir};
 use crate::{
     BridgeState, ChatConnection, doorbell_snapshot, handle_activity_event, handle_live_event,
@@ -24,12 +23,6 @@ use crate::{
 const STEP: Duration = Duration::from_secs(180);
 const ALLOWED: &str = "Bash(python3 -c *)";
 const PERMISSION_FILE: &str = "testrun-rex-permission";
-
-#[derive(Clone, Copy, Debug)]
-enum Kind {
-    Hc,
-    Rex,
-}
 
 struct Tab {
     space: String,
@@ -80,45 +73,33 @@ fn claude_argv(socket: &Path) -> Result<Vec<String>, String> {
     ])
 }
 
-fn start(kind: Kind, label: &str, cwd: &Path, argv: &[String]) -> Result<Tab, String> {
-    match kind {
-        Kind::Hc => {
-            let fixture = start_space(label, label, cwd, &json!(argv))?;
-            Ok(Tab {
-                space: fixture.space,
-                window: fixture.tab,
-                terminal: fixture.terminal,
-            })
-        }
-        Kind::Rex => {
-            let cwd = cwd.display().to_string();
-            let mut words = vec![
-                "--autostart=false",
-                "new",
-                label,
-                "-c",
-                &cwd,
-                "--window",
-                label,
-                "--json",
-                "--",
-            ];
-            words.extend(argv.iter().map(String::as_str));
-            let created = rex(&words)?;
-            let text = |pointer: &str| {
-                created
-                    .pointer(pointer)
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .ok_or_else(|| format!("rex new returned no {pointer}: {created}"))
-            };
-            Ok(Tab {
-                space: text("/session_id")?,
-                window: text("/initial_windows/0/window_id")?,
-                terminal: text("/initial_windows/0/block_ids/0")?,
-            })
-        }
-    }
+fn start(label: &str, cwd: &Path, argv: &[String]) -> Result<Tab, String> {
+    let cwd = cwd.display().to_string();
+    let mut words = vec![
+        "--autostart=false",
+        "new",
+        label,
+        "-c",
+        &cwd,
+        "--window",
+        label,
+        "--json",
+        "--",
+    ];
+    words.extend(argv.iter().map(String::as_str));
+    let created = rex(&words)?;
+    let text = |pointer: &str| {
+        created
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("rex new returned no {pointer}: {created}"))
+    };
+    Ok(Tab {
+        space: text("/session_id")?,
+        window: text("/initial_windows/0/window_id")?,
+        terminal: text("/initial_windows/0/block_ids/0")?,
+    })
 }
 
 struct Driver {
@@ -592,19 +573,11 @@ async fn close(live: &mut Driver, channel: &SlackChannelId, tab: &Tab) -> Result
     .await
 }
 
-async fn exercise(
-    kind: Kind,
-    chat: &Arc<Slack<Bridge>>,
-    label: &str,
-    cwd: &Path,
-) -> Result<Tab, String> {
+async fn exercise(chat: &Arc<Slack<Bridge>>, label: &str, cwd: &Path) -> Result<Tab, String> {
     let socket = std::env::temp_dir().join(format!("{label}-{}.sock", std::process::id()));
     let mut live = Driver::start(chat, &socket).await?;
-    let tab = start(kind, label, cwd, &claude_argv(&socket)?)?;
-    println!(
-        "observed: {kind:?} tab {} terminal {}",
-        tab.window, tab.terminal
-    );
+    let tab = start(label, cwd, &claude_argv(&socket)?)?;
+    println!("observed: Rex tab {} terminal {}", tab.window, tab.terminal);
     let result = async {
         let channel = mirror_and_prompt(&mut live, &tab, label).await?;
         terminal_prompt(&mut live, &channel, &tab).await?;
@@ -617,37 +590,25 @@ async fn exercise(
     }
     .await;
     let _ = std::fs::remove_file(&socket);
-    let closed = remove(kind, &tab).await;
+    let closed = remove(&tab).await;
     result.and(closed).map(|()| tab)
 }
 
-async fn remove(kind: Kind, tab: &Tab) -> Result<(), String> {
-    match kind {
-        Kind::Hc => {
-            super::hc_bridge::close_fixture(&super::hc_bridge::Fixture {
-                space: tab.space.clone(),
-                tab: tab.window.clone(),
-                terminal: tab.terminal.clone(),
-            })
-            .await
+async fn remove(tab: &Tab) -> Result<(), String> {
+    let session = tab.space.clone();
+    tokio::task::spawn_blocking(move || {
+        if bridge()
+            .layout()?
+            .spaces
+            .iter()
+            .any(|space| space.space_id == session.as_str())
+        {
+            bridge().close_space(&session)?;
         }
-        Kind::Rex => {
-            let session = tab.space.clone();
-            tokio::task::spawn_blocking(move || {
-                if bridge()
-                    .layout()?
-                    .spaces
-                    .iter()
-                    .any(|space| space.space_id == session.as_str())
-                {
-                    bridge().close_space(&session)?;
-                }
-                Ok::<_, String>(())
-            })
-            .await
-            .map_err(|error| error.to_string())?
-        }
-    }
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 async fn live_chat() -> Result<Arc<Slack<Bridge>>, String> {
@@ -697,12 +658,12 @@ async fn archive_left(chat: &Slack<Bridge>, label: &str) -> Result<usize, String
     Ok(left(chat.channels().await.map_err(String::from)?).len())
 }
 
-async fn run(kind: Kind, label: &str) -> Result<(), String> {
+async fn run(label: &str) -> Result<(), String> {
     let home = std::env::var("HOME").map_err(|_| "HOME is unset".to_owned())?;
     let cwd: PathBuf = claude_testrun_dir(Path::new(&home));
     std::fs::create_dir_all(&cwd).map_err(|error| error.to_string())?;
     let chat = live_chat().await?;
-    let result = Box::pin(exercise(kind, &chat, label, &cwd)).await.map(drop);
+    let result = Box::pin(exercise(&chat, label, &cwd)).await.map(drop);
     let _ = std::fs::remove_file(cwd.join(PERMISSION_FILE));
     let channels_left = archive_left(&chat, label).await;
     let prefix = label.to_owned();
@@ -733,13 +694,7 @@ async fn run(kind: Kind, label: &str) -> Result<(), String> {
 #[serial]
 async fn rex_tab_mirrors_prompts_cards_stops_renames_and_closes_through_slack() -> Result<(), String>
 {
-    Box::pin(run(Kind::Rex, "testrun-rex-live")).await
-}
-
-#[tokio::test]
-#[serial]
-async fn hc_tab_behaves_the_same_through_the_router() -> Result<(), String> {
-    Box::pin(run(Kind::Hc, "testrun-hc-live")).await
+    Box::pin(run("testrun-rex-live")).await
 }
 
 #[test]
@@ -748,7 +703,6 @@ fn rex_worker_matches_capture_with_scrollback_and_recovers_after_close() -> Resu
     let label = "testrun-rex-worker-read";
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let tab = start(
-        Kind::Rex,
         label,
         &cwd,
         &[

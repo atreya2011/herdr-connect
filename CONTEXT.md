@@ -17,7 +17,7 @@ The hc doc named `herdr-app` in which the herdr-app window records its spaces an
 _Avoid_: Workspace list, tab list
 
 **Agent terminal**:
-A live hc terminal whose app is Claude Code or Codex and whose `herdr.tab` label names a tab in the layout doc. The bridge keys it by its hc terminal id, which hooks read from `HC_TERMINAL_ID`.
+A live Rex block whose app is Claude Code or Codex, in a Rex window that is a tab of a Rex session that is a space. The bridge keys it by its Rex block id, which hooks read from `REX_BLOCK`. Live hc tests still use an hc terminal keyed by `HC_TERMINAL_ID`.
 _Avoid_: Pane, agent pane
 
 **Workspace channel**:

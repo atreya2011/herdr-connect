@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use herdr_connect_rs::{
-    Decision, ENV_HC_TERMINAL_ID, HookSession, TerminalId, cursor_argv_forces_allow,
+    Decision, ENV_REX_BLOCK, HookSession, TerminalId, cursor_argv_forces_allow,
     encode_cursor_decision, is_cursor_agent_argv,
 };
 
@@ -123,15 +123,15 @@ fn invoke_cursor_hook(payload: &str, socket: &Path, session: HookSession) -> std
         .args(["hook", "--vendor", "cursor", "--socket"])
         .arg(socket)
         .env_remove("HERDR_CLAUDE_BROKER_SOCKET")
-        .env_remove(ENV_HC_TERMINAL_ID)
-        .env_remove("REX_BLOCK")
+        .env_remove("HC_TERMINAL_ID")
+        .env_remove(ENV_REX_BLOCK)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     match session {
         HookSession::OutsideTerminal => {}
         HookSession::InsideTerminal(terminal) => {
-            command.env(ENV_HC_TERMINAL_ID, terminal.as_str());
+            command.env(ENV_REX_BLOCK, terminal.as_str());
         }
     }
     let mut child = command.spawn().expect("spawn hook subcommand");
@@ -145,7 +145,9 @@ fn invoke_cursor_hook(payload: &str, socket: &Path, session: HookSession) -> std
 }
 
 fn inside_terminal() -> HookSession {
-    HookSession::InsideTerminal(TerminalId::from("t1"))
+    HookSession::InsideTerminal(TerminalId::from(
+        "block:01a23056-79c7-7bad-bfff-5d4e027ee397",
+    ))
 }
 
 fn cursor_permission(output: &std::process::Output) -> Value {
@@ -154,7 +156,7 @@ fn cursor_permission(output: &std::process::Output) -> Value {
 }
 
 #[test]
-fn hook_outside_an_hc_terminal_allows() {
+fn hook_outside_a_rex_terminal_allows() {
     let output = invoke_cursor_hook(
         CURSOR_SHELL_HOOK,
         &socket_path("outside-terminal"),
@@ -165,7 +167,7 @@ fn hook_outside_an_hc_terminal_allows() {
 }
 
 #[test]
-fn hook_inside_an_hc_terminal_fails_closed_when_the_broker_errors() {
+fn hook_inside_a_rex_terminal_fails_closed_when_the_broker_errors() {
     let output = invoke_cursor_hook(
         CURSOR_SHELL_HOOK,
         &socket_path("inside-terminal-error"),
@@ -180,7 +182,7 @@ fn hook_inside_an_hc_terminal_fails_closed_when_the_broker_errors() {
 }
 
 #[test]
-fn hook_inside_an_hc_terminal_sends_its_terminal_id_and_returns_the_broker_decision() {
+fn hook_inside_a_rex_terminal_sends_its_terminal_id_and_returns_the_broker_decision() {
     let path = socket_path("inside-terminal-decision");
     let listener = UnixListener::bind(&path).expect("bind broker listener");
     let hook = thread::spawn({
@@ -213,7 +215,10 @@ fn hook_inside_an_hc_terminal_sends_its_terminal_id_and_returns_the_broker_decis
     let output = hook.join().expect("inside-terminal hook thread completes");
     let _ = std::fs::remove_file(&path);
 
-    assert_eq!(request["terminal_id"], "t1");
+    assert_eq!(
+        request["terminal_id"],
+        "block:01a23056-79c7-7bad-bfff-5d4e027ee397"
+    );
     let value = cursor_permission(&output);
     assert_eq!(value["permission"], "deny");
     assert_eq!(value["agent_message"], "broker decided deny");

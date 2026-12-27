@@ -850,18 +850,18 @@ mod tests {
     #[test]
     fn owner_channel_names_become_tab_labels_and_bridge_names_are_ignored() {
         let workspace = HerdrSpace {
-            space_id: "sp0f1e2d3c4b5a69788796a5b4c3d2e1f0".into(),
+            space_id: "session:01a1ebb4-c033-7e61-a233-14643f54fa8f".into(),
             label: "testrun-slack-1794106534313".to_owned(),
         };
         let tab = HerdrTab {
-            tab_id: "tb00112233445566778899aabbccddeeff".into(),
-            space_id: "sp0f1e2d3c4b5a69788796a5b4c3d2e1f0".into(),
+            tab_id: "window:01a1ebb4-c046-790f-8ae8-474b07fbebfd".into(),
+            space_id: "session:01a1ebb4-c033-7e61-a233-14643f54fa8f".into(),
             label: "testrun-build".to_owned(),
         };
         let cases = [
             (
                 "a name that keeps the bridge prefix and suffix",
-                "testrun-slack-1794106534313-sp0f1e2d3c-testrun-deploy-tb00112233",
+                "testrun-slack-1794106534313-643f54fa8f-testrun-deploy-4b07fbebfd",
                 Some("testrun-deploy"),
             ),
             (
@@ -871,7 +871,7 @@ mod tests {
             ),
             (
                 "the name the bridge sets",
-                "testrun-slack-1794106534313-sp0f1e2d3c-testrun-build-tb00112233",
+                "testrun-slack-1794106534313-643f54fa8f-testrun-build-4b07fbebfd",
                 None,
             ),
         ];

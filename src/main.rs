@@ -17,14 +17,14 @@ use herdr_connect_rs::{
 };
 use herdr_connect_rs::{
     AgentLogCapture, AgentSession, AgentSnapshot, Bridge, CarryOver, Chat, ChatError, ChatScope,
-    Discord, ENV_DISCORD_GUILD_ID, ENV_DISCORD_OWNER_ID, ENV_DISCORD_TOKEN, ENV_HOME, Follower, Hc,
-    HerdrSpace, HerdrTab, Host, Layout, LogPositions, OwnerIdentity, Question, SESSION_LABEL,
-    STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Slack, SpaceId, TEST_RUN_PREFIX,
-    TabId, TabNamingState, TerminalId, TopologyCache, TopologyClosure, TopologyRoute, Transition,
+    Discord, ENV_DISCORD_GUILD_ID, ENV_DISCORD_OWNER_ID, ENV_DISCORD_TOKEN, ENV_HOME, Follower,
+    HerdrSpace, HerdrTab, Host, Layout, LogPositions, OwnerIdentity, Question, STATUS_BLOCKED,
+    STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Slack, SpaceId, TEST_RUN_PREFIX, TabId,
+    TabNamingState, TerminalId, TopologyCache, TopologyClosure, TopologyRoute, Transition,
     TransitionMessage, bridge, create_transition_messages, dialog_shows_question, drive_gateway,
     fetch_startup_owner_identity, forget_departed_owner_prompt_suppressions,
-    format_detection_question, hook_timeout, is_postable_transition, label_terminal,
-    live_message_nonce, load_discord_config, name_unlabeled_tabs, read_claude_incremental,
+    format_detection_question, hook_timeout, is_postable_transition, live_message_nonce,
+    load_discord_config, name_unlabeled_tabs, read_claude_incremental,
     read_claude_prompts_incremental, read_codex_incremental, read_codex_prompts_incremental,
     read_cursor_incremental, read_cursor_prompts_incremental, read_log_end, retain_mirrored,
     retain_test_runs, route_topology, split_live_message, take_owner_prompt_suppression,
@@ -1660,18 +1660,17 @@ async fn run_session(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     }
     let mut input = Vec::new();
     tokio::io::stdin().read_to_end(&mut input).await?;
-    let Some(terminal) = <Hc as Host>::terminal_from_env()?.map(TerminalId::from) else {
+    if <Bridge as Host>::terminal_from_env()?.is_none() {
         return Ok(());
-    };
+    }
     let hook: serde_json::Value = serde_json::from_slice(&input)?;
-    let session = hook
+    if hook
         .get("session_id")
         .and_then(serde_json::Value::as_str)
-        .filter(|session| !session.is_empty())
-        .ok_or("Claude SessionStart input has no session_id")?
-        .to_owned();
-    tokio::task::spawn_blocking(move || label_terminal(&terminal, SESSION_LABEL, &session))
-        .await??;
+        .is_none_or(str::is_empty)
+    {
+        return Err("Claude SessionStart input has no session_id".into());
+    }
     Ok(())
 }
 

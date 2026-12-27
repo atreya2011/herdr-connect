@@ -22,7 +22,6 @@ mod readers;
 mod registry;
 mod rename;
 mod rex;
-mod router;
 mod slack;
 mod topology;
 mod watcher;
@@ -88,8 +87,7 @@ pub use readers::{
     read_cursor_incremental, read_cursor_prompts_incremental, read_log_end,
 };
 pub use rename::{GuildRename, handle_guild_rename};
-pub use rex::Rex;
-pub use router::{Bridge, Router, bridge};
+pub use rex::{ENV_REX_BLOCK, Rex};
 pub use slack::{Slack, SlackArchive, SlackRoute, SlackSocketEvent, slack_channel_name};
 pub use topology::{
     CarryOver, HerdrName, OwnedTab, TopologyCache, TopologyRoute, archived_threads, cached_route,
@@ -102,6 +100,13 @@ pub use topology::{
     topology_absent_from_herdr, workspace_channel_id, workspace_channel_name,
 };
 pub use watcher::{Transition, is_postable_transition};
+
+pub type Bridge = Rex;
+
+#[must_use]
+pub const fn bridge() -> Bridge {
+    Rex
+}
 
 #[must_use]
 pub fn log_timestamp() -> String {

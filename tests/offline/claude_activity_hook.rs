@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use herdr_connect_rs::ENV_HC_TERMINAL_ID;
+use herdr_connect_rs::ENV_REX_BLOCK;
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::net::UnixListener;
@@ -19,8 +19,10 @@ fn socket_path(label: &str) -> PathBuf {
     ))
 }
 
+const REX_TERMINAL: &str = "block:01a23056-79c7-7bad-bfff-5d4e027ee397";
+
 fn invoke_activity(payload: &str, socket: &Path) -> std::process::Output {
-    invoke_activity_for_vendor(payload, "claude", socket, Some("t1"))
+    invoke_activity_for_vendor(payload, "claude", socket, Some(REX_TERMINAL))
 }
 
 fn invoke_activity_for_vendor(
@@ -33,10 +35,10 @@ fn invoke_activity_for_vendor(
     command
         .args(["activity", "--vendor", vendor, "--socket"])
         .arg(socket)
-        .env_remove(ENV_HC_TERMINAL_ID)
-        .env_remove("REX_BLOCK");
+        .env_remove("HC_TERMINAL_ID")
+        .env_remove(ENV_REX_BLOCK);
     if let Some(terminal) = terminal {
-        command.env(ENV_HC_TERMINAL_ID, terminal);
+        command.env(ENV_REX_BLOCK, terminal);
     }
     let mut child = command
         .stdin(Stdio::piped())
@@ -81,10 +83,10 @@ const CURSOR_PRE_TOOL_USE: &str = r#"{
 }"#;
 
 #[tokio::test]
-async fn cursor_activity_subcommand_writes_the_documented_frame_only_inside_an_hc_terminal() {
+async fn cursor_activity_subcommand_writes_the_documented_frame_only_inside_a_rex_terminal() {
     let cases = [
-        ("inside an hc terminal", Some("t1"), true),
-        ("outside an hc terminal", None, false),
+        ("inside a Rex terminal", Some(REX_TERMINAL), true),
+        ("outside a Rex terminal", None, false),
     ];
     for (name, terminal, framed) in cases {
         let path = socket_path("cursor");
@@ -107,7 +109,7 @@ async fn cursor_activity_subcommand_writes_the_documented_frame_only_inside_an_h
         let frame = frame.unwrap_or_else(|| panic!("{name}: no frame received"));
         assert_eq!(frame["kind"], "activity", "{name}");
         assert_eq!(frame["vendor"], "cursor", "{name}");
-        assert_eq!(frame["terminal_id"], "t1", "{name}");
+        assert_eq!(frame["terminal_id"], REX_TERMINAL, "{name}");
         assert_eq!(frame["session_id"], "cursor-conversation", "{name}");
         assert_eq!(frame["tool"], "Shell", "{name}");
         assert_eq!(frame["summary"], "Inspect the repository state", "{name}");
