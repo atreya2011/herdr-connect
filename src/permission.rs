@@ -39,11 +39,16 @@ struct ClaudePermissionRequestPayload {
     tool_input: ClaudePermissionToolInputPayload,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct ClaudePermissionToolInputPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     file_path: Option<String>,
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
 }
 
 impl<'de> Deserialize<'de> for ClaudePermissionRequest {
@@ -59,30 +64,33 @@ impl<'de> Deserialize<'de> for ClaudePermissionRequest {
             tool_name,
             tool_input,
         } = payload;
-        let ClaudePermissionToolInputPayload {
-            command,
-            description,
-            file_path,
-        } = tool_input;
-        let tool_input = match (tool_name.as_str(), command, description, file_path) {
+        let tool_input = match (
+            tool_name.as_str(),
+            tool_input.command.as_ref(),
+            tool_input.description.as_ref(),
+            tool_input.file_path.as_ref(),
+        ) {
             (_, Some(command), Some(description), _) => ClaudePermissionToolInput {
-                command,
-                description,
+                command: command.clone(),
+                description: description.clone(),
             },
             ("Read", _, _, Some(file_path)) if !file_path.is_empty() => ClaudePermissionToolInput {
                 command: file_path.clone(),
-                description: file_path,
+                description: file_path.clone(),
             },
             ("Read", _, _, _) => {
                 return Err(D::Error::custom(
                     "Claude Read permission request has no usable file_path",
                 ));
             }
-            (_, _, _, _) => {
-                return Err(D::Error::custom(
-                    "Claude permission request requires command and description",
-                ));
-            }
+            ("Bash", Some(command), None, _) => ClaudePermissionToolInput {
+                command: command.clone(),
+                description: String::new(),
+            },
+            (_, _, _, _) => ClaudePermissionToolInput {
+                command: serde_json::to_string(&tool_input).map_err(D::Error::custom)?,
+                description: tool_input.description.unwrap_or_default(),
+            },
         };
         Ok(Self {
             session_id,

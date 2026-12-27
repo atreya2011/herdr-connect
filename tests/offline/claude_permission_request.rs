@@ -21,3 +21,46 @@ fn observed_read_permission_request_decodes_into_a_nonempty_command() {
     assert_eq!(interaction.tool_name, "Read");
     assert_eq!(interaction.tool_input.command, "/etc/hostname");
 }
+
+#[test]
+fn descriptionless_permission_requests_keep_the_tool_and_input() {
+    use serde_json::json;
+
+    for (tool, input, command) in [
+        ("Bash", json!({"command": "pwd"}), Some("pwd")),
+        (
+            "Edit",
+            json!({"file_path": "test.txt", "old_string": "before", "new_string": "after"}),
+            None,
+        ),
+        (
+            "Write",
+            json!({"file_path": "test.txt", "content": "hello"}),
+            None,
+        ),
+        (
+            "WebFetch",
+            json!({"url": "https://example.com", "prompt": "Read title"}),
+            None,
+        ),
+        ("mcp__server__list", json!({}), None),
+    ] {
+        let payload = json!({
+            "session_id": "session",
+            "prompt_id": "prompt",
+            "hook_event_name": "PermissionRequest",
+            "tool_name": tool,
+            "tool_input": input,
+        });
+        let interaction = decode_claude_permission_request(payload.to_string().as_bytes()).unwrap();
+        assert_eq!(interaction.tool_name, tool);
+        if let Some(command) = command {
+            assert_eq!(interaction.tool_input.command, command);
+        } else {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&interaction.tool_input.command).unwrap(),
+                input,
+            );
+        }
+    }
+}
