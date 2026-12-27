@@ -149,10 +149,10 @@ fn vendor_is_supported(agent: Option<&str>) -> bool {
     matches!(agent, Some(VENDOR_CLAUDE | VENDOR_CODEX))
 }
 
-async fn wait_for_gateway(gateway: &mut GatewayTask) -> Result<(), String> {
+async fn wait_for_gateway<C: Chat>(gateway: &mut GatewayTask) -> Result<(), String> {
     gateway
         .await
-        .map_err(|error| format!("discord gateway task failed: {error}"))?
+        .map_err(|error| format!("{} gateway task failed: {error}", C::NAME))?
 }
 
 async fn wait_for_broker(broker: Option<&mut BrokerTask>) -> Result<(), String> {
@@ -214,7 +214,7 @@ async fn handle_blocked_card<C: Chat>(context: BlockedCardContext<'_, C>) {
                     },
                 );
             }
-            Err(error) => bridge_eprintln!("discord delivery error: {error}"),
+            Err(error) => bridge_eprintln!("{} delivery error: {error}", C::NAME),
         }
         return;
     }
@@ -319,7 +319,7 @@ async fn deliver_blocked_messages<C: Chat>(
         match chat.post_transition_card(&target, message, &nonce).await {
             Ok(id) => posted.push(id),
             Err(error) => {
-                bridge_eprintln!("discord delivery error: {error}");
+                bridge_eprintln!("{} delivery error: {error}", C::NAME);
                 break;
             }
         }
@@ -365,7 +365,10 @@ async fn expire_card_parts<C: Chat>(
             )
             .await
         {
-            bridge_eprintln!("discord blocked-card expiry error for {terminal}: {error}");
+            bridge_eprintln!(
+                "{} blocked-card expiry error for {terminal}: {error}",
+                C::NAME
+            );
             card.messages.push(message);
         }
     }
@@ -1950,7 +1953,8 @@ fn broker_responder(
 async fn run_broker(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let socket_path =
         socket_path(args).ok_or("broker requires HERDR_CLAUDE_BROKER_SOCKET or --socket <path>")?;
-    let token = std::env::var(ENV_DISCORD_TOKEN)?;
+    let token = std::env::var(ENV_DISCORD_TOKEN)
+        .map_err(|error| format!("{ENV_DISCORD_TOKEN}: {error}"))?;
     let guild_id = std::env::var(ENV_DISCORD_GUILD_ID)?;
     let owner_id = std::env::var(ENV_DISCORD_OWNER_ID)?;
     let config = load_discord_config(&[
@@ -2079,7 +2083,7 @@ async fn bridge_event_loop<C: Chat>(
             }
             _ = tokio::signal::ctrl_c() => break,
             _ = stop.recv() => break,
-            result = wait_for_gateway(gateway) => {
+            result = wait_for_gateway::<C>(gateway) => {
                 return result.map_err(Into::into);
             }
             result = wait_for_broker(broker.as_mut()) => {

@@ -571,6 +571,7 @@ impl<H: crate::Host> Chat for Discord<H> {
     type Deletion = GuildDeletion;
     type Rename = GuildRename;
     type Host = H;
+    const NAME: &'static str = "discord";
 
     fn host(&self) -> &H {
         &self.host

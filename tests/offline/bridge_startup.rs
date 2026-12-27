@@ -45,3 +45,11 @@ fn unknown_subcommand_is_an_error_and_starts_no_bridge() {
         "stderr was: {stderr}"
     );
 }
+
+#[test]
+fn standalone_broker_names_the_missing_discord_token() {
+    let output = run_with_empty_environment(&["broker", "--socket", "unused-broker.sock"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("DISCORD_TOKEN"), "stderr was: {stderr}");
+}

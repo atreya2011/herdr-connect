@@ -201,6 +201,7 @@ pub trait Chat: Send + Sync + Sized + 'static {
     type Deletion: Display + Send + 'static;
     type Rename: Send + 'static;
     type Host: crate::Host;
+    const NAME: &'static str = "chat";
     const DELETES_ACTIVITY: bool = false;
     const PROMPT_ACTIVITY: bool = false;
 

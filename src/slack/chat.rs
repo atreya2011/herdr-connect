@@ -110,6 +110,7 @@ impl<H: crate::Host> Chat for Slack<H> {
     type Deletion = SlackArchive;
     type Rename = SlackMessageEvent;
     type Host = H;
+    const NAME: &'static str = "slack";
     const DELETES_ACTIVITY: bool = true;
     const PROMPT_ACTIVITY: bool = true;
 
