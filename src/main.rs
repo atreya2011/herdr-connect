@@ -1174,9 +1174,10 @@ fn follows_claude_session_log(
     session.agent == VENDOR_CLAUDE
         && positions
             .get(&snapshot.terminal_id.to_string())
-            .zip(snapshot.cwd.as_deref())
-            .is_some_and(|((path, _, _), cwd)| {
-                path.ends_with(claude_log_under_root(cwd, session)) && path.is_file()
+            .is_some_and(|(path, _, _)| {
+                path.file_stem().and_then(|name| name.to_str()) == Some(session.value.as_str())
+                    && path.extension().and_then(|ext| ext.to_str()) == Some("jsonl")
+                    && path.is_file()
             })
 }
 
@@ -2808,6 +2809,7 @@ mod tests {
                     value: "moved".to_owned(),
                 };
                 let mut state = BridgeState::<Discord>::default();
+                let mut followed = None;
                 for (cwd, log) in directories.into_iter().zip(logs) {
                     let snapshot = AgentSnapshot {
                         agent: Some(vendor.to_owned()),
@@ -2828,17 +2830,30 @@ mod tests {
                             &session,
                         )
                     };
-                    assert!(!follows(&state), "{vendor}: a new log must be searched for");
+                    let keep_claude_file = vendor == VENDOR_CLAUDE && followed.is_some();
+                    assert_eq!(
+                        follows(&state),
+                        keep_claude_file,
+                        "{vendor}: search unless this Claude session file is already followed"
+                    );
                     maybe_establish_terminal_prompt_baseline(&snapshot, &mut state);
+                    let expected = if keep_claude_file {
+                        followed
+                            .as_ref()
+                            .expect("claude already followed a session file")
+                    } else {
+                        &log
+                    };
                     assert_eq!(
                         state
                             .terminal_prompt_positions
                             .get(vendor)
                             .map(|(path, _, _)| path),
-                        Some(&log),
-                        "{vendor}: the terminal must follow the newest log of its session"
+                        Some(expected),
+                        "{vendor}: Claude keeps its session file; Codex follows the newest rollout"
                     );
                     assert_eq!(follows(&state), skips_search, "{vendor}");
+                    followed = Some(log);
                 }
             }
         });
