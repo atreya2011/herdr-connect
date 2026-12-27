@@ -45,16 +45,7 @@ type BrokerTask = tokio::task::JoinHandle<Result<(), String>>;
 
 struct InformationalCard<C: Chat> {
     channel: C::Route,
-    message: C::Message,
-}
-
-impl<C: Chat> Clone for InformationalCard<C> {
-    fn clone(&self) -> Self {
-        Self {
-            channel: self.channel.clone(),
-            message: self.message.clone(),
-        }
-    }
+    messages: Vec<C::Message>,
 }
 
 struct LiveWatch {
@@ -214,7 +205,7 @@ async fn handle_blocked_card<C: Chat>(context: BlockedCardContext<'_, C>) {
                     terminal.to_owned(),
                     InformationalCard {
                         channel: target,
-                        message,
+                        messages: vec![message],
                     },
                 );
             }
@@ -317,23 +308,23 @@ async fn deliver_blocked_messages<C: Chat>(
     messages: &[TransitionMessage],
     informational_cards: &mut HashMap<String, InformationalCard<C>>,
 ) {
-    let mut last = None;
+    let mut posted = Vec::with_capacity(messages.len());
     for (index, message) in messages.iter().enumerate() {
         let nonce = transition_card_nonce(terminal, state_change_seq, index);
         match chat.post_transition_card(&target, message, &nonce).await {
-            Ok(id) => last = Some(id),
+            Ok(id) => posted.push(id),
             Err(error) => {
                 bridge_eprintln!("discord delivery error: {error}");
-                return;
+                break;
             }
         }
     }
-    if let Some(message) = last {
+    if !posted.is_empty() {
         informational_cards.insert(
             terminal.to_owned(),
             InformationalCard {
                 channel: target,
-                message,
+                messages: posted,
             },
         );
     }
@@ -344,42 +335,34 @@ async fn expire_blocked_card<C: Chat>(
     terminal: &str,
     informational_cards: &mut HashMap<String, InformationalCard<C>>,
 ) {
-    if let Some(card) = informational_cards.get(terminal).cloned() {
-        let (_, responder, _) = discord;
-        responder.forget_question_card(&card.message);
-        if let Err(error) = responder
-            .chat()
-            .expire_card(
-                &card.channel,
-                &card.message,
-                "resolved: agent terminal left blocked",
-            )
-            .await
-        {
-            bridge_eprintln!("discord blocked-card expiry error: {error}");
-        } else {
+    if let Some(card) = informational_cards.get_mut(terminal) {
+        expire_card_parts(discord, terminal, card).await;
+        if card.messages.is_empty() {
             informational_cards.remove(terminal);
         }
     }
 }
 
-async fn expire_departed_card<C: Chat>(
+async fn expire_card_parts<C: Chat>(
     discord: &ChatConnection<C>,
     terminal: &str,
-    card: InformationalCard<C>,
+    card: &mut InformationalCard<C>,
 ) {
     let (_, responder, _) = discord;
-    responder.forget_question_card(&card.message);
-    if let Err(error) = responder
-        .chat()
-        .expire_card(
-            &card.channel,
-            &card.message,
-            "resolved: agent terminal left blocked",
-        )
-        .await
-    {
-        bridge_eprintln!("discord blocked-card expiry error for {terminal}: {error}");
+    for message in std::mem::take(&mut card.messages) {
+        responder.forget_question_card(&message);
+        if let Err(error) = responder
+            .chat()
+            .expire_card(
+                &card.channel,
+                &message,
+                "resolved: agent terminal left blocked",
+            )
+            .await
+        {
+            bridge_eprintln!("discord blocked-card expiry error for {terminal}: {error}");
+            card.messages.push(message);
+        }
     }
 }
 
@@ -1574,16 +1557,10 @@ fn prune_departed_state<C: Chat>(
         .terminal_tabs
         .retain(|terminal, _| current_terminals.contains(terminal));
     forget_departed_owner_prompt_suppressions(current_terminals);
-    let departed_cards = state
-        .informational_cards
-        .iter()
-        .filter(|(terminal, _)| !current_terminals.contains(*terminal))
-        .map(|(terminal, card)| (terminal.clone(), card.clone()))
-        .collect();
     state
         .informational_cards
-        .retain(|terminal, _| current_terminals.contains(terminal));
-    departed_cards
+        .extract_if(|terminal, _| !current_terminals.contains(terminal))
+        .collect()
 }
 
 async fn discord_connection(
@@ -2264,11 +2241,11 @@ async fn apply_herdr_snapshot<C: Chat>(
         .previous
         .retain(|terminal, _| current_terminals.contains(terminal));
     let departed_cards = prune_departed_state(state, &current_terminals, &current_tabs);
-    for (terminal, card) in departed_cards {
+    for (terminal, mut card) in departed_cards {
         if excluded_terminals.contains(&terminal) {
             continue;
         }
-        expire_departed_card(discord, &terminal, card).await;
+        expire_card_parts(discord, &terminal, &mut card).await;
     }
     for snapshot in &agents {
         process_scoped_snapshot(snapshot, &agents, &layout.spaces, &tabs, discord, state).await;
