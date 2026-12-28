@@ -18,15 +18,17 @@ use herdr_connect_rs::{
     decode_cursor_activity_request, prompt_activity_text, send_activity_frame,
 };
 use herdr_connect_rs::{
-    AgentLog, AgentSession, AgentSnapshot, Bridge, CarryOver, Chat, ChatError, ChatScope, Discord,
-    ENV_DISCORD_GUILD_ID, ENV_DISCORD_OWNER_ID, ENV_DISCORD_TOKEN, ENV_HOME, Follower, HerdrSpace,
-    HerdrTab, Host, Layout, LogPositions, OwnerIdentity, Question, STATUS_BLOCKED, STATUS_DONE,
-    STATUS_IDLE, STATUS_WORKING, Slack, SpaceId, TEST_RUN_PREFIX, TabId, TabNamingState,
-    TerminalId, TopologyCache, TopologyClosure, TopologyRoute, Transition, TransitionMessage,
-    bridge, create_transition_messages, dialog_shows_question, drive_gateway,
-    fetch_startup_owner_identity, forget_departed_owner_prompt_suppressions,
-    format_detection_question, hook_timeout, is_postable_transition, live_message_nonce,
-    load_discord_config, name_unlabeled_tabs, read_agent_log, read_claude_incremental,
+    AgentLog, AgentSession, AgentSnapshot, Bridge, CarryOver, Chat, ChatError, ChatScope,
+    ClaudeLiveItem, Discord, ENV_DISCORD_GUILD_ID, ENV_DISCORD_OWNER_ID, ENV_DISCORD_TOKEN,
+    ENV_HOME, Follower, HerdrSpace, HerdrTab, Host, Layout, LogPositions, OwnerIdentity, Question,
+    STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Slack, SpaceId, TEST_RUN_PREFIX,
+    TabId, TabNamingState, TerminalId, TopologyCache, TopologyClosure, TopologyRoute, Transition,
+    TransitionMessage, bridge, claude_continuation_parent, continued_in_session_id,
+    create_transition_messages, dialog_shows_question, drive_gateway, fetch_startup_owner_identity,
+    first_claude_offset_absent_from, follow_claude_continued_log,
+    forget_departed_owner_prompt_suppressions, format_detection_question, hook_timeout,
+    is_postable_transition, live_message_nonce, load_discord_config, name_unlabeled_tabs,
+    read_agent_log, read_claude_incremental, read_claude_live_items,
     read_claude_prompts_incremental, read_codex_incremental, read_codex_prompts_incremental,
     read_cursor_incremental, read_cursor_prompts_incremental, read_log_end, retain_mirrored,
     retain_test_runs, route_topology, split_live_message, take_owner_prompt_suppression,
@@ -713,11 +715,13 @@ fn resolve_claude_session_path(
         )?;
     }
     let unique = dedupe_hard_links(&candidates)?;
-    match unique.as_slice() {
-        [path] => Ok(path.clone()),
-        [] => Err(SessionPathError::NotFoundYet(
-            "claude session log was not found".to_owned(),
-        )),
+    let found = match unique.as_slice() {
+        [path] => path.clone(),
+        [] => {
+            return Err(SessionPathError::NotFoundYet(
+                "claude session log was not found".to_owned(),
+            ));
+        }
         many => {
             let cwd_hits = snapshot
                 .cwd
@@ -732,14 +736,20 @@ fn resolve_claude_session_path(
                 })
                 .unwrap_or_default();
             if cwd_hits.is_empty() {
-                Err(SessionPathError::Permanent(
+                return Err(SessionPathError::Permanent(
                     "multiple claude session logs were found".to_owned(),
-                ))
-            } else {
-                unique_existing_path(&cwd_hits, "claude session log")
+                ));
             }
+            unique_existing_path(&cwd_hits, "claude session log")?
         }
-    }
+    };
+    newest_claude_log(found)
+}
+
+fn newest_claude_log(path: PathBuf) -> Result<PathBuf, SessionPathError> {
+    follow_claude_continued_log(path)
+        .map(|(newest, _)| newest)
+        .map_err(SessionPathError::Permanent)
 }
 
 fn claude_log_under_root(cwd: &str, session: &AgentSession) -> PathBuf {
@@ -996,7 +1006,7 @@ async fn ensure_live_watch_started<C: Chat>(
             retry_delay: LIVE_REPLY_RETRY_INITIAL,
         },
     );
-    handle_live_event(discord, &terminal, state).await;
+    let _more = poll_live_event(discord, &terminal, state).await;
 }
 
 fn read_new_live_texts(path: &Path, position: Follower) -> Result<FollowedTexts, String> {
@@ -1113,15 +1123,7 @@ fn maybe_establish_terminal_prompt_baseline<C: Chat>(
                     && !followed_by_another_terminal
                     && state.terminal_prompt_positions.contains_key(terminal)
                     && host.reported_session_started_fresh(snapshot)?);
-            if replay {
-                initial_live_position(zero, &path).map(|_| (zero, zero))
-            } else if let Follower::Cursor(rowid) = zero {
-                read_cursor_prompts_incremental(&path, rowid).and_then(|(_, prompt)| {
-                    initial_live_position(zero, &path).map(|live| (Follower::Cursor(prompt), live))
-                })
-            } else {
-                initial_live_position(zero, &path).map(|end| (end, end))
-            }
+            unsaved_live_positions(&path, session, zero, replay)
         },
         Ok,
     );
@@ -1137,6 +1139,40 @@ fn maybe_establish_terminal_prompt_baseline<C: Chat>(
     }
 }
 
+fn unsaved_live_positions(
+    path: &Path,
+    session: &AgentSession,
+    zero: Follower,
+    replay: bool,
+) -> Result<(Follower, Follower), String> {
+    if let Some(continued) = continued_claude_baseline(path, session)? {
+        return Ok(continued);
+    }
+    if replay {
+        initial_live_position(zero, path).map(|_| (zero, zero))
+    } else if let Follower::Cursor(rowid) = zero {
+        read_cursor_prompts_incremental(path, rowid).and_then(|(_, prompt)| {
+            initial_live_position(zero, path).map(|live| (Follower::Cursor(prompt), live))
+        })
+    } else {
+        initial_live_position(zero, path).map(|end| (end, end))
+    }
+}
+
+fn continued_claude_baseline(
+    path: &Path,
+    session: &AgentSession,
+) -> Result<Option<(Follower, Follower)>, String> {
+    if session.agent != VENDOR_CLAUDE {
+        return Ok(None);
+    }
+    let Some(parent) = claude_continuation_parent(path, &session.value)? else {
+        return Ok(None);
+    };
+    let start = first_claude_offset_absent_from(path, &parent)?;
+    Ok(Some((Follower::Claude(start), Follower::Claude(start))))
+}
+
 fn follows_claude_session_log(
     positions: &HashMap<String, (PathBuf, Follower, Follower)>,
     snapshot: &AgentSnapshot,
@@ -1145,11 +1181,33 @@ fn follows_claude_session_log(
     session.agent == VENDOR_CLAUDE
         && positions
             .get(&snapshot.terminal_id.to_string())
-            .is_some_and(|(path, _, _)| {
-                path.file_stem().and_then(|name| name.to_str()) == Some(session.value.as_str())
-                    && path.extension().and_then(|ext| ext.to_str()) == Some("jsonl")
-                    && path.is_file()
-            })
+            .is_some_and(|(path, _, _)| follows_newest_claude_log(path, &session.value))
+}
+
+fn follows_newest_claude_log(path: &Path, session_id: &str) -> bool {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") || !path.is_file() {
+        return false;
+    }
+    match continued_in_session_id(path) {
+        Ok(Some(next_id))
+            if path
+                .parent()
+                .is_some_and(|directory| directory.join(format!("{next_id}.jsonl")).is_file()) =>
+        {
+            false
+        }
+        Ok(_) => {
+            path.file_stem().and_then(|name| name.to_str()) == Some(session_id)
+                || path.parent().is_some_and(|directory| {
+                    let origin = directory.join(format!("{session_id}.jsonl"));
+                    origin.is_file()
+                        && follow_claude_continued_log(origin)
+                            .ok()
+                            .is_some_and(|(newest, _)| newest == path)
+                })
+        }
+        Err(_) => false,
+    }
 }
 
 const fn log_rank(position: Follower) -> i128 {
@@ -1260,13 +1318,24 @@ async fn deliver_live_items<C: Chat>(
     (prompt_done, reply_done, stopped)
 }
 
+const LIVE_ITEM_BATCH: usize = 1;
+
+#[cfg(test)]
 async fn handle_live_event<C: Chat>(
     connection: &ChatConnection<C>,
     terminal: &str,
     state: &mut BridgeState<C>,
 ) {
+    while poll_live_event(connection, terminal, state).await {}
+}
+
+async fn poll_live_event<C: Chat>(
+    connection: &ChatConnection<C>,
+    terminal: &str,
+    state: &mut BridgeState<C>,
+) -> bool {
     let Some(watch) = state.live_watches.get_mut(terminal) else {
-        return;
+        return false;
     };
     let (path, start_position, route) = (watch.path.clone(), watch.follower, watch.route.clone());
     if state.ignore_test_runs
@@ -1275,45 +1344,20 @@ async fn handle_live_event<C: Chat>(
             .contains(&route.space_id, &route.tab_id)
     {
         watch.retry_at = None;
-        return;
+        return false;
     }
     if watch.retry_at.is_some() {
         watch.retry_at = Some(tokio::time::Instant::now() + watch.retry_delay);
     }
     let prompt_state = state.terminal_prompt_positions.get(terminal).cloned();
-    let (prompts, prompt_checkpoint) = match &prompt_state {
-        Some((prompt_path, prompt_position, _)) => {
-            match read_new_terminal_prompts(prompt_path, *prompt_position) {
-                Ok((prompts, checkpoint)) => (prompts, Some(checkpoint)),
-                Err(error) => {
-                    report_live_error(
-                        state,
-                        terminal,
-                        &format!("terminal prompt read error: {error}"),
-                    );
-                    (Vec::new(), None)
-                }
+    let (items, prompt_checkpoint, read_position, more) =
+        match read_live_batch(&path, start_position, prompt_state.as_ref()) {
+            Ok(batch) => batch,
+            Err(error) => {
+                report_live_error(state, terminal, &format!("read error: {error}"));
+                return false;
             }
-        }
-        None => (Vec::new(), None),
-    };
-    let (texts, read_position) = match read_new_live_texts(&path, start_position) {
-        Ok(result) => result,
-        Err(error) => {
-            report_live_error(state, terminal, &format!("read error: {error}"));
-            return;
-        }
-    };
-    let mut items: Vec<(Follower, LiveItem)> = prompts
-        .into_iter()
-        .map(|(text, position)| (position, LiveItem::Prompt(text)))
-        .chain(
-            texts
-                .into_iter()
-                .map(|(text, position)| (position, LiveItem::Reply(text))),
-        )
-        .collect();
-    items.sort_by_key(|(position, _)| log_rank(*position));
+        };
     let (prompt_done, reply_done, stopped) =
         deliver_live_items(connection, terminal, &route, items, state).await;
     let (prompt_position, live_position) = if stopped {
@@ -1339,11 +1383,71 @@ async fn handle_live_event<C: Chat>(
         if stopped {
             watch.retry_at = Some(tokio::time::Instant::now() + watch.retry_delay);
             watch.retry_delay = (watch.retry_delay * 2).min(LIVE_REPLY_RETRY_MAX);
-        } else {
-            watch.retry_at = None;
-            watch.retry_delay = LIVE_REPLY_RETRY_INITIAL;
+            return false;
         }
+        watch.retry_at = None;
+        watch.retry_delay = LIVE_REPLY_RETRY_INITIAL;
     }
+    if more {
+        if let Some(tx) = &state.live_tx {
+            let _ = tx.send(terminal.to_owned());
+        }
+        return true;
+    }
+    false
+}
+
+type LiveBatch = (Vec<(Follower, LiveItem)>, Option<Follower>, Follower, bool);
+
+fn read_live_batch(
+    path: &Path,
+    start_position: Follower,
+    prompt_state: Option<&(PathBuf, Follower, Follower)>,
+) -> Result<LiveBatch, String> {
+    if let (Some((prompt_path, Follower::Claude(prompt_offset), _)), Follower::Claude(live_offset)) =
+        (prompt_state, start_position)
+        && prompt_path == path
+    {
+        let (items, prompt_end, live_end) =
+            read_claude_live_items(path, *prompt_offset, live_offset, LIVE_ITEM_BATCH)?;
+        let more = items.len() >= LIVE_ITEM_BATCH;
+        let items = items
+            .into_iter()
+            .map(|(item, offset)| {
+                let position = Follower::Claude(offset);
+                let item = match item {
+                    ClaudeLiveItem::Prompt(text) => LiveItem::Prompt(text),
+                    ClaudeLiveItem::Reply(text) => LiveItem::Reply(text),
+                };
+                (position, item)
+            })
+            .collect();
+        return Ok((
+            items,
+            Some(Follower::Claude(prompt_end)),
+            Follower::Claude(live_end),
+            more,
+        ));
+    }
+    let (prompts, prompt_checkpoint) = match prompt_state {
+        Some((prompt_path, prompt_position, _)) => {
+            let (prompts, checkpoint) = read_new_terminal_prompts(prompt_path, *prompt_position)?;
+            (prompts, Some(checkpoint))
+        }
+        None => (Vec::new(), None),
+    };
+    let (texts, read_position) = read_new_live_texts(path, start_position)?;
+    let mut items: Vec<(Follower, LiveItem)> = prompts
+        .into_iter()
+        .map(|(text, position)| (position, LiveItem::Prompt(text)))
+        .chain(
+            texts
+                .into_iter()
+                .map(|(text, position)| (position, LiveItem::Reply(text))),
+        )
+        .collect();
+    items.sort_by_key(|(position, _)| log_rank(*position));
+    Ok((items, prompt_checkpoint, read_position, false))
 }
 
 async fn delete_activity_message<C: Chat>(
@@ -2050,7 +2154,7 @@ async fn bridge_event_loop<C: Chat>(
                 doorbell_snapshot(discord, &mut runtime.state).await;
             }
             Some(terminal) = runtime.live_events.recv() => {
-                handle_live_event(discord, &terminal, &mut runtime.state).await;
+                let _more = poll_live_event(discord, &terminal, &mut runtime.state).await;
             }
             terminal = async {
                 match next_live_retry {
@@ -2061,7 +2165,7 @@ async fn bridge_event_loop<C: Chat>(
                     None => std::future::pending().await,
                 }
             } => {
-                handle_live_event(discord, &terminal, &mut runtime.state).await;
+                let _more = poll_live_event(discord, &terminal, &mut runtime.state).await;
             }
             Some(frame) = runtime.activity_events.recv() => {
                 handle_activity_event(discord, frame, &mut runtime.state).await;
@@ -2456,9 +2560,11 @@ mod tests {
     };
     use herdr_connect_rs::{
         AgentSession, AgentSnapshot, Chat, SESSION_LABEL, STATUS_DONE, STATUS_IDLE, STATUS_WORKING,
-        TabNamingState, VENDOR_CLAUDE, VENDOR_CODEX, fetch_topology_lists, list_agents,
-        read_claude_incremental, read_codex_incremental, space_list_result, submit_owner_prompt,
-        subscribe_herdr_events, sync_route, tab_list_result, transition_card_nonce,
+        TabNamingState, VENDOR_CLAUDE, VENDOR_CODEX, fetch_topology_lists,
+        first_claude_offset_absent_from, list_agents, read_claude_incremental,
+        read_claude_prompts_incremental, read_codex_incremental, space_list_result,
+        submit_owner_prompt, subscribe_herdr_events, sync_route, tab_list_result,
+        transition_card_nonce,
     };
 
     #[tokio::test]
@@ -2846,6 +2952,153 @@ mod tests {
             }
         });
 
+        match original_home {
+            Some(value) => unsafe { std::env::set_var("HOME", value) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        let _ = fs::remove_dir_all(&temp_home);
+        if let Err(payload) = test_result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    fn write_continued_claude_logs(directory: &Path) -> (PathBuf, PathBuf) {
+        write_named_continued_claude_logs(directory, "old-session", "new-session")
+    }
+
+    fn write_named_continued_claude_logs(
+        directory: &Path,
+        old_id: &str,
+        new_id: &str,
+    ) -> (PathBuf, PathBuf) {
+        let old = directory.join(format!("{old_id}.jsonl"));
+        let new = directory.join(format!("{new_id}.jsonl"));
+        fs::write(
+            &old,
+            format!(
+                "{copied_prompt}\n{copied_reply}\n{{\"type\":\"continued-in\",\"sessionId\":\"{old_id}\",\"continuedInSessionId\":\"{new_id}\"}}\n",
+                copied_prompt = r#"{"type":"user","uuid":"copy-1","message":{"role":"user","content":[{"type":"text","text":"copied prompt"}]}}"#,
+                copied_reply = r#"{"type":"assistant","uuid":"copy-2","message":{"role":"assistant","content":[{"type":"text","text":"copied reply"}]}}"#,
+            ),
+        )
+        .expect("write old continued Claude log");
+        fs::write(
+            &new,
+            format!(
+                "{{\"type\":\"custom-title\",\"sessionId\":\"{new_id}\"}}\n{copied_prompt}\n{copied_reply}\n{missed_prompt}\n{missed_reply}\n{question}\n",
+                copied_prompt = r#"{"type":"user","uuid":"copy-1","message":{"role":"user","content":[{"type":"text","text":"copied prompt"}]}}"#,
+                copied_reply = r#"{"type":"assistant","uuid":"copy-2","message":{"role":"assistant","content":[{"type":"text","text":"copied reply"}]}}"#,
+                missed_prompt = r#"{"type":"user","uuid":"new-1","message":{"role":"user","content":[{"type":"text","text":"missed prompt"}]}}"#,
+                missed_reply = r#"{"type":"assistant","uuid":"new-2","message":{"role":"assistant","content":[{"type":"text","text":"missed reply"}]}}"#,
+                question = r#"{"type":"assistant","uuid":"new-3","message":{"role":"assistant","content":[{"type":"tool_use","name":"AskUserQuestion","id":"q1","input":{"questions":[{"question":"Which color?","header":"Color","multiSelect":false,"options":[{"label":"Red","description":"r"},{"label":"Blue","description":"b"}]}]}}]}}"#,
+            ),
+        )
+        .expect("write new continued Claude log");
+        (old, new)
+    }
+
+    #[test]
+    #[serial]
+    fn continued_claude_session_follows_the_newest_log_for_prompts_replies_and_cards() {
+        let original_home = std::env::var_os("HOME");
+        let temp_home =
+            std::env::temp_dir().join(format!("testrun-continued-follow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_home);
+        fs::create_dir_all(&temp_home).expect("create temp HOME");
+        unsafe {
+            std::env::set_var("HOME", &temp_home);
+        }
+        let test_result = std::panic::catch_unwind(|| {
+            let cwd = "/srv/continued";
+            let directory = claude_project_dir(&temp_home, ".claude", cwd);
+            fs::create_dir_all(&directory).expect("create Claude project directory");
+            let (old, new) = write_continued_claude_logs(&directory);
+            let (snapshot, session) = claude_session_snapshot(cwd, "old-session");
+            assert_eq!(
+                resolve_session_path(&temp_home, &snapshot, &session),
+                Ok(new.clone()),
+                "prompts, replies and cards must follow the newest log in the chain"
+            );
+            let log = capture_for_with_search_root(&snapshot, &session, &temp_home)
+                .expect("read continued log");
+            assert_eq!(
+                log.pending_questions
+                    .first()
+                    .map(|question| question.question.as_str()),
+                Some("Which color?"),
+                "cards must read the newest log"
+            );
+            let mut state = BridgeState::<Discord>::default();
+            maybe_establish_terminal_prompt_baseline(&snapshot, &mut state, &Hc);
+            let (path, prompt, live) = state
+                .terminal_prompt_positions
+                .get(snapshot.terminal_id.as_str())
+                .expect("followed the continued log");
+            assert_eq!(path, &new);
+            let start = first_claude_offset_absent_from(&new, &old).expect("unique start");
+            assert_eq!(*prompt, Follower::Claude(start));
+            assert_eq!(*live, Follower::Claude(start));
+            assert!(
+                follows_claude_session_log(&state.terminal_prompt_positions, &snapshot, &session),
+                "keep following the newest log without walking every project directory"
+            );
+        });
+        match original_home {
+            Some(value) => unsafe { std::env::set_var("HOME", value) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        let _ = fs::remove_dir_all(&temp_home);
+        if let Err(payload) = test_result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn continued_claude_log_without_saved_position_starts_after_copied_records() {
+        let original_home = std::env::var_os("HOME");
+        let temp_home =
+            std::env::temp_dir().join(format!("testrun-continued-start-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_home);
+        fs::create_dir_all(&temp_home).expect("create temp HOME");
+        unsafe {
+            std::env::set_var("HOME", &temp_home);
+        }
+        let test_result = std::panic::catch_unwind(|| {
+            let cwd = "/srv/continued-start";
+            let directory = claude_project_dir(&temp_home, ".claude", cwd);
+            fs::create_dir_all(&directory).expect("create Claude project directory");
+            let (old, new) = write_continued_claude_logs(&directory);
+            let start = first_claude_offset_absent_from(&new, &old).expect("unique start");
+            let (prompts, _) =
+                read_claude_prompts_incremental(&new, start).expect("read missed prompts");
+            let (replies, _) = read_claude_incremental(&new, start).expect("read missed replies");
+            assert_eq!(
+                prompts
+                    .iter()
+                    .map(|(text, _)| text.as_str())
+                    .collect::<Vec<_>>(),
+                ["missed prompt"],
+                "copied prompts must not be posted again"
+            );
+            assert_eq!(
+                replies
+                    .iter()
+                    .map(|(text, _)| text.as_str())
+                    .collect::<Vec<_>>(),
+                ["missed reply"],
+                "copied replies must not be posted again"
+            );
+            let (snapshot, _) = claude_session_snapshot(cwd, "old-session");
+            let mut state = BridgeState::<Discord>::default();
+            maybe_establish_terminal_prompt_baseline(&snapshot, &mut state, &Hc);
+            let (_, prompt, live) = state
+                .terminal_prompt_positions
+                .get(snapshot.terminal_id.as_str())
+                .expect("baselined the continued log");
+            assert_eq!(*prompt, Follower::Claude(start));
+            assert_eq!(*live, Follower::Claude(start));
+        });
         match original_home {
             Some(value) => unsafe { std::env::set_var("HOME", value) },
             None => unsafe { std::env::remove_var("HOME") },

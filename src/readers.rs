@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 use serde::de::Error as _;
@@ -200,22 +201,249 @@ pub fn read_claude_incremental(
     path: &Path,
     offset: u64,
 ) -> Result<(Vec<(String, u64)>, u64), String> {
-    read_new_texts(path, offset, |record| {
-        if record.get(RECORD_TYPE_KEY).and_then(Value::as_str) != Some(ASSISTANT_RECORD_TYPE_VALUE)
+    read_new_texts(path, offset, claude_reply_texts)
+}
+
+fn claude_reply_texts(record: &Value) -> Vec<String> {
+    if record.get(RECORD_TYPE_KEY).and_then(Value::as_str) != Some(ASSISTANT_RECORD_TYPE_VALUE) {
+        return Vec::new();
+    }
+    record
+        .get(MESSAGE_KEY)
+        .and_then(|message| message.get(CONTENT_KEY))
+        .and_then(Value::as_array)
+        .map(|parts| {
+            text_parts(parts, CONTENT_PART_TEXT_VALUE)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+const CONTINUED_IN_RECORD_TYPE: &str = "continued-in";
+const CONTINUED_IN_SESSION_ID_KEY: &str = "continuedInSessionId";
+const UUID_KEY: &str = "uuid";
+
+pub fn continued_in_session_id(path: &Path) -> Result<Option<String>, String> {
+    let len = std::fs::metadata(path)
+        .map_err(|error| error.to_string())?
+        .len();
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut window = LOG_END_WINDOW;
+    loop {
+        let start = len.saturating_sub(window);
+        let (bytes, complete_len) = read_new_bytes(path, start)?;
+        let complete = &bytes[..complete_len];
+        let skipped = if start == 0 {
+            0
+        } else {
+            complete
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(complete_len, |index| index + 1)
+        };
+        let text = std::str::from_utf8(&complete[skipped..]).map_err(|error| error.to_string())?;
+        if let Some(last) = text
+            .rsplit('\n')
+            .find(|line| !line.trim().is_empty())
+            .and_then(|line| serde_json::from_str::<Value>(line).ok())
         {
-            return Vec::new();
-        }
-        record
-            .get(MESSAGE_KEY)
-            .and_then(|message| message.get(CONTENT_KEY))
-            .and_then(Value::as_array)
-            .map(|parts| {
-                text_parts(parts, CONTENT_PART_TEXT_VALUE)
+            return Ok((last.get(RECORD_TYPE_KEY).and_then(Value::as_str)
+                == Some(CONTINUED_IN_RECORD_TYPE))
+            .then(|| {
+                last.get(CONTINUED_IN_SESSION_ID_KEY)
+                    .and_then(Value::as_str)
                     .map(str::to_owned)
-                    .collect()
             })
-            .unwrap_or_default()
-    })
+            .flatten());
+        }
+        if start == 0 {
+            return Ok(None);
+        }
+        window *= 2;
+    }
+}
+
+pub fn follow_claude_continued_log(start: PathBuf) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let mut current = start;
+    let mut parent = None;
+    let mut seen = HashSet::new();
+    loop {
+        if !seen.insert(current.clone()) {
+            return Err("claude session log continuation cycle".to_owned());
+        }
+        let Some(next_id) = continued_in_session_id(&current)? else {
+            return Ok((current, parent));
+        };
+        let Some(directory) = current.parent() else {
+            return Ok((current, parent));
+        };
+        let next = directory.join(format!("{next_id}.jsonl"));
+        if !next.is_file() {
+            return Ok((current, parent));
+        }
+        parent = Some(current);
+        current = next;
+    }
+}
+
+pub fn claude_continuation_parent(
+    newest: &Path,
+    session_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    let Some(directory) = newest.parent() else {
+        return Ok(None);
+    };
+    let origin = directory.join(format!("{session_id}.jsonl"));
+    if origin.is_file() && origin != *newest {
+        let (end, parent) = follow_claude_continued_log(origin)?;
+        if end == *newest {
+            return Ok(parent);
+        }
+    }
+    let Some(stem) = newest.file_stem().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
+    let mut found = None;
+    for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") || path == *newest {
+            continue;
+        }
+        if continued_in_session_id(&path)?.as_deref() == Some(stem) {
+            if found.is_some() {
+                return Err("multiple claude continuation parents were found".to_owned());
+            }
+            found = Some(path);
+        }
+    }
+    Ok(found)
+}
+
+fn claude_record_uuids(path: &Path) -> Result<HashSet<String>, String> {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut uuids = HashSet::new();
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|error| error.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(uuid) = serde_json::from_str::<Value>(&line)
+            .ok()
+            .and_then(|record| record.get(UUID_KEY)?.as_str().map(str::to_owned))
+        {
+            uuids.insert(uuid);
+        }
+    }
+    Ok(uuids)
+}
+
+pub fn first_claude_offset_absent_from(new_path: &Path, old_path: &Path) -> Result<u64, String> {
+    use std::io::BufRead;
+    let old_uuids = claude_record_uuids(old_path)?;
+    let file = std::fs::File::open(new_path).map_err(|error| error.to_string())?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut offset = 0;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|error| error.to_string())?;
+        if n == 0 {
+            return read_log_end(new_path);
+        }
+        if !buf.ends_with(b"\n") {
+            return read_log_end(new_path);
+        }
+        let line = std::str::from_utf8(&buf[..n - 1]).map_err(|error| error.to_string())?;
+        if !line.trim().is_empty()
+            && let Ok(record) = serde_json::from_str::<Value>(line)
+            && let Some(uuid) = record.get(UUID_KEY).and_then(Value::as_str)
+            && !old_uuids.contains(uuid)
+        {
+            return Ok(offset);
+        }
+        offset += n as u64;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudeLiveItem {
+    Prompt(String),
+    Reply(String),
+}
+
+type ClaudeLiveRead = (Vec<(ClaudeLiveItem, u64)>, u64, u64);
+
+pub fn read_claude_live_items(
+    path: &Path,
+    prompt_offset: u64,
+    live_offset: u64,
+    limit: usize,
+) -> Result<ClaudeLiveRead, String> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    if limit == 0 {
+        return Ok((Vec::new(), prompt_offset, live_offset));
+    }
+    let start = prompt_offset.min(live_offset);
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|error| error.to_string())?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut pos = start;
+    let mut prompt_pos = prompt_offset;
+    let mut live_pos = live_offset;
+    let mut items = Vec::new();
+    let mut submitted = None;
+    let mut buf = Vec::new();
+    loop {
+        if items.len() >= limit {
+            break;
+        }
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|error| error.to_string())?;
+        if n == 0 || !buf.ends_with(b"\n") {
+            break;
+        }
+        let end = pos + n as u64;
+        let line = std::str::from_utf8(&buf[..n - 1]).map_err(|error| error.to_string())?;
+        pos = end;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            if end > prompt_pos {
+                prompt_pos = end;
+            }
+            if end > live_pos {
+                live_pos = end;
+            }
+            continue;
+        };
+        if end > prompt_pos {
+            for text in claude_prompt_texts(path, prompt_offset, &record, &mut submitted)? {
+                items.push((ClaudeLiveItem::Prompt(text), end));
+            }
+            prompt_pos = end;
+            if items.len() >= limit {
+                break;
+            }
+        }
+        if end > live_pos {
+            for text in claude_reply_texts(&record) {
+                items.push((ClaudeLiveItem::Reply(text), end));
+            }
+            live_pos = end;
+        }
+    }
+    submitted.transpose()?;
+    Ok((items, prompt_pos, live_pos))
 }
 
 pub fn read_codex_incremental(
@@ -342,35 +570,48 @@ fn submissions_before(
         .collect())
 }
 
+fn claude_prompt_texts(
+    path: &Path,
+    offset: u64,
+    record: &Value,
+    submitted: &mut Option<Result<HashSet<(String, String)>, String>>,
+) -> Result<Vec<String>, String> {
+    let Some(content) = owner_claude_prompt(record) else {
+        return Ok(Vec::new());
+    };
+    if let Some(key) = submission_key(record, content) {
+        let seen = match submitted
+            .get_or_insert_with(|| submissions_before(path, offset))
+            .as_mut()
+        {
+            Ok(seen) => seen,
+            Err(error) => return Err(error.clone()),
+        };
+        if !seen.insert(key) {
+            return Ok(Vec::new());
+        }
+    }
+    let texts: Vec<String> = match content {
+        Value::String(text) if !text.is_empty() => vec![text.clone()],
+        Value::Array(parts) => text_parts(parts, CONTENT_PART_TEXT_VALUE)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    };
+    Ok(texts
+        .into_iter()
+        .filter(|text| is_owner_typed_claude_text(text))
+        .map(|text| unwrap_claude_pastes(&text))
+        .collect())
+}
+
 pub fn read_claude_prompts_incremental(
     path: &Path,
     offset: u64,
 ) -> Result<(Vec<(String, u64)>, u64), String> {
     let mut submitted = None;
     let extracted = read_new_texts(path, offset, |record| {
-        let Some(content) = owner_claude_prompt(record) else {
-            return Vec::new();
-        };
-        if let Some(key) = submission_key(record, content)
-            && !submitted
-                .get_or_insert_with(|| submissions_before(path, offset))
-                .as_mut()
-                .is_ok_and(|seen| seen.insert(key))
-        {
-            return Vec::new();
-        }
-        let texts: Vec<String> = match content {
-            Value::String(text) if !text.is_empty() => vec![text.clone()],
-            Value::Array(parts) => text_parts(parts, CONTENT_PART_TEXT_VALUE)
-                .map(str::to_owned)
-                .collect(),
-            _ => Vec::new(),
-        };
-        texts
-            .into_iter()
-            .filter(|text| is_owner_typed_claude_text(text))
-            .map(|text| unwrap_claude_pastes(&text))
-            .collect()
+        claude_prompt_texts(path, offset, record, &mut submitted).unwrap_or_default()
     })?;
     submitted.transpose()?;
     Ok(extracted)
@@ -792,7 +1033,10 @@ fn format_question(input: Option<&Value>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentLog, read_agent_log, read_claude_prompts_incremental, read_log_end};
+    use super::{
+        AgentLog, continued_in_session_id, first_claude_offset_absent_from, read_agent_log,
+        read_claude_incremental, read_claude_prompts_incremental, read_log_end,
+    };
     use crate::herdr::AgentSession;
     use crate::question::{Question, QuestionOption};
 
@@ -833,6 +1077,63 @@ mod tests {
         assert!(two.contains("Type something"), "{two}");
         assert!(one.contains("Which color do you choose?"), "{one}");
         assert!(one.contains("Type something"), "{one}");
+    }
+
+    #[test]
+    fn continued_claude_log_starts_at_the_first_record_absent_from_the_old_log() {
+        let directory = std::env::temp_dir().join(format!(
+            "herdr-connect-continued-offset-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).expect("create continued log dir");
+        let old = directory.join("old.jsonl");
+        let new = directory.join("new.jsonl");
+        std::fs::write(
+            &old,
+            concat!(
+                r#"{"type":"user","uuid":"copy-1","message":{"role":"user","content":[{"type":"text","text":"copied prompt"}]}}"#,
+                "\n",
+                r#"{"type":"continued-in","continuedInSessionId":"new"}"#,
+                "\n",
+            ),
+        )
+        .expect("write old log");
+        let copied = concat!(
+            r#"{"type":"user","uuid":"copy-1","message":{"role":"user","content":[{"type":"text","text":"copied prompt"}]}}"#,
+            "\n",
+        );
+        let unique = concat!(
+            r#"{"type":"user","uuid":"new-1","message":{"role":"user","content":[{"type":"text","text":"missed prompt"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"new-2","message":{"role":"assistant","content":[{"type":"text","text":"missed reply"}]}}"#,
+            "\n",
+        );
+        std::fs::write(&new, format!("{copied}{unique}")).expect("write new log");
+        assert_eq!(
+            continued_in_session_id(&old).expect("read continued-in"),
+            Some("new".to_owned())
+        );
+        let start = first_claude_offset_absent_from(&new, &old).expect("unique start");
+        assert_eq!(start, copied.len() as u64);
+        let (one, _, _) = super::read_claude_live_items(&new, start, start, 1).expect("one item");
+        assert_eq!(one.len(), 1, "catch-up must yield after one live item");
+        let (prompts, _) = read_claude_prompts_incremental(&new, start).expect("prompts");
+        let (replies, _) = read_claude_incremental(&new, start).expect("replies");
+        assert_eq!(
+            prompts
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>(),
+            ["missed prompt"]
+        );
+        assert_eq!(
+            replies
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>(),
+            ["missed reply"]
+        );
+        std::fs::remove_dir_all(&directory).expect("remove continued log dir");
     }
 
     #[test]

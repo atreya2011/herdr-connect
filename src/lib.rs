@@ -81,7 +81,9 @@ pub use prompting::{
 };
 pub use question::{Answer, Question, QuestionOption, dialog_shows_question};
 pub use readers::{
-    AgentLog, format_detection_question, read_agent_log, read_claude_incremental,
+    AgentLog, ClaudeLiveItem, claude_continuation_parent, continued_in_session_id,
+    first_claude_offset_absent_from, follow_claude_continued_log, format_detection_question,
+    read_agent_log, read_claude_incremental, read_claude_live_items,
     read_claude_prompts_incremental, read_codex_incremental, read_codex_prompts_incremental,
     read_cursor_incremental, read_cursor_prompts_incremental, read_log_end,
 };
