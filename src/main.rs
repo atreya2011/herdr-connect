@@ -2554,13 +2554,15 @@ mod tests {
         BridgeState, Client, Discord, Follower, PermissionResponder, SessionPathError,
         TopologyClosure, TopologyRoute, capture_for_with_search_root, fetch_startup_owner_identity,
         follows_claude_session_log, handle_live_event, live_log_path,
-        maybe_establish_terminal_prompt_baseline, next_state_change_sequence, process_snapshot,
-        prune_departed_state, read_new_terminal_prompts, resolve_session_path, route_topology,
-        state_dir, sync_startup_topology, unique_existing_path,
+        maybe_establish_terminal_prompt_baseline, next_state_change_sequence, poll_live_event,
+        process_scoped_snapshot, process_snapshot, prune_departed_state, read_new_terminal_prompts,
+        resolve_session_path, route_topology, state_dir, sync_startup_topology,
+        unique_existing_path,
     };
     use herdr_connect_rs::{
-        AgentSession, AgentSnapshot, Chat, SESSION_LABEL, STATUS_DONE, STATUS_IDLE, STATUS_WORKING,
-        TabNamingState, VENDOR_CLAUDE, VENDOR_CODEX, fetch_topology_lists,
+        AgentSession, AgentSnapshot, Bridge, Chat, ChatScope, HerdrSpace, HerdrTab, Host,
+        SESSION_LABEL, STATUS_BLOCKED, STATUS_DONE, STATUS_IDLE, STATUS_WORKING, Slack,
+        TabNamingState, VENDOR_CLAUDE, VENDOR_CODEX, bridge, fetch_topology_lists,
         first_claude_offset_absent_from, list_agents, read_claude_incremental,
         read_claude_prompts_incremental, read_codex_incremental, space_list_result,
         submit_owner_prompt, subscribe_herdr_events, sync_route, tab_list_result,
@@ -3999,6 +4001,30 @@ mod tests {
             owner_id.clone(),
             topology_cache,
         ));
+        let responder = Arc::new(PermissionResponder::new(Arc::clone(&chat)));
+        let identity = herdr_connect_rs::OwnerIdentity {
+            display_name: owner_id,
+            avatar_url: None,
+        };
+        (chat, responder, identity)
+    }
+
+    #[cfg(unix)]
+    fn discord_service_tuple(
+        guild: &BlockedCaptureGuild,
+    ) -> super::ChatConnection<Discord<Bridge>> {
+        let owner_id = guild.owner_id.clone();
+        let chat = Arc::new(
+            Discord::new(
+                Arc::clone(&guild.client),
+                std::env::var("DISCORD_TOKEN").expect("DISCORD_TOKEN is set"),
+                guild.id,
+                owner_id.clone(),
+                Arc::new(tokio::sync::Mutex::new(None)),
+            )
+            .with_scope(ChatScope::Service)
+            .with_host(bridge()),
+        );
         let responder = Arc::new(PermissionResponder::new(Arc::clone(&chat)));
         let identity = herdr_connect_rs::OwnerIdentity {
             display_name: owner_id,
@@ -6270,6 +6296,478 @@ mod tests {
         {
             let _ = fs::remove_dir_all(parent);
         }
+    }
+
+    #[cfg(unix)]
+    struct ContinuedLive {
+        cwd_dir: PathBuf,
+        logs_dir: PathBuf,
+        new_log: PathBuf,
+        snapshot: AgentSnapshot,
+        spaces: Vec<HerdrSpace>,
+        tabs: Vec<HerdrTab>,
+    }
+
+    #[cfg(unix)]
+    fn open_continued_rex_tab(label: &str, cwd: &str) -> Result<(String, String, String), String> {
+        let output = std::process::Command::new("rex")
+            .args([
+                "--autostart=false",
+                "new",
+                label,
+                "-c",
+                cwd,
+                "--window",
+                label,
+                "--json",
+                "--",
+                "sleep",
+                "3600",
+            ])
+            .env_remove("REX_SESSION")
+            .env_remove("REX_BLOCK")
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(format!(
+                "rex new failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let created: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        let text = |pointer: &str| {
+            created
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| format!("rex new returned no {pointer}: {created}"))
+        };
+        match (
+            text("/session_id"),
+            text("/initial_windows/0/window_id"),
+            text("/initial_windows/0/block_ids/0"),
+        ) {
+            (Ok(space), Ok(tab), Ok(terminal)) => Ok((space, tab, terminal)),
+            (space, tab, terminal) => {
+                if let Some(session) = created.pointer("/session_id").and_then(Value::as_str) {
+                    let _ = bridge().close_space(session);
+                }
+                Err(space
+                    .err()
+                    .or_else(|| tab.err())
+                    .or_else(|| terminal.err())
+                    .unwrap_or_else(|| "rex new ids missing".to_owned()))
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn start_continued_claude_workspace(label: &str) -> Result<ContinuedLive, String> {
+        let home = PathBuf::from(std::env::var("HOME").map_err(|error| error.to_string())?);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_nanos();
+        let cwd_dir = std::env::temp_dir().join(format!("{label}-{nanos}"));
+        fs::create_dir_all(&cwd_dir).map_err(|error| error.to_string())?;
+        let cwd = cwd_dir
+            .to_str()
+            .ok_or_else(|| "cwd is valid UTF-8".to_owned())?
+            .to_owned();
+        let (space_id, tab_id, terminal_id) = match open_continued_rex_tab(label, &cwd) {
+            Ok(ids) => ids,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&cwd_dir);
+                return Err(error);
+            }
+        };
+        let old_id = match generate_claude_session_id() {
+            Ok(id) => id,
+            Err(error) => {
+                let _ = bridge().close_space(&space_id);
+                let _ = fs::remove_dir_all(&cwd_dir);
+                return Err(error);
+            }
+        };
+        let new_id = match generate_claude_session_id() {
+            Ok(id) => id,
+            Err(error) => {
+                let _ = bridge().close_space(&space_id);
+                let _ = fs::remove_dir_all(&cwd_dir);
+                return Err(error);
+            }
+        };
+        let logs_dir = claude_project_dir(&home, ".claude", &cwd);
+        if let Err(error) = fs::create_dir_all(&logs_dir) {
+            let _ = bridge().close_space(&space_id);
+            let _ = fs::remove_dir_all(&cwd_dir);
+            return Err(error.to_string());
+        }
+        let (_, new_log) = write_named_continued_claude_logs(&logs_dir, &old_id, &new_id);
+        Ok(ContinuedLive {
+            cwd_dir,
+            logs_dir,
+            new_log,
+            snapshot: AgentSnapshot {
+                agent: Some(VENDOR_CLAUDE.to_owned()),
+                terminal_id: terminal_id.into(),
+                agent_status: STATUS_IDLE.to_owned(),
+                tab_id: tab_id.clone().into(),
+                space_id: space_id.clone().into(),
+                cwd: Some(cwd),
+                session: Some(AgentSession {
+                    agent: VENDOR_CLAUDE.to_owned(),
+                    value: old_id,
+                }),
+            },
+            spaces: vec![HerdrSpace {
+                space_id: space_id.clone().into(),
+                label: label.to_owned(),
+            }],
+            tabs: vec![HerdrTab {
+                tab_id: tab_id.into(),
+                space_id: space_id.into(),
+                label: label.to_owned(),
+            }],
+        })
+    }
+
+    #[cfg(unix)]
+    fn finish_continued_claude_workspace(live: &ContinuedLive) {
+        let _ = bridge().close_space(live.snapshot.space_id.as_str());
+        let _ = fs::remove_dir_all(&live.logs_dir);
+        let _ = fs::remove_dir_all(&live.cwd_dir);
+    }
+
+    #[cfg(unix)]
+    async fn archive_testrun_slack<H: Host>(
+        slack: &Slack<H>,
+        prefix: &str,
+    ) -> Result<usize, String> {
+        use slack_morphism::prelude::{
+            SlackApiConversationsArchiveRequest, SlackApiToken, SlackClient,
+            SlackClientHyperConnector,
+        };
+        let token = SlackApiToken::new(
+            std::env::var("SLACK_TEST_BOT_TOKEN")
+                .map_err(|_| "SLACK_TEST_BOT_TOKEN is unset".to_owned())?
+                .into(),
+        );
+        let client =
+            SlackClient::new(SlackClientHyperConnector::new().map_err(|error| error.to_string())?);
+        for channel in slack.channels().await.map_err(String::from)? {
+            if channel
+                .name
+                .as_deref()
+                .is_some_and(|name| name.starts_with(prefix))
+            {
+                client
+                    .open_session(&token)
+                    .conversations_archive(&SlackApiConversationsArchiveRequest::new(channel.id))
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(slack
+            .channels()
+            .await
+            .map_err(String::from)?
+            .into_iter()
+            .filter(|channel| {
+                channel
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with(prefix))
+            })
+            .count())
+    }
+
+    #[cfg(unix)]
+    fn slack_texts(messages: &[slack_morphism::prelude::SlackHistoryMessage]) -> Vec<String> {
+        messages
+            .iter()
+            .filter_map(|message| message.content.text.clone())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn copied_texts_absent(contents: &[String]) -> Result<(), String> {
+        if contents.iter().any(|text| text.contains("copied prompt"))
+            || contents.iter().any(|text| text.contains("copied reply"))
+        {
+            return Err(format!("copied records were posted again: {contents:?}"));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn discord_continued_contents(
+        guild: &BlockedCaptureGuild,
+        live: &ContinuedLive,
+    ) -> Result<Vec<String>, String> {
+        let route = route_topology(
+            &live.spaces,
+            std::slice::from_ref(&live.snapshot),
+            &live.tabs,
+            &live.snapshot.terminal_id,
+        )?;
+        let channel =
+            guild_channel_with_topic(guild, &format!("herdr workspace [{}]", route.space_id))
+                .await?;
+        let suffix = format!(" [{}]", route.tab_id);
+        let thread = active_threads_for_guild(guild)
+            .await?
+            .into_iter()
+            .find(|thread| {
+                thread.parent_id == Some(channel.id)
+                    && thread
+                        .name
+                        .as_deref()
+                        .is_some_and(|name| name.ends_with(&suffix))
+            })
+            .ok_or_else(|| "continued log did not create a Discord thread".to_owned())?;
+        Ok(thread_full_messages(guild, thread.id)
+            .await?
+            .into_iter()
+            .flat_map(|message| {
+                std::iter::once(message.content).chain(
+                    message
+                        .embeds
+                        .into_iter()
+                        .flat_map(|embed| [embed.title, embed.description].into_iter().flatten()),
+                )
+            })
+            .collect())
+    }
+
+    #[cfg(unix)]
+    async fn slack_continued_texts(
+        slack: &super::ChatConnection<Slack<Bridge>>,
+        live: &ContinuedLive,
+    ) -> Result<Vec<String>, String> {
+        let route = route_topology(
+            &live.spaces,
+            std::slice::from_ref(&live.snapshot),
+            &live.tabs,
+            &live.snapshot.terminal_id,
+        )?;
+        let channel = slack
+            .0
+            .sync_route(&route)
+            .await
+            .map_err(String::from)?
+            .channel;
+        slack
+            .0
+            .history(&channel)
+            .await
+            .map(|messages| slack_texts(&messages))
+            .map_err(String::from)
+    }
+
+    #[cfg(unix)]
+    async fn drive_continued_live<C: Chat>(
+        connection: &super::ChatConnection<C>,
+        live: &ContinuedLive,
+        yield_first: bool,
+        post_card: bool,
+    ) -> Result<BridgeState<C>, String> {
+        let (live_tx, mut live_events) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = BridgeState {
+            live_tx: Some(live_tx),
+            ..BridgeState::<C>::default()
+        };
+        let agents = std::slice::from_ref(&live.snapshot);
+        process_scoped_snapshot(
+            &live.snapshot,
+            agents,
+            &live.spaces,
+            &live.tabs,
+            connection,
+            &mut state,
+        )
+        .await;
+        let terminal = live.snapshot.terminal_id.to_string();
+        let (path, _, _) = state
+            .terminal_prompt_positions
+            .get(&terminal)
+            .ok_or_else(|| "continued log was not followed".to_owned())?;
+        if path != &live.new_log {
+            return Err(format!(
+                "followed {}, want {}",
+                path.display(),
+                live.new_log.display()
+            ));
+        }
+        if yield_first {
+            return Ok(state);
+        }
+        while let Ok(terminal_id) = live_events.try_recv() {
+            handle_live_event(connection, &terminal_id, &mut state).await;
+        }
+        handle_live_event(connection, &terminal, &mut state).await;
+        if post_card {
+            let mut working = live.snapshot.clone();
+            working.agent_status = STATUS_WORKING.to_owned();
+            process_scoped_snapshot(
+                &working,
+                std::slice::from_ref(&working),
+                &live.spaces,
+                &live.tabs,
+                connection,
+                &mut state,
+            )
+            .await;
+            let mut blocked = live.snapshot.clone();
+            blocked.agent_status = STATUS_BLOCKED.to_owned();
+            process_scoped_snapshot(
+                &blocked,
+                std::slice::from_ref(&blocked),
+                &live.spaces,
+                &live.tabs,
+                connection,
+                &mut state,
+            )
+            .await;
+        }
+        Ok(state)
+    }
+
+    #[cfg(unix)]
+    async fn slack_connection() -> Result<super::ChatConnection<Slack<Bridge>>, String> {
+        let chat = Arc::new(
+            Slack::new(
+                std::env::var("SLACK_TEST_BOT_TOKEN")
+                    .map_err(|_| "SLACK_TEST_BOT_TOKEN is unset".to_owned())?,
+                std::env::var("SLACK_TEST_OWNER_ID")
+                    .map_err(|_| "SLACK_TEST_OWNER_ID is unset".to_owned())?,
+            )
+            .await
+            .map_err(String::from)?
+            .with_scope(ChatScope::Service)
+            .with_host(bridge()),
+        );
+        let identity = chat.owner_identity().clone();
+        Ok((
+            Arc::clone(&chat),
+            Arc::new(PermissionResponder::new(Arc::clone(&chat))),
+            identity,
+        ))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn continued_claude_session_follows_the_newest_log_on_test_chats() {
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
+        assert_eq!(
+            blocked_capture_cleanup(&guild).await.unwrap(),
+            0,
+            "named zero-leftover check"
+        );
+        let label = format!("testrun-continued-follow-{}", std::process::id());
+        let slack = slack_connection().await;
+        let started = start_continued_claude_workspace(&label);
+        let result = async {
+            let live = started.as_ref().map_err(Clone::clone)?;
+            let discord = discord_service_tuple(&guild);
+            drive_continued_live(&discord, live, false, true).await?;
+            let contents = discord_continued_contents(&guild, live).await?;
+            copied_texts_absent(&contents)?;
+            if !contents.iter().any(|text| text.contains("missed prompt"))
+                || !contents.iter().any(|text| text.contains("missed reply"))
+                || !contents.iter().any(|text| text.contains("Which color?"))
+            {
+                return Err(format!("newest log was not mirrored: {contents:?}"));
+            }
+            let slack = slack.as_ref().map_err(Clone::clone)?;
+            drive_continued_live(slack, live, false, true).await?;
+            let texts = slack_continued_texts(slack, live).await?;
+            copied_texts_absent(&texts)?;
+            if !texts.iter().any(|text| text.contains("missed prompt"))
+                || !texts.iter().any(|text| text.contains("missed reply"))
+                || !texts.iter().any(|text| text.contains("Which color?"))
+            {
+                return Err(format!("newest log was not mirrored on slack: {texts:?}"));
+            }
+            Ok::<_, String>(())
+        }
+        .await;
+        if let Ok(live) = &started {
+            finish_continued_claude_workspace(live);
+        }
+        let slack_left = match slack {
+            Ok(connection) => {
+                archive_testrun_slack(connection.0.as_ref(), "testrun-continued-follow").await
+            }
+            Err(error) => Err(error),
+        };
+        let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(slack_left.unwrap_or(1), 0, "named zero-leftover check");
+        assert_eq!(channels_left, 0, "named zero-leftover check");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn continued_claude_log_posts_missed_messages_once_on_test_chats() {
+        let guild = blocked_capture_guild().expect("Discord real-guild environment is configured");
+        assert_eq!(
+            blocked_capture_cleanup(&guild).await.unwrap(),
+            0,
+            "named zero-leftover check"
+        );
+        let label = format!("testrun-continued-start-{}", std::process::id());
+        let slack = slack_connection().await;
+        let started = start_continued_claude_workspace(&label);
+        let result = async {
+            let live = started.as_ref().map_err(Clone::clone)?;
+            let discord = discord_service_tuple(&guild);
+            let mut state = drive_continued_live(&discord, live, true, false).await?;
+            let first = discord_continued_contents(&guild, live).await?;
+            copied_texts_absent(&first)?;
+            let posted = first
+                .iter()
+                .filter(|text| text.contains("missed prompt") || text.contains("missed reply"))
+                .count();
+            if posted != 1 {
+                return Err(format!("catch-up did not yield after one item: {first:?}"));
+            }
+            let terminal = live.snapshot.terminal_id.to_string();
+            while poll_live_event(&discord, &terminal, &mut state).await {}
+            let contents = discord_continued_contents(&guild, live).await?;
+            copied_texts_absent(&contents)?;
+            if !contents.iter().any(|text| text.contains("missed prompt"))
+                || !contents.iter().any(|text| text.contains("missed reply"))
+            {
+                return Err(format!("missed messages were not posted: {contents:?}"));
+            }
+            let slack = slack.as_ref().map_err(Clone::clone)?;
+            drive_continued_live(slack, live, false, false).await?;
+            let texts = slack_continued_texts(slack, live).await?;
+            copied_texts_absent(&texts)?;
+            if !texts.iter().any(|text| text.contains("missed prompt"))
+                || !texts.iter().any(|text| text.contains("missed reply"))
+            {
+                return Err(format!("slack missed messages were not posted: {texts:?}"));
+            }
+            Ok(())
+        }
+        .await;
+        if let Ok(live) = &started {
+            finish_continued_claude_workspace(live);
+        }
+        let slack_left = match slack {
+            Ok(connection) => {
+                archive_testrun_slack(connection.0.as_ref(), "testrun-continued-start").await
+            }
+            Err(error) => Err(error),
+        };
+        let channels_left = blocked_capture_cleanup(&guild).await.unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(slack_left.unwrap_or(1), 0, "named zero-leftover check");
+        assert_eq!(channels_left, 0, "named zero-leftover check");
     }
 
     #[cfg(unix)]
